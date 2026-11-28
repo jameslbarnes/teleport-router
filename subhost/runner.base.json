@@ -1,6 +1,6 @@
 {
   "name": "trace-runner",
-  "image": "docker.io/generalsemantics/teleport-router@sha256:9f6d7f209174456222de5821a169301b60da75df1bf45f327c454b71f070e409",
+  "image": "docker.io/generalsemantics/teleport-router@sha256:2cb15d860a78ea43bd19d1a3ea43b8c5acbc9a86868daf058fcee381270c5b40",
   "workdir": "/app/server",
   "env": {
     "NODE_ENV": "production",

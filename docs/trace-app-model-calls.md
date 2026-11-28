@@ -75,7 +75,7 @@ The requester's own agent tooling must keep the key out of their uploaded traces
 - Router: `TRACE_MODELS=redpill,tinfoil` (or one of them). Unset, every request that declares a model is refused.
 - The runner and sandbox: an image that contains this code, pinned in `subhost/runner.base.json` and `subhost/sandbox.base.json`, and `REDPILL_RELEASES` in the runner's spec for RedPill. Both base files pin an image that has this code. Production sets `TRACE_MODELS=redpill` in `docker-compose.template.yml`.
 - The runner runs the gateway code in its pinned image. A change to that code, such as the sentence for a reply that ran out of tokens, reaches the enclave only when both base files pin an image built from it. Until then the older image answers "sent a reply without text".
-- Prompts over 256 KB (Nov 28, 2026) need the same: until both base files pin an image built with that change, the runner refuses such a declaration at prepare ("The model declaration is malformed.") and the sandbox refuses such a prompt.
+- Prompts over 256 KB (Nov 28, 2026) needed the same. Both base files now pin the image built from the merge that made the change (PR 101), so the runner accepts such a declaration and the sandbox such a prompt. An owner's tool accepts runs from this runner only from plugin 0.6.8 or later, or a checkout with the same pins.
 - A change to `REDPILL_RELEASES` changes the runner's measured spec, so it needs `node subhost/embed.mjs`, a deploy, and owners' tools on a checkout with the same list.
 
 ## Code
