@@ -9,12 +9,17 @@
  * When the trace is uploaded (encrypted to its author, into their own storage), the same record says so. A
  * pointer never replaces or downgrades an uploaded trace, and only a post's author can register one, once.
  *
- * Anyone who can read the post may learn that a trace exists, which agent made it and whether it is uploaded
- * or held locally. Nobody who cannot read the post learns anything: the answer is the same as for a missing
- * post. The fingerprint goes back to the author only.
+ * A pointer may also carry a few links found in the session: the public GitHub repository it worked in and the
+ * papers it opened (see trace-links.ts). The author can add or replace them later, also on an existing pointer,
+ * without changing anything else on it. Router stores a repository only after confirming it is public itself.
+ *
+ * Anyone who can read the post may learn that a trace exists, which agent made it, whether it is uploaded
+ * or held locally, and its links. Nobody who cannot read the post learns anything: the answer is the same as
+ * for a missing post. The fingerprint goes back to the author only.
  */
 import type { Firestore } from 'firebase-admin/firestore';
 import type { JournalEntry } from './storage.js';
+import { validateLinks, confirmLinks, TraceLinkError, type TraceLink, type PublicRepoCheck } from './trace-links.js';
 
 export type TraceAgent = 'claude-code' | 'codex';
 export type TraceState = 'held_locally' | 'uploaded';
@@ -28,6 +33,9 @@ export interface TracePointer {
   sliceSha256?: string;
   registeredAt: number;
   uploadedAt?: number;
+  /** Public repository and paper links from the session, as last sent by the author and confirmed by Router. */
+  links?: TraceLink[];
+  linksAt?: number;
 }
 /** `registered`: the key belongs to a Router account. `pseudonym` is derived from the key itself. */
 export interface TraceActor { pseudonym: string; handle?: string | null; registered?: boolean }
@@ -82,29 +90,48 @@ interface Dependencies {
   visible: (id: string, actor: TraceActor) => Promise<JournalEntry | null>;
   /** Whether the author's own storage already holds this post's trace, for traces uploaded before pointers existed. Optional. */
   storedTrace?: (entry: JournalEntry) => Promise<boolean>;
+  /** Whether a repository link is public, asked without credentials. Without it no repository link is stored. */
+  publicRepo?: PublicRepoCheck;
   now?: () => number;
 }
 
-export function tracePointers({ store, getEntry, visible, storedTrace, now = Date.now }: Dependencies) {
+export function tracePointers({ store, getEntry, visible, storedTrace, publicRepo, now = Date.now }: Dependencies) {
   /** What a reader may see. The author also gets the fingerprint they registered. */
   const view = (entryId: string, record: TracePointer | undefined, author: boolean) => record
     ? { entry_id: entryId, trace: record.state, agent: record.agent ?? null, registered_at: record.registeredAt,
-        ...(record.uploadedAt ? { uploaded_at: record.uploadedAt } : {}), ...(author && record.sliceSha256 ? { slice_sha256: record.sliceSha256 } : {}) }
+        ...(record.uploadedAt ? { uploaded_at: record.uploadedAt } : {}), ...(record.links?.length ? { links: record.links } : {}),
+        ...(author && record.sliceSha256 ? { slice_sha256: record.sliceSha256 } : {}) }
     : { entry_id: entryId, trace: null };
 
   return {
-    /** The author says the trace behind one of their posts is held on their machine. Once per post; again is a no-op. */
+    /**
+     * The author says the trace behind one of their posts is held on their machine. Once per post; again changes
+     * nothing, except that `links`, when given, replace the pointer's links.
+     */
     async register(actor: TraceActor, input: Record<string, unknown>) {
       if (!validId(input.entry_id)) throw new TracePointerError('entry_id is required.');
       const agent = input.agent;
       if (typeof agent !== 'string' || !AGENTS.includes(agent as TraceAgent)) throw new TracePointerError(`agent must be one of: ${AGENTS.join(', ')}.`);
       const slice = input.slice_sha256;
       if (typeof slice !== 'string' || !/^[a-f0-9]{64}$/.test(slice)) throw new TracePointerError('slice_sha256 must be 64 lowercase hex characters.');
+      let sent: TraceLink[] | undefined;
+      if (input.links !== undefined) {
+        try { sent = validateLinks(input.links); } catch (err) { throw new TracePointerError(err instanceof TraceLinkError ? err.message : 'Invalid links.'); }
+      }
       const entry = await getEntry(input.entry_id);
       // Someone else's post, or one that does not exist: the same answer, so this cannot be used to learn of waiting posts.
       if (!entry || !isPointerAuthor(entry, actor)) throw notFound();
+      // Repositories are checked only once the post is known to be the author's.
+      const confirmed = sent ? await confirmLinks(sent, publicRepo) : null;
+      const linked = confirmed ? { links_dropped: confirmed.dropped } : {};
+      const withLinks = (record: TracePointer): TracePointer => confirmed ? { ...record, links: confirmed.kept, linksAt: now() } : record;
       const existing = await store.get(entry.id);
-      if (existing) return { ...view(entry.id, existing, true), registered: false };
+      if (existing) {
+        if (!confirmed) return { ...view(entry.id, existing, true), registered: false };
+        // Only the links change; the state, agent, fingerprint and times stay as they were.
+        const record = await store.change(entry.id, current => current ? withLinks(current) : withLinks(existing));
+        return { ...view(entry.id, record, true), registered: false, ...linked };
+      }
       // A trace uploaded before pointers existed is recorded as uploaded, not as held locally. When that cannot be
       // checked, nothing is recorded: the answer is unknown, and the author's script tries again on its next run.
       let uploaded = false;
@@ -114,13 +141,13 @@ export function tracePointers({ store, getEntry, visible, storedTrace, now = Dat
       }
       let created = false;
       const record = await store.change(entry.id, current => {
-        if (current) return current;
+        if (current) return withLinks(current);
         created = true;
         const at = now();
-        return { entryId: entry.id, owner: ownerOf(entry), state: uploaded ? 'uploaded' : 'held_locally', agent: agent as TraceAgent, sliceSha256: slice,
-          registeredAt: at, ...(uploaded ? { uploadedAt: at } : {}) };
+        return withLinks({ entryId: entry.id, owner: ownerOf(entry), state: uploaded ? 'uploaded' : 'held_locally', agent: agent as TraceAgent, sliceSha256: slice,
+          registeredAt: at, ...(uploaded ? { uploadedAt: at } : {}) });
       });
-      return { ...view(entry.id, record, true), registered: created };
+      return { ...view(entry.id, record, true), registered: created, ...linked };
     },
 
     /** Called after Router stored a trace for this post in its author's storage. Creates the record or upgrades it; never the reverse. */
@@ -143,6 +170,12 @@ export function tracePointers({ store, getEntry, visible, storedTrace, now = Dat
     /** The state alone, for callers that have already checked that the actor may read the post. */
     async stateOf(entryId: string): Promise<TraceState | null> {
       return (await store.get(entryId))?.state ?? null;
+    },
+
+    /** The state and links, for callers that have already checked that the actor may read the post. */
+    async infoOf(entryId: string): Promise<{ state: TraceState | null; links: TraceLink[] }> {
+      const record = await store.get(entryId);
+      return { state: record?.state ?? null, links: record?.links ?? [] };
     },
   };
 }

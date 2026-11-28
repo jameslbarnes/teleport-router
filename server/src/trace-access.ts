@@ -8,9 +8,18 @@ import type { KeyWrap } from './trace-envelope.js';
 import { APP_LIMITS, appHash, checkApp, checkAppParses, TraceAppError } from './trace-app.js';
 import { RUN_GRANT_MS, RUN_PREPARE_MS, RunError, checkRunDescription, type AnswerCustody, type RunBundle, type RunDescription, type SealedAnswer } from './trace-run.js';
 import {
-  PROVIDER_NAMES, TraceModelError, checkModelDeclaration, describeModelUse, modelDeclarationHash, usableModelKey,
+  OLD_PROMPT_BYTES, PROVIDER_NAMES, TraceModelError, checkModelDeclaration, describeModelUse, modelDeclarationHash, usableModelKey,
   type AttestedProvider, type ModelDeclaration, type ModelKeyVault, type SealedModelKey,
 } from './trace-model.js';
+
+/** Owner tools before plugin 0.6.6 refuse a declared prompt over 256 KB as malformed, and tell the owner to decline.
+ *  Router says so to both sides, since the owner's tool cannot. */
+export const OLD_TOOL_NOTES = Object.freeze({
+  requester: 'This declares prompts over 256 KB. An owner whose Router plugin is older than 0.6.6 cannot review it: their tool calls the declaration malformed. If the request is declined, they may need to update the plugin. A declaration of 256 KB or less works with every version.',
+  owner: 'This declares prompts over 256 KB. Owner tools older than Router plugin 0.6.6 call such a declaration malformed. Update the plugin to review it, rather than declining it for that reason.',
+});
+const oldToolNote = (r: { model?: ModelDeclaration }, who: 'owner' | 'requester') =>
+  r.model && r.model.prompt_bytes > OLD_PROMPT_BYTES ? OLD_TOOL_NOTES[who] : undefined;
 
 export const TRACE_GRANT_MS = 24 * 3600_000;
 export const traceFolder = (entryId: string) => `router/traces/${entryId}/`;
@@ -175,7 +184,8 @@ export function traceAccess({ store, visible, getUser, host, runner, traceInfo, 
     const viaRouter = r.answerVia === 'router';
     if (who === 'requester') {
       // The requester sees their own declaration, never the key, and nothing about when or whether the app ran.
-      const own = r.model ? { model: r.model } : {};
+      const note = oldToolNote(r, 'requester');
+      const own = r.model ? { model: r.model, ...(note ? { model_note: note } : {}) } : {};
       const released = r.state === 'released' ? r.released : undefined;
       if (viaRouter) {
         let text: string | null = null;
@@ -186,7 +196,8 @@ export function traceAccess({ store, visible, getUser, host, runner, traceInfo, 
         ...(released ? { answer: released.sealed, sealed_sha256: released.sealed.meta.sha256, run: released.description, released_at: released.at } : {}) };
     }
     // Router writes these lines from the declaration's fixed fields; the owner's own tool writes them again for itself.
-    const model = { declaration: r.model ?? null, lines: describeModelUse(r.model ?? null, r.requesterName) };
+    const note = oldToolNote(r, 'owner');
+    const model = { declaration: r.model ?? null, lines: describeModelUse(r.model ?? null, r.requesterName), ...(note ? { note } : {}) };
     return { ...base, app, model, answer_via: viaRouter ? 'router' : 'requester-key', answer_public_key: r.publicKey, state: r.state,
       ...(r.run ? { run: { run_id: r.run.id, description: r.run.description, public_key: r.run.publicKey, prepared_at: r.run.preparedAt } } : {}),
       ...(r.answer ? { answer: { run_id: r.answer.runId, description: r.answer.description, sealed: r.answer.sealed, signature: r.answer.signature, run_public_key: r.answer.runPublicKey, at: r.answer.at } } : {}),

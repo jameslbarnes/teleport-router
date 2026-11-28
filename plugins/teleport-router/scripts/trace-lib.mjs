@@ -1,9 +1,12 @@
 // The private trace behind one Router post: find it in a Claude Code or Codex session log, clean it,
 // and encrypt it so that only its owner's key opens it.
 //
-// A trace is the part of the session that led to the post: every kept record after the
-// session's previous post (or its start) up to the result of this post's write call. The
-// slices split a session cleanly, so no record belongs to two posts.
+// A trace is normally the part of the session that led to the post: every kept record after the
+// session's previous post (or its start) up to the result of this post's write call. These automatic
+// slices split a session cleanly. An author can also bind a post to lines of an earlier session
+// (bindCheck below, capture-traces.mjs --bind). A bound range may overlap an automatic slice or
+// another bound range, so two traces can hold the same record; nothing here relies on slices being
+// disjoint.
 //
 // The envelope is the same format as server/src/trace-envelope.ts; server/src/trace-capture.test.ts
 // checks the two against each other. Node built-ins only, so the plugin needs no install step.
@@ -237,7 +240,7 @@ export function sessionOrigin(lines, fileName = '') {
  * call result(). Only the first lines are read, so a caller can stop reading the log there.
  */
 export function originReader(fileName = '') {
-  let at = 0, codex = null, sessionId = null, startsFromSummary = false;
+  let at = 0, codex = null, sessionId = null, startsFromSummary = false, conversation = false;
   const reader = {
     done: false,
     push(raw) {
@@ -259,17 +262,19 @@ export function originReader(fileName = '') {
       if (!record || !['user', 'assistant', 'summary'].includes(record.type)) return;
       sessionId ||= record.sessionId || null;
       startsFromSummary = record.type === 'summary' || record.isCompactSummary === true;
+      conversation = true;
       reader.done = true;
     },
+    // `kind` is 'codex', 'claude-code', or null for a file that is neither kind of session log.
     result() {
       if (codex) {
         const id = codex.id || codex.session_id || null;
-        return { sessionId: id, logSessionId: id, parentSessionId: codex.parent_thread_id || null, startsFromSummary };
+        return { kind: 'codex', sessionId: id, logSessionId: id, parentSessionId: codex.parent_thread_id || null, startsFromSummary };
       }
       // A Claude Code subagent's log carries the session ID of the session that started it, under its own file name.
       const stem = fileName.replace(/\.jsonl$/, '');
       const subagent = !!(stem && sessionId && stem !== sessionId);
-      return { sessionId, logSessionId: subagent ? stem : sessionId, parentSessionId: subagent ? sessionId : null, startsFromSummary };
+      return { kind: conversation && sessionId ? 'claude-code' : null, sessionId, logSessionId: subagent ? stem : sessionId, parentSessionId: subagent ? sessionId : null, startsFromSummary };
     },
   };
   return reader;
@@ -326,6 +331,99 @@ export function sliceHasher(ranges) {
       }
     },
     digest: r => hashes.get(r).digest('hex'),
+  };
+}
+
+// ── Earlier sessions: listing them, and binding a post to some of their lines ───────────────
+
+/** A record's own timestamp, parsed only from lines that may have one. */
+const timestampOf = raw => { const t = raw.includes('"timestamp"') ? parse(raw)?.timestamp : null; return typeof t === 'string' ? t : null; };
+/** The tool calls a record makes, as full tool names: a Claude Code tool_use, a Codex MCP call (mcp__server__tool)
+ *  or a Codex function, custom tool or shell call. */
+function toolCallsOf(record) {
+  const call = codexMcpCall(record);
+  if (call) return [`mcp__${call.server}__${call.tool}`];
+  if (record?.type === 'response_item' && ['function_call', 'custom_tool_call', 'local_shell_call'].includes(record.payload?.type))
+    return [String(record.payload.name || record.payload.type)];
+  return blocksOf(record).filter(b => b.type === 'tool_use' && typeof b.name === 'string').map(b => b.name);
+}
+const CALL_HINTS = ['"tool_use"', 'McpToolCall', 'function_call', 'custom_tool_call', 'local_shell_call'];
+/** The first never-upload pattern a line's tool calls match, read only when the line mentions one. */
+function neverUploadIn(raw, neverUpload) {
+  if (!neverUpload.length || !neverUpload.some(p => mentionsTool(raw, p))) return null;
+  for (const name of toolCallsOf(parse(raw))) { const hit = neverUpload.find(p => name.includes(p)); if (hit) return hit; }
+  return null;
+}
+/** A turn written by the person: Claude Code user text that is not a tool result, metadata or carried-over summary;
+ *  in Codex, a user_message event. */
+function personTurn(record) {
+  if (record?.type === 'event_msg') return record.payload?.type === 'user_message';
+  if (record?.type !== 'user' || record.isMeta || record.isCompactSummary) return false;
+  const content = record.message?.content;
+  return typeof content === 'string' ? content.length > 0 : blocksOf(record).some(b => b.type === 'text');
+}
+
+/**
+ * What an agent choosing earlier sessions needs to know about one log, read one line at a time (push every line in
+ * order, then result()). Computed locally; nothing is sent. Line numbers in the result count from 1.
+ */
+export function sessionReader(fileName = '', { neverUpload = NEVER_UPLOAD_TOOLS } = {}) {
+  const origin = originReader(fileName);
+  const finder = postFinder({ neverUpload: [], origin: { sessionId: null, logSessionId: null, parentSessionId: null, startsFromSummary: false } });
+  let count = 0, lastEmpty = false, firstTimestamp = null, lastStamped = null, personTurns = 0, toolCalls = 0, never = null;
+  return {
+    push(raw, i) {
+      origin.push(raw);
+      finder.push(raw, i);
+      count = i + 1;
+      lastEmpty = raw.length === 0;
+      // Only the first stamped record is parsed for its time here, and the last one at the end.
+      if (raw.includes('"timestamp"')) { if (firstTimestamp === null) firstTimestamp = timestampOf(raw); lastStamped = raw; }
+      const hit = never ? null : neverUploadIn(raw, neverUpload);
+      if (hit) never = { line: i + 1, tool: hit };
+      if (!CALL_HINTS.some(h => raw.includes(h)) && !/"type":"user"|user_message/.test(raw)) return;
+      const record = parse(raw);
+      if (!record) return;
+      if (personTurn(record)) personTurns++;
+      // An MCP call Codex also records as a function call is counted once, from its item_completed record.
+      toolCalls += toolCallsOf(record).filter(name => !(record.type === 'response_item' && name.startsWith('mcp__'))).length;
+    },
+    result() {
+      const o = origin.result();
+      // The lines a person would count: a final empty line after the last newline is not one.
+      return { ...o, lines: lastEmpty ? count - 1 : count, firstTimestamp, lastTimestamp: lastStamped === null ? null : timestampOf(lastStamped), personTurns, toolCalls,
+        posts: finder.result().posts.map(p => p.entryId), neverUpload: never };
+    },
+  };
+}
+
+/**
+ * Checks lines [first, last] (counted from 0, inclusive) of a session log that an author binds a post to. Push the
+ * log's lines in order from line 0; push() returns true once `last` is read, and the rest of the log is not needed.
+ * Returns the range's fingerprint (SHA-256 of the raw lines joined with "\n", as for an automatic slice), how many
+ * lines in it hold a record, the timestamps of its first and last records, and the first call to a never-upload tool
+ * in the range or anywhere before it, which withholds the post.
+ */
+export function bindCheck({ first, last, neverUpload = NEVER_UPLOAD_TOOLS }) {
+  const hash = createHash('sha256');
+  let records = 0, workFrom = null, lastStamped = null, never = null, reached = -1;
+  return {
+    push(raw, i) {
+      if (i > last) return true;
+      reached = i;
+      const hit = never ? null : neverUploadIn(raw, neverUpload);
+      if (hit) never = { line: i + 1, tool: hit };
+      if (i >= first) {
+        hash.update(i > first ? '\n' + raw : raw);
+        const text = raw.trim();
+        if (text.startsWith('{') && text.endsWith('}')) {
+          records++;
+          if (raw.includes('"timestamp"')) { if (workFrom === null) workFrom = timestampOf(raw); lastStamped = raw; }
+        }
+      }
+      return i >= last;
+    },
+    result: () => ({ complete: reached >= last, sha256: hash.digest('hex'), records, workFrom, workTo: lastStamped === null ? null : timestampOf(lastStamped), neverUpload: never }),
   };
 }
 
@@ -449,7 +547,10 @@ const clip = (s, limit) => s.length <= limit ? s
 export function buildTrace({ post, lines, source = {}, extraSecrets = [], maxBytes = 5_000_000 }) {
   const header = { v: 1, kind: 'router-post-trace', entry_id: post.entryId, agent: post.agent || 'claude-code', session_id: post.sessionId,
     posted_at: post.postedAt, previous_entry_id: post.previousEntryId, ...source,
-    slice: { first_line: post.firstLine, last_line: post.lastLine } };
+    slice: { first_line: post.firstLine, last_line: post.lastLine },
+    // A post its author bound to lines of an earlier session: written after the work, which ran from work_from to work_to.
+    ...(post.bound ? { bound: true, bound_at: post.bound.at, work_from: post.bound.workFrom, work_to: post.bound.workTo,
+      ...(post.bound.opensWithSummary ? { opens_with_summary: 'The session log opens with a summary of an earlier session, which could not be checked against the author\'s rules; the author chose these lines.' } : {}) } : {}) };
   if (post.withheld) {
     const doc = { ...header, withheld: `Not uploaded: ${post.withheld}.`, records: [] };
     return { plaintext: gzipSync(Buffer.from(JSON.stringify(doc))), summary: { withheld: true, records: 0, shortened_to: null } };
@@ -488,3 +589,241 @@ export function sourceOf(lines, post) {
 }
 
 export const readTrace = plaintext => JSON.parse(gunzipSync(plaintext).toString('utf8'));
+
+// ── Links ───────────────────────────────────────────────────────────────────────────────
+//
+// A pointer can carry a few links from the session behind a post, of two kinds only:
+//   repo   the GitHub repository the session worked in, as https://github.com/<owner>/<name>
+//   paper  a paper the session opened or the post names: arXiv, a DOI, or a page on a short list of paper hosts
+// Router's copy of these rules is server/src/trace-links.ts; server/src/trace-links.test.ts checks the two agree.
+
+export const MAX_LINK_REPOS = 2, MAX_LINK_PAPERS = 6;
+const GITHUB_NAME = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/, GITHUB_REPO = /^[A-Za-z0-9._-]{1,100}$/;
+// GitHub paths that are pages of the site, not owners.
+const GITHUB_NOT_OWNERS = new Set(['orgs', 'settings', 'features', 'marketplace', 'apps', 'sponsors', 'topics', 'collections', 'login', 'logout', 'about',
+  'pricing', 'enterprise', 'explore', 'notifications', 'new', 'organizations', 'search', 'site', 'security', 'trending', 'pulls', 'issues', 'codespaces',
+  'users', 'account', 'join', 'signup', 'contact', 'customer-stories', 'readme', 'events', 'team', 'blog']);
+
+/** https://github.com/<owner>/<name>, or null when the two parts cannot name a repository. */
+export function githubRepoUrl(owner, name) {
+  name = String(name || '').replace(/\.git$/i, '').replace(/\.+$/, '');
+  if (!GITHUB_NAME.test(owner || '') || !GITHUB_REPO.test(name) || name === '.' || name === '..' || /\.git$/i.test(name)) return null;
+  if (GITHUB_NOT_OWNERS.has(owner.toLowerCase())) return null;
+  return `https://github.com/${owner}/${name}`;
+}
+
+/** The GitHub repositories named in a piece of text: https and ssh remotes, PR and push links. */
+export function githubRepos(text) {
+  const out = [];
+  for (const m of String(text).matchAll(/(?<![\w.-])github\.com[/:]([A-Za-z0-9-]{1,39})\/([A-Za-z0-9._-]{1,100})/g)) {
+    const url = githubRepoUrl(m[1], m[2]);
+    if (url) out.push(url);
+  }
+  return out;
+}
+
+const cleanTail = raw => {
+  let s = raw.replace(/[.,;:!?'"*>\]}`]+$/, '');
+  while (s.endsWith(')') && (s.match(/\(/g) || []).length < (s.match(/\)/g) || []).length) s = s.slice(0, -1).replace(/[.,;:!?'"*>\]}`]+$/, '');
+  return s;
+};
+const ARXIV_ID = /^(\d{4}\.\d{4,5}|[a-z-]{2,20}(?:\.[A-Z]{2})?\/\d{7})(?:v\d{1,3})?$/;
+const DOI = /^10\.\d{4,9}\/[-._;()/:A-Za-z0-9]{1,200}$/;
+
+/** A paper link in its normal form, or null. Query strings and fragments are dropped (OpenReview keeps its id). */
+export function paperUrl(raw) {
+  let u;
+  try { u = new URL(cleanTail(String(raw).trim())); } catch { return null; }
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
+  if (u.username || u.password || (u.port && u.port !== '443' && u.port !== '80')) return null;
+  const host = u.hostname.toLowerCase().replace(/^www\./, '');
+  const path = u.pathname.replace(/\/+$/, '');
+  let m;
+  if (host === 'arxiv.org' || host === 'export.arxiv.org') {
+    if (!(m = /^\/(?:abs|pdf|html)\/(.+?)(?:\.pdf)?$/.exec(path))) return null;
+    const id = ARXIV_ID.exec(m[1]);
+    return id ? `https://arxiv.org/abs/${id[1]}` : null;
+  }
+  if (host === 'doi.org' || host === 'dx.doi.org') {
+    let doi;
+    try { doi = cleanTail(decodeURIComponent(path.slice(1))); } catch { return null; }
+    return DOI.test(doi) ? `https://doi.org/${doi}` : null;
+  }
+  if (host === 'openreview.net') {
+    const id = u.searchParams.get('id');
+    return /^\/(?:forum|pdf)$/.test(path) && /^[A-Za-z0-9_-]{5,40}$/.test(id || '') ? `https://openreview.net/forum?id=${id}` : null;
+  }
+  if (host === 'aclanthology.org') {
+    m = /^\/([A-Za-z0-9][A-Za-z0-9.-]{2,60}[A-Za-z0-9])$/.exec(path.replace(/\.pdf$/i, ''));
+    return m ? `https://aclanthology.org/${m[1]}` : null;
+  }
+  if (host === 'biorxiv.org' || host === 'medrxiv.org') {
+    m = /^\/content\/10\.1101\/((?:\d{4}\.\d{2}\.\d{2}\.)?\d{6,9}(?:v\d{1,3})?)(?:\.full|\.abstract|\.full\.pdf|\.pdf|\.full-text|\.supplementary-material)?$/.exec(path);
+    return m ? `https://www.${host}/content/10.1101/${m[1]}` : null;
+  }
+  if (host === 'semanticscholar.org') {
+    m = /^\/paper\/(?:[^/]+\/)?([0-9a-f]{40})$/.exec(path);
+    return m ? `https://www.semanticscholar.org/paper/${m[1]}` : null;
+  }
+  if (host === 'pubmed.ncbi.nlm.nih.gov') {
+    m = /^\/(\d{1,9})$/.exec(path);
+    return m ? `https://pubmed.ncbi.nlm.nih.gov/${m[1]}` : null;
+  }
+  if (host === 'pmc.ncbi.nlm.nih.gov' || host === 'ncbi.nlm.nih.gov') {
+    m = (host === 'ncbi.nlm.nih.gov' ? /^\/pmc\/articles\/(PMC\d{1,9})$/ : /^\/articles\/(PMC\d{1,9})$/).exec(path);
+    return m ? `https://pmc.ncbi.nlm.nih.gov/articles/${m[1]}` : null;
+  }
+  if (host === 'proceedings.mlr.press') {
+    m = /^\/(v\d{1,4})\/(?:([A-Za-z0-9_-]{1,80})\/)?([A-Za-z0-9_-]{1,80})\.(?:html|pdf)$/.exec(path);
+    return m && (!m[2] || m[2] === m[3]) ? `https://proceedings.mlr.press/${m[1]}/${m[3]}.html` : null;
+  }
+  if (host === 'papers.nips.cc' || host === 'proceedings.neurips.cc') {
+    return /^\/paper(?:_files)?\/(?:paper\/)?\d{4}\/(?:hash|file)\/[A-Za-z0-9_.-]{1,120}$/.test(path) ? `https://${host}${path}` : null;
+  }
+  return null;
+}
+
+/** The paper links in a piece of text, in their normal form. */
+export function paperUrls(text) {
+  const out = [];
+  for (const m of String(text).matchAll(/\bhttps?:\/\/[^\s"'<>\\`|]+/gi)) { const url = paperUrl(m[0]); if (url) out.push(url); }
+  return out;
+}
+
+/** A link of either kind in its normal form, or null. */
+export function normaliseLink(raw) {
+  const paper = paperUrl(raw);
+  if (paper) return { kind: 'paper', url: paper };
+  const s = String(raw).trim();
+  const repo = /^(?:https?:\/\/(?:www\.)?|ssh:\/\/git@|git@)github\.com[/:]/.test(s) ? githubRepos(s.replace(/^(https?:\/\/)www\./, '$1'))[0] : null;
+  return repo ? { kind: 'repo', url: repo } : null;
+}
+
+const SHELL_TOOL = /^(?:Bash|PowerShell|bash|shell|powershell)$/;
+// Tools that open one address given as `url`: Claude Code's WebFetch, and browser or fetch tools from MCP servers.
+const OPEN_TOOL = /^(?:WebFetch|web_fetch|mcp__.*(?:fetch|navigate|open_url|open_page|new_tab).*)$/i;
+// Commands whose output names the repository being worked in.
+const REPO_COMMAND = /\bgit\b[^\n]*?\b(?:remote|push|clone|fetch|pull|ls-remote)\b|\bgh\s+(?:pr|repo)\b/;
+
+/**
+ * Links in one post's slice, fed one raw line at a time (also the log's first line, for a Codex session's folder).
+ * Only what the session itself did counts:
+ *   repositories   from the commands and output of git remote, push, clone, fetch and pull, and gh pr and gh repo
+ *   papers         addresses the session opened (a fetch or browser tool, a shell command, a web-fetch helper),
+ *                  and the post's own text; never addresses that merely appear in search results or page text
+ * `cwd` is the folder the session ran in, for a caller that may ask git there when the slice names no repository.
+ * Codex sessions give only their folder and their posts' text: their tool calls are code cells, not one address each.
+ */
+export function linkCollector() {
+  const repos = [], papers = [], repoCalls = new Set(), writes = new Map();
+  let cwd = null;
+  const add = (list, items) => { for (const u of items) if (!list.some(x => x.toLowerCase() === u.toLowerCase())) list.push(u); };
+  const push = raw => {
+    if (!cwd && raw.includes('"cwd"')) { const r = parse(raw); if (typeof r?.cwd === 'string') cwd = r.cwd; else if (r?.type === 'session_meta' && typeof r.payload?.cwd === 'string') cwd = r.payload.cwd; }
+    let waiting = false;
+    for (const id of [...repoCalls, ...writes.keys()]) if (raw.includes(id)) { waiting = true; break; }
+    if (!waiting && !raw.includes('"tool_use"') && !mentionsRouterWrite(raw)) return;
+    const record = parse(raw);
+    if (!record) return;
+    const call = codexMcpCall(record);
+    if (call) {
+      const args = typeof call.arguments === 'string' ? parse(call.arguments) : call.arguments;
+      const name = `mcp__${call.server}__${call.tool}`;
+      const bad = call.status !== 'completed' || call.error || call.result?.isError || call.result?.is_error;
+      if (!bad && isWrite(name, args)) add(papers, paperUrls(String(args?.content || args?.result || '')));
+      return;
+    }
+    for (const block of blocksOf(record)) {
+      if (block.type === 'tool_use' && typeof block.name === 'string') {
+        const input = block.input && typeof block.input === 'object' ? block.input : {};
+        if (isWrite(block.name, input)) { if (typeof block.id === 'string') writes.set(block.id, String(input.content || input.result || '')); continue; }
+        if (SHELL_TOOL.test(block.name) && typeof input.command === 'string') {
+          add(papers, paperUrls(input.command));
+          if (REPO_COMMAND.test(input.command)) {
+            add(repos, githubRepos(input.command));
+            for (const m of input.command.matchAll(/\bgh\s+repo\s+clone\s+([A-Za-z0-9-]{1,39})\/([A-Za-z0-9._-]{1,100})|(?:--repo[=\s]+|\s-R\s+)([A-Za-z0-9-]{1,39})\/([A-Za-z0-9._-]{1,100})/g)) {
+              const url = githubRepoUrl(m[1] || m[3], m[2] || m[4]);
+              if (url) add(repos, [url]);
+            }
+            if (typeof block.id === 'string') repoCalls.add(block.id);
+          }
+        } else if (OPEN_TOOL.test(block.name) && typeof input.url === 'string') {
+          const url = paperUrl(input.url);
+          if (url) add(papers, [url]);
+        } else if ((block.name === 'Agent' || block.name === 'Task') && input.subagent_type === 'web-fetch' && typeof input.prompt === 'string') {
+          add(papers, paperUrls(input.prompt));
+        }
+      } else if (block.type === 'tool_result' && typeof block.tool_use_id === 'string') {
+        if (repoCalls.has(block.tool_use_id)) { repoCalls.delete(block.tool_use_id); if (!block.is_error) add(repos, githubRepos(resultText(block))); }
+        else if (writes.has(block.tool_use_id)) { const text = writes.get(block.tool_use_id); writes.delete(block.tool_use_id); if (!block.is_error) add(papers, paperUrls(text)); }
+      }
+    }
+  };
+  return { push, result: () => ({ repos: [...repos], papers: papers.slice(0, MAX_LINK_PAPERS), cwd }) };
+}
+
+/**
+ * Whether a GitHub repository is public, asked of GitHub without any credential (no token, no gh, a generic
+ * User-Agent). Public only on HTTP 200 with "private": false. `cache` (an object kept in the state file) remembers
+ * answers so a backfill stays under the anonymous limit of 60 an hour; once GitHub says the limit is reached, or
+ * it cannot be reached, nothing more is asked in this run.
+ * check(url) answers { status: 'public', url }, { status: 'private' }, or { status: 'unknown', retry: 'next-run' | 'later' }.
+ */
+export function repoChecker({ fetchImpl = globalThis.fetch, cache = {}, now = Date.now } = {}) {
+  const DAY = 86400_000, TTL = { public: 30 * DAY, private: 30 * DAY, missing: DAY };
+  const stats = { asked: 0, from_cache: 0, stopped: false };
+  return {
+    stats, cache,
+    async check(url) {
+      const m = /^https:\/\/github\.com\/([^/]+)\/([^/]+)$/.exec(url || '');
+      if (!m || githubRepoUrl(m[1], m[2]) !== url) return { status: 'unknown', retry: 'later' };
+      const key = `${m[1]}/${m[2]}`.toLowerCase(), known = cache[key];
+      if (known && now() - known.at < (TTL[known.s] || 0)) {
+        stats.from_cache++;
+        return known.s === 'public' ? { status: 'public', url: known.url } : known.s === 'private' ? { status: 'private' } : { status: 'unknown', retry: 'later' };
+      }
+      if (stats.stopped) return { status: 'unknown', retry: 'next-run' };
+      stats.asked++;
+      let r;
+      try {
+        r = await fetchImpl(`https://api.github.com/repos/${m[1]}/${m[2]}`, { headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'link-check' },
+          redirect: 'manual', signal: AbortSignal.timeout(8000) });
+      } catch { stats.stopped = true; return { status: 'unknown', retry: 'next-run' }; }
+      if ((r.status === 403 || r.status === 429) && (r.headers?.get?.('x-ratelimit-remaining') === '0' || r.status === 429)) { stats.stopped = true; return { status: 'unknown', retry: 'next-run' }; }
+      if (r.status >= 500) return { status: 'unknown', retry: 'next-run' };
+      if (r.status !== 200) { cache[key] = { s: 'missing', at: now() }; return { status: 'unknown', retry: 'later' }; }
+      const data = await r.json().catch(() => null);
+      const name = typeof data?.full_name === 'string' ? data.full_name : '';
+      const [owner, repo] = name.split('/');
+      const canonical = name.toLowerCase() === key ? githubRepoUrl(owner, repo) : null;
+      if (data?.private === false && canonical) { cache[key] = { s: 'public', at: now(), url: canonical }; return { status: 'public', url: canonical }; }
+      if (data?.private === true) { cache[key] = { s: 'private', at: now() }; return { status: 'private' }; }
+      cache[key] = { s: 'missing', at: now() };
+      return { status: 'unknown', retry: 'later' };
+    },
+  };
+}
+
+/**
+ * The links to send for one post: its papers, and those of its repositories GitHub confirms are public, within the
+ * caps. `remoteOf(cwd)` may name the folder's own remote when the slice names none. `pending` says whether some
+ * repository could not be checked: 'next-run' (rate limit or no network) or 'later' (GitHub did not confirm it).
+ */
+export async function resolveLinks(found, checker, { remoteOf } = {}) {
+  let candidates = found.repos;
+  if (!candidates.length && found.cwd && remoteOf) {
+    const remote = await remoteOf(found.cwd).catch(() => null);
+    candidates = remote ? githubRepos(remote).slice(0, 1) : [];
+  }
+  const repos = [];
+  let pending = null, unconfirmed = 0;
+  for (const url of candidates.slice(0, 5)) {
+    if (repos.length >= MAX_LINK_REPOS) break;
+    const r = await checker.check(url);
+    if (r.status === 'public') { if (!repos.some(x => x.toLowerCase() === r.url.toLowerCase())) repos.push(r.url); continue; }
+    unconfirmed++;
+    if (r.status === 'unknown') pending = pending === 'next-run' || r.retry === 'next-run' ? 'next-run' : 'later';
+  }
+  const links = [...repos.map(url => ({ kind: 'repo', url })), ...found.papers.slice(0, MAX_LINK_PAPERS).map(url => ({ kind: 'paper', url }))];
+  return { links, pending, unconfirmed };
+}

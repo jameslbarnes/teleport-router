@@ -22,9 +22,23 @@ export type ModelProvider = AttestedProvider;
 
 export const PROVIDER_NAMES: Readonly<Record<ModelProvider, string>> = Object.freeze({ redpill: 'RedPill', tinfoil: 'Tinfoil' });
 
+/** The largest trace the runner accepts, in bytes of UTF-8. trace-app's APP_LIMITS.traceBytes is this; it lives here
+ *  so that the prompt limit below can follow it without the two modules importing each other. */
+export const TRACE_BYTES = 16 * 1024 * 1024;
+/** Owner tools before Router plugin 0.6.6 refuse a declared prompt size above this, the earlier ceiling. */
+export const OLD_PROMPT_BYTES = 256 * 1024;
+
+/** A prompt may hold a whole trace and 64 KB for the question. The declaration sets each request's own, smaller limit;
+ *  the model's context window is the practical one, and a provider refuses a prompt longer than that. */
+const PROMPT_BYTES = TRACE_BYTES + 64 * 1024;
+
 export const MODEL_LIMITS = Object.freeze({
   calls: 8,
-  promptBytes: 256 * 1024,
+  promptBytes: PROMPT_BYTES,
+  /** A prompt travels as a JSON string, out of the sandbox and to the provider. There quotes, backslashes and line breaks
+   *  take two bytes and other control characters six, so a prompt of control characters would take six times its size
+   *  and more memory than the runner has. Twice the prompt limit holds any text without those characters. */
+  promptJsonBytes: 2 * PROMPT_BYTES,
   replyTokens: 4096,
   /** A reply larger than this fails the call, whatever the token limit said. */
   replyBytes: 64 * 1024,
@@ -90,7 +104,7 @@ export function checkModelDeclaration(input: unknown): ModelDeclaration | null {
     throw new TraceModelError(`Only attested model providers are accepted: ${ATTESTED_PROVIDERS.join(' or ')}.`);
   if (typeof model !== 'string' || !MODEL_ID.test(model)) throw new TraceModelError('Name the model by its ID at the provider, for example z-ai/glm-5.3.');
   if (!whole(calls, MODEL_LIMITS.calls)) throw new TraceModelError(`Declare between 1 and ${MODEL_LIMITS.calls} model calls.`);
-  if (!whole(prompt_bytes, MODEL_LIMITS.promptBytes)) throw new TraceModelError(`Declare a prompt size between 1 byte and ${MODEL_LIMITS.promptBytes / 1024} KB.`);
+  if (!whole(prompt_bytes, MODEL_LIMITS.promptBytes)) throw new TraceModelError(`Declare a prompt size between 1 byte and ${MODEL_LIMITS.promptBytes} bytes (${sizeText(MODEL_LIMITS.promptBytes)}: a whole trace and 64 KB more).`);
   if (!whole(reply_tokens, MODEL_LIMITS.replyTokens)) throw new TraceModelError(`Declare a reply size between 1 and ${MODEL_LIMITS.replyTokens} tokens.`);
   return { provider: provider as ModelProvider, model, calls: calls as number, prompt_bytes: prompt_bytes as number, reply_tokens: reply_tokens as number };
 }
@@ -110,7 +124,7 @@ export function describeModelUse(declaration: ModelDeclaration | null, requester
   const name = PROVIDER_NAMES[declaration.provider];
   return [
     `This app may send parts of the trace to the model ${declaration.model} at ${name}.`,
-    `Up to ${declaration.calls} ${declaration.calls === 1 ? 'call' : 'calls'}, each sending at most ${kb(declaration.prompt_bytes)} of the app's choosing and getting back at most ${declaration.reply_tokens} tokens.`,
+    `Up to ${declaration.calls} ${declaration.calls === 1 ? 'call' : 'calls'}, each sending at most ${sizeText(declaration.prompt_bytes)} of the app's choosing and getting back at most ${declaration.reply_tokens} tokens.`,
     `${name} is attested: before sending, the runner checks proof that the endpoint runs in confidential compute, and sends nothing if the check fails.`,
     declaration.provider === 'redpill'
       ? "RedPill's gateway reads the prompt inside its own attested enclave before passing it to the model's enclave."
@@ -121,7 +135,25 @@ export function describeModelUse(declaration: ModelDeclaration | null, requester
     `The app's code decides how many calls it makes and how large they are, and ${who}'s account shows those numbers, so running it can tell ${who} a little about the trace even if you withhold the answer.`,
   ];
 }
-const kb = (bytes: number) => bytes < 1024 ? `${bytes} bytes` : `${Math.round(bytes / 102.4) / 10} KB`;
+/** The bytes `text` takes inside a JSON string, as JSON.stringify writes it, counted without building it. (Lone
+ *  surrogates, which JSON.stringify also escapes, are refused before this is asked.) */
+export function jsonStringBytes(text: string): number {
+  let extra = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c === 0x22 || c === 0x5c || c === 0x08 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d) extra += 1;
+    else if (c < 0x20) extra += 5;
+  }
+  return Buffer.byteLength(text, 'utf8') + extra;
+}
+export const PROMPT_JSON_TOO_LARGE = `A prompt must take at most ${sizeText(MODEL_LIMITS.promptJsonBytes)} as JSON, where control characters other than tabs and line breaks take six bytes each.`;
+
+/** A size as people read it: bytes below 1 KB, then KB, then MB, to one decimal place. */
+export function sizeText(bytes: number): string {
+  if (bytes < 1024) return `${bytes} ${bytes === 1 ? 'byte' : 'bytes'}`;
+  const kb = Math.round(bytes / 102.4) / 10;
+  return kb < 1024 ? `${kb} KB` : `${Math.round(bytes / (1024 * 102.4)) / 10} MB`;
+}
 
 /** A key the requester made at the provider: 8 to 400 characters, none of them whitespace. */
 export const usableModelKey = (key: unknown): key is string => typeof key === 'string' && key.length >= 8 && key.length <= 400 && !/\s/.test(key);
@@ -186,7 +218,8 @@ export function modelGateway(options: { declaration: ModelDeclaration; apiKey: s
       if (closed) throw new TraceModelError('The run has ended.');
       if (typeof prompt !== 'string' || !prompt) throw new TraceModelError('The app asked the model with an empty prompt.');
       if (calls >= declaration.calls) throw new TraceModelError(`The app tried to call the model more than the ${declaration.calls} ${declaration.calls === 1 ? 'time' : 'times'} it declared.`);
-      if (Buffer.byteLength(prompt, 'utf8') > declaration.prompt_bytes) throw new TraceModelError(`The app tried to send more than the ${kb(declaration.prompt_bytes)} it declared.`);
+      if (Buffer.byteLength(prompt, 'utf8') > declaration.prompt_bytes) throw new TraceModelError(`The app tried to send more than the ${sizeText(declaration.prompt_bytes)} it declared.`);
+      if (jsonStringBytes(prompt) > MODEL_LIMITS.promptJsonBytes) throw new TraceModelError(PROMPT_JSON_TOO_LARGE);
       if (allowed() <= 0) throw new TraceModelError('The run ran out of time, so nothing more was sent to the model.');
       const c = await open();
       if (closed) throw new TraceModelError('The run has ended.');
@@ -207,6 +240,9 @@ export function modelGateway(options: { declaration: ModelDeclaration; apiKey: s
       } catch { throw new TraceModelError(`The call to ${name} did not complete.`); }
       if (response.status === 401 || response.status === 403) throw new TraceModelError(`${name} refused the requester's key.`);
       if (response.status === 402 || response.status === 429) throw new TraceModelError(`${name} refused the call: the requester's account is out of credit or over its rate limit.`);
+      // A prompt longer than the model's context window is refused this way; the provider's own words stay out (above).
+      if (response.status === 400 || response.status === 413)
+        throw new TraceModelError(`${name} refused the call (status ${response.status}). Providers answer this way to a prompt longer than the model can take, or a model they do not serve.`);
       if (!response.ok) throw new TraceModelError(`${name} refused the call (status ${response.status}).`);
       let text: unknown, cutShort = false;
       try {

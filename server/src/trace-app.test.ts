@@ -89,11 +89,37 @@ describe('trace apps: asking a model, one step at a time', () => {
   it('fails an app that asks where no model was declared', async () => {
     expect(await runApp(asking, 'abc', info)).toEqual({ ok: false, error: 'The app asked for a model but declared none.' });
   });
+  const TOO_LARGE = 'A prompt must be at most 16.1 MB: a whole trace and 64 KB more.';
+  it('lets a prompt hold a whole trace and 64 KB more, and copies it out unchanged', async () => {
+    expect(MODEL_LIMITS.promptBytes).toBe(APP_LIMITS.traceBytes + 64 * 1024);
+    // The largest trace, mostly ASCII with one character outside Latin-1, so the engine holds it at two bytes a character.
+    const trace = 'a'.repeat(APP_LIMITS.traceBytes - 3) + '中';
+    expect(Buffer.byteLength(trace)).toBe(APP_LIMITS.traceBytes);
+    const whole = app('function analyze(trace) { return { ask: "Q".repeat(65536) + trace } }');
+    const step = await runAppStep(whole, trace, { entry_id: 'a-note', bytes: APP_LIMITS.traceBytes });
+    expect('ask' in step && Buffer.byteLength(step.ask)).toBe(MODEL_LIMITS.promptBytes);
+    expect('ask' in step && step.ask === 'Q'.repeat(65536) + trace).toBe(true);
+    // One byte more is refused inside the sandbox.
+    const over = app('function analyze(trace) { return { ask: "Q".repeat(65537) + trace } }');
+    expect(await runAppStep(over, trace, { entry_id: 'a-note', bytes: APP_LIMITS.traceBytes })).toEqual({ ok: false, error: TOO_LARGE });
+    // A prompt the size of the trace made only of quotes takes twice its size as JSON, which is still allowed.
+    const quotes = app(`function analyze() { return { ask: '"'.repeat(${MODEL_LIMITS.promptBytes}) } }`);
+    expect(await runAppStep(quotes, '', info)).toEqual({ ask: '"'.repeat(MODEL_LIMITS.promptBytes) });
+  }, 60_000);
+  it('refuses a prompt whose control characters would make it too large as JSON', async () => {
+    expect(MODEL_LIMITS.promptJsonBytes).toBe(2 * MODEL_LIMITS.promptBytes);
+    const most = Math.floor(MODEL_LIMITS.promptJsonBytes / 6);
+    const control = (n: number) => app(`function analyze() { return { ask: String.fromCharCode(1).repeat(${n}) } }`);
+    expect(await runAppStep(control(most + 1), '', info)).toEqual({ ok: false,
+      error: 'A prompt must take at most 32.1 MB as JSON, where control characters other than tabs and line breaks take six bytes each.' });
+    const step = await runAppStep(control(most), '', info);
+    expect('ask' in step && step.ask.length).toBe(most);
+  }, 60_000);
   it('measures a prompt inside the sandbox and refuses one too large, empty or not plain text', async () => {
     const big = MODEL_LIMITS.promptBytes;
     expect(await runAppStep(app(`function analyze() { return { ask: 'x'.repeat(${big}) } }`), '', info)).toEqual({ ask: 'x'.repeat(big) });
-    expect(await runAppStep(app(`function analyze() { return { ask: 'x'.repeat(${big + 1}) } }`), '', info)).toEqual({ ok: false, error: 'A prompt must be at most 256 KB.' });
-    expect(await runAppStep(app(`function analyze() { return { ask: 'é'.repeat(${big / 2 + 1}) } }`), '', info)).toEqual({ ok: false, error: 'A prompt must be at most 256 KB.' });
+    expect(await runAppStep(app(`function analyze() { return { ask: 'x'.repeat(${big + 1}) } }`), '', info)).toEqual({ ok: false, error: TOO_LARGE });
+    expect(await runAppStep(app(`function analyze() { return { ask: 'é'.repeat(${big / 2 + 1}) } }`), '', info)).toEqual({ ok: false, error: TOO_LARGE });
     expect(await runAppStep(app('function analyze() { return { ask: "" } }'), '', info)).toEqual({ ok: false, error: 'A prompt must be non-empty plain text.' });
     expect(await runAppStep(app('function analyze() { return { ask: "lone \\ud800" } }'), '', info)).toEqual({ ok: false, error: 'A prompt must be non-empty plain text.' });
   });

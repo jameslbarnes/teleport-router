@@ -6,11 +6,11 @@ import { deserializeDelegation, serializeDelegation } from '@tinycloud/node-sdk'
 import { Wallet } from 'ethers';
 import { testWallet } from './author-test-fixtures.js';
 import type { User, JournalEntry } from './storage.js';
-import { traceAccess, traceRequestStore, readerDid } from './trace-access.js';
+import { OLD_TOOL_NOTES, traceAccess, traceRequestStore, readerDid } from './trace-access.js';
 import { sealPart } from './trace-envelope.js';
 import { runAppStep } from './trace-app.js';
 import { answerCustody, checkRunBundle, checkRunResult, openReleased, openResult, sealForRequester, sealResult, simulatedRunnerClient, traceRunner, type RunBundle } from './trace-run.js';
-import { modelKeyVault, type AttestedProvider, type ModelConnector, type ModelDeclaration } from './trace-model.js';
+import { MODEL_LIMITS, OLD_PROMPT_BYTES, modelKeyVault, type AttestedProvider, type ModelConnector, type ModelDeclaration } from './trace-model.js';
 // @ts-expect-error The owner device uses browser WebCrypto in the production module.
 import { rewrapTraceKey } from '../../browser/src/trace-keys.mjs';
 
@@ -452,6 +452,34 @@ describe('trace apps that ask a model', () => {
     expect((await f.call(author, { action: 'inbox' })).requests).toHaveLength(0);
   });
 
+  it('accepts a prompt size past 256 KB, tells both sides that older owner tools refuse it, and sends a whole large trace intact', async () => {
+    const big = { ...DECL, prompt_bytes: 4 * 1024 * 1024 };
+    const f = fixture();
+    const text = TRACE + '\n' + 'é中 {"type":"text"}\n'.repeat(150_000);
+    expect(Buffer.byteLength(text)).toBeGreaterThan(3 * 1024 * 1024);
+    f.replaceTrace(text);
+    const whole = { purpose: 'Send the whole trace', code: 'function analyze(trace, info, replies) { return replies.length ? "model: " + replies[0] : { ask: "Summarise:\\n" + trace } }' };
+    const r = await f.askModel({ app: whole, model: big });
+    expect(r).toMatchObject({ state: 'pending', model: big, model_note: OLD_TOOL_NOTES.requester });
+    expect((await f.call(agent, { action: 'status', request_id: r.request_id })).model_note).toBe(OLD_TOOL_NOTES.requester);
+    const shown = (await f.call(author, { action: 'inbox' })).requests[0];
+    expect(shown.model.declaration).toEqual(big);
+    expect(shown.model.note).toBe(OLD_TOOL_NOTES.owner);
+    expect(shown.model.lines[1]).toBe("Up to 2 calls, each sending at most 4 MB of the app's choosing and getting back at most 100 tokens.");
+    const { result } = await ownerRuns(f, shown);
+    const prompt = 'Summarise:\n' + text;
+    expect(f.provider.sent).toHaveLength(1);
+    expect(f.provider.sent[0].body.messages[0].content === prompt).toBe(true);
+    expect(result).toMatchObject({ ok: true, answer: `model: reply 1 to ${prompt.length} bytes` });
+
+    // At the old ceiling nothing changes for either side; past the new one the request is refused when it is made.
+    const g = fixture(), at = await g.askModel({ model: { ...DECL, prompt_bytes: OLD_PROMPT_BYTES } });
+    expect(at).not.toHaveProperty('model_note');
+    expect((await g.call(author, { action: 'inbox' })).requests[0].model).not.toHaveProperty('note');
+    const error = await fixture().askModel({ model: { ...DECL, prompt_bytes: MODEL_LIMITS.promptBytes + 1 } }).catch(e => e);
+    expect(error.message).toBe('Declare a prompt size between 1 byte and 16842752 bytes (16.1 MB: a whole trace and 64 KB more).');
+  }, 60_000);
+
   it('answers a repeated request the same way before and after the run, and needs a withdrawal to change the declaration or key', async () => {
     const f = fixture(), r = await f.askModel();
     const before = { retry: await f.askModel(), status: await f.call(agent, { action: 'status', request_id: r.request_id }),
@@ -517,7 +545,7 @@ describe('trace apps that ask a model', () => {
     const h = fixture({ provider: fakeProvider(prompt => new Response(`cannot process: ${prompt}`, { status: 400 })) });
     await h.askModel();
     const failed = await ownerRuns(h, (await h.call(author, { action: 'inbox' })).requests[0]);
-    expect(failed.result).toMatchObject({ ok: false, error: 'RedPill refused the call (status 400).', model: { calls: 1 } });
+    expect(failed.result).toMatchObject({ ok: false, error: 'RedPill refused the call (status 400). Providers answer this way to a prompt longer than the model can take, or a model they do not serve.', model: { calls: 1 } });
   });
 
   it('stops a run at its deadline, and says so to the owner with what was already sent', async () => {

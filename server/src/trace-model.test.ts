@@ -1,8 +1,8 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
   checkModelDeclaration, describeModelUse, modelDeclarationHash, modelGateway, modelKeyVault, runWithModel,
-  MODEL_LIMITS, TraceModelError, type AppStep, type ModelChannel, type ModelDeclaration,
+  MODEL_LIMITS, OLD_PROMPT_BYTES, PROMPT_JSON_TOO_LARGE, TRACE_BYTES, TraceModelError, jsonStringBytes, sizeText, type AppStep, type ModelChannel, type ModelDeclaration,
 } from './trace-model.js';
 import { redpillConnector } from './trace-model-providers.js';
 
@@ -45,6 +45,21 @@ describe('model declarations', () => {
       expect(() => checkModelDeclaration({ ...attested, provider })).toThrow('Only attested model providers are accepted: redpill or tinfoil.');
   });
 
+  it('accepts a prompt size up to a whole trace and 64 KB, past the old 256 KB ceiling, and nothing larger', () => {
+    expect(MODEL_LIMITS.promptBytes).toBe(TRACE_BYTES + 64 * 1024);
+    for (const prompt_bytes of [OLD_PROMPT_BYTES, OLD_PROMPT_BYTES + 1, 1024 * 1024, TRACE_BYTES, MODEL_LIMITS.promptBytes])
+      expect(checkModelDeclaration({ ...attested, prompt_bytes })).toEqual({ ...attested, prompt_bytes });
+    for (const prompt_bytes of [MODEL_LIMITS.promptBytes + 1, 2 ** 31, Number.MAX_SAFE_INTEGER, Infinity])
+      expect(() => checkModelDeclaration({ ...attested, prompt_bytes })).toThrow('Declare a prompt size between 1 byte and 16842752 bytes (16.1 MB: a whole trace and 64 KB more).');
+  });
+
+  it('hashes a large declaration in the same canonical form as before', () => {
+    const large = { ...attested, prompt_bytes: MODEL_LIMITS.promptBytes };
+    const canonical = '{"calls":2,"model":"z-ai/glm-5.3","prompt_bytes":16842752,"provider":"redpill","reply_tokens":300}';
+    expect(modelDeclarationHash(large)).toBe(createHash('sha256').update(canonical).digest('hex'));
+    expect(modelDeclarationHash(attested)).toBe(createHash('sha256').update(canonical.replace('16842752', '2000')).digest('hex'));
+  });
+
   it('hashes the same declaration the same way whatever the field order, and differently when anything changes', () => {
     const reordered = { reply_tokens: 300, prompt_bytes: 2000, calls: 2, model: 'z-ai/glm-5.3', provider: 'redpill' } as ModelDeclaration;
     expect(modelDeclarationHash(reordered)).toBe(modelDeclarationHash(attested));
@@ -69,6 +84,15 @@ describe('what the owner is told', () => {
     expect(describeModelUse({ ...attested, provider: 'tinfoil', calls: 1 }, '@reader').join(' ')).toContain("Tinfoil's release is the one its own public log names");
     expect(describeModelUse(attested, 'reader pen name').join(' ')).toContain("reader pen name's account at RedPill");
     expect(describeModelUse(null, 'reader')).toEqual(['This app cannot call a model or reach the network.']);
+  });
+
+  it('says a large prompt size in MB', () => {
+    const line = (prompt_bytes: number) => describeModelUse({ ...attested, prompt_bytes }, 'reader')[1];
+    expect(line(MODEL_LIMITS.promptBytes)).toBe("Up to 2 calls, each sending at most 16.1 MB of the app's choosing and getting back at most 300 tokens.");
+    expect(line(TRACE_BYTES)).toContain('at most 16 MB of');
+    expect(line(OLD_PROMPT_BYTES)).toContain('at most 256 KB of');
+    expect([1, 1023, 1024, 2000, 1024 * 1024 - 1, 1024 * 1024, 5 * 1024 * 1024 + 300 * 1024].map(sizeText))
+      .toEqual(['1 byte', '1023 bytes', '1 KB', '2 KB', '1 MB', '1 MB', '5.3 MB']);
   });
 });
 
@@ -109,6 +133,29 @@ describe('the model gateway', () => {
     expect(sent).toHaveLength(2);
   });
 
+  it('counts the bytes a prompt takes as JSON exactly as JSON.stringify writes it, and refuses one too large that way before sending', async () => {
+    const all = Array.from({ length: 0x80 }, (_, c) => String.fromCharCode(c)).join('') + 'é中 😀';
+    for (const sample of [all, '', 'plain', '"\\\n\t\r\b\f', '\u0000\u001f\u001b[32m'])
+      expect(jsonStringBytes(sample), JSON.stringify(sample)).toBe(Buffer.byteLength(JSON.stringify(sample)) - 2);
+    const { channel, sent } = fakeChannel(() => text('ok'));
+    const gateway = modelGateway({ declaration: { ...attested, prompt_bytes: MODEL_LIMITS.promptBytes }, apiKey: KEY, connect: async () => channel });
+    await expect(gateway.ask('\u0001'.repeat(Math.floor(MODEL_LIMITS.promptJsonBytes / 6) + 1))).rejects.toThrow(PROMPT_JSON_TOO_LARGE);
+    expect(sent).toHaveLength(0);
+  });
+
+  it('sends a prompt of several MB exactly as given, and still refuses one byte over its declaration', async () => {
+    const declaration = { ...attested, prompt_bytes: 3 * 1024 * 1024 };
+    const { channel, sent } = fakeChannel(() => text('ok'));
+    const gateway = modelGateway({ declaration, apiKey: KEY, connect: async () => channel });
+    const prompt = 'Which tools? ' + 'é中\n{"x":"\\"}'.repeat(200_000);
+    const exact = prompt + 'x'.repeat(declaration.prompt_bytes - Buffer.byteLength(prompt));
+    await expect(gateway.ask(exact + 'x')).rejects.toThrow('more than the 3 MB it declared');
+    expect(sent).toHaveLength(0);
+    expect(await gateway.ask(exact)).toBe('ok');
+    expect(sent[0].body.messages[0].content).toBe(exact);
+    expect(Buffer.byteLength(sent[0].body.messages[0].content)).toBe(declaration.prompt_bytes);
+  });
+
   it('counts a failed call against the declared number', async () => {
     const { channel, sent } = fakeChannel(() => text('ok', 500));
     const gateway = modelGateway({ declaration: attested, apiKey: KEY, connect: async () => channel });
@@ -137,7 +184,8 @@ describe('the model gateway', () => {
     const cases: [() => Response | Promise<Response>, string][] = [
       [() => new Response(`bad key ${KEY}`, { status: 401 }), "RedPill refused the requester's key."],
       [() => new Response(secret, { status: 429 }), 'out of credit or over its rate limit'],
-      [() => new Response(`{"error":"${secret}"}`, { status: 400 }), 'RedPill refused the call (status 400).'],
+      [() => new Response(`{"error":"${secret}"}`, { status: 400 }), 'RedPill refused the call (status 400). Providers answer this way to a prompt longer than the model can take, or a model they do not serve.'],
+      [() => new Response(secret, { status: 413 }), 'RedPill refused the call (status 413). Providers answer this way to a prompt longer'],
       [() => new Response('not json'), 'a reply the runner could not read'],
       [() => text({ parts: [secret] }), 'a reply without text'],
       [() => Response.json({ choices: [{ finish_reason: 'length', message: { content: null, reasoning_content: secret } }] }), `ran out of its ${attested.reply_tokens} tokens before any text was written`],

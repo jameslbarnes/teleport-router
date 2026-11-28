@@ -431,7 +431,10 @@ export function workerExecutor(moduleUrl: string): AppExecutor {
 export function unixPost(socketPath: string, path: string, body: unknown, { method = 'POST', timeoutMs = 30_000, maxBytes = 64 * 1024 } = {}): Promise<{ status: number; text: string }> {
   return new Promise((resolve, reject) => {
     const data = body === undefined ? undefined : JSON.stringify(body);
-    const req = httpRequest({ socketPath, method, path, timeout: timeoutMs,
+    // One connection per request, never pooled: a pooled socket has no error listener once its reply is read, and on
+    // Linux a peer that closes straight after answering a large body can still fail that socket's write (EPIPE),
+    // which would then be an uncaught error in this process. Unpooled, it reaches req's listener below.
+    const req = httpRequest({ socketPath, method, path, timeout: timeoutMs, agent: false,
       headers: data === undefined ? {} : { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) } }, res => {
       const chunks: Buffer[] = []; let size = 0;
       res.on('data', (c: Buffer) => { size += c.length; if (size > maxBytes) req.destroy(new Error('reply too large')); else chunks.push(c); });
@@ -498,9 +501,10 @@ export function sandboxExecutor({ askHost, socketFor, ready = (socket: string) =
         if (Date.now() > until) return { ok: false, error: 'The sandbox could not start.' };
         await new Promise(r => setTimeout(r, 100));
       }
-      // JSON can take six bytes for one byte of text, and a prompt may be larger than an answer.
+      // JSON can take six bytes for one byte of an answer. A prompt, which may be larger (a whole trace and 64 KB), the
+      // sandbox holds to promptJsonBytes as JSON, so its reply is at most about 32 MB.
       const r = await unixPost(socket, '/job', { app: { code: app.code }, trace, info, limits, replies },
-        { timeoutMs: limits.timeMs + 5_000, maxBytes: 6 * Math.max(limits.answerBytes, MODEL_LIMITS.promptBytes) + 4096 });
+        { timeoutMs: limits.timeMs + 5_000, maxBytes: Math.max(6 * limits.answerBytes, MODEL_LIMITS.promptJsonBytes) + 4096 });
       return checkedStep(r.status === 200 ? JSON.parse(r.text) : null, limits) ?? { ok: false, error: 'The sandbox returned nothing usable.' };
     } catch (err) {
       return { ok: false, error: /timed out/.test(String((err as Error)?.message)) ? `The app ran out of time (${limits.timeMs / 1000} seconds), and the runner stopped it.` : 'The sandbox failed.' };

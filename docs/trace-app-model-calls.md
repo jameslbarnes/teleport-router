@@ -17,7 +17,8 @@ A request that wants a model carries a declaration with fixed fields and nothing
 ```
 
 - `provider` is `redpill` or `tinfoil`. There is no field for an address: the runner knows each provider's endpoint.
-- `calls` is at most 8, `prompt_bytes` at most 256 KB, `reply_tokens` at most 4096.
+- `calls` is at most 8 and `reply_tokens` at most 4096.
+- `prompt_bytes` may be as large as a whole trace plus 64 KB for the question: 16 MB and 64 KB, since a trace is at most 16 MB. There is no other ceiling. In practice the model's context window is the limit, and a provider refuses a longer prompt; the call then fails with a sentence saying so. The owner still sees the declared size before allowing the run, and the gateway still refuses a prompt larger than what was declared. Until Nov 28, 2026 the ceiling was 256 KB, and owner tools older than Router plugin 0.6.6 still refuse a larger declaration as malformed; Router tells both the requester and the owner this when a request declares more than 256 KB.
 - Unknown fields are refused.
 - `reply_tokens` covers the model's reasoning as well as its answer. A model that reasons first can spend a small reply size before it writes anything; the call then fails with a sentence saying the reply ran out of its tokens. A few hundred is a sensible floor.
 
@@ -27,7 +28,7 @@ Router writes what the owner reads from these fields (`describeModelUse`): the m
 
 The sandbox stays as it is: no network, timers or keys. The app's function is `analyze(trace, info, replies)`. `replies` holds the model's replies so far, and is empty the first time. Returning a string is the answer, as before. Returning `{ask: prompt}` asks the model one thing: the runner sends the prompt through the gateway and runs the function again from the start, in a fresh sandbox container, with the reply added (`runWithModel`). The model sees only the prompts the app returned, and the app sees replies only as arguments. Apps that never return `{ask}` behave exactly as before; an app that asks without declaring a model fails with "The app asked for a model but declared none."
 
-The sandbox measures a prompt before copying it out, as it does an answer, and refuses one over 256 KB, an empty one, or one with a lone surrogate (which could not be sent unchanged). The gateway then holds it to the declared size.
+The sandbox measures a prompt before copying it out, as it does an answer, and refuses one larger than a whole trace and 64 KB, an empty one, or one with a lone surrogate (which could not be sent unchanged). A prompt travels as a JSON string, out of the sandbox and to the provider, where quotes, backslashes and line breaks take two bytes and other control characters six. So the sandbox also refuses a prompt that would take more than twice the prompt limit as JSON (32.1 MB): any text without those control characters fits, and the runner's memory stays bounded. Measured on Nov 28, 2026 (Node, Windows, heap capped at 384 MB): the largest prompt made of a whole 16 MB trace peaked at about 250 MB in the sandbox and 260 MB in the runner, and the worst prompt the bound allows (16 MB of quotes, 32 MB as JSON) at about 360 MB and 430 MB, against 768 MB for each container. The runner may hold two runs at once, so two worst-case prompts at the same moment would come close to its limit. The gateway then holds a prompt to the declared size, and to the same JSON bound.
 
 A model's reply is untrusted text. It reaches only the sandboxed app, never the runner's own logic.
 
@@ -74,6 +75,7 @@ The requester's own agent tooling must keep the key out of their uploaded traces
 - Router: `TRACE_MODELS=redpill,tinfoil` (or one of them). Unset, every request that declares a model is refused.
 - The runner and sandbox: an image that contains this code, pinned in `subhost/runner.base.json` and `subhost/sandbox.base.json`, and `REDPILL_RELEASES` in the runner's spec for RedPill. Both base files pin an image that has this code. Production sets `TRACE_MODELS=redpill` in `docker-compose.template.yml`.
 - The runner runs the gateway code in its pinned image. A change to that code, such as the sentence for a reply that ran out of tokens, reaches the enclave only when both base files pin an image built from it. Until then the older image answers "sent a reply without text".
+- Prompts over 256 KB (Nov 28, 2026) need the same: until both base files pin an image built with that change, the runner refuses such a declaration at prepare ("The model declaration is malformed.") and the sandbox refuses such a prompt.
 - A change to `REDPILL_RELEASES` changes the runner's measured spec, so it needs `node subhost/embed.mjs`, a deploy, and owners' tools on a checkout with the same list.
 
 ## Code

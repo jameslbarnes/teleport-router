@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // The private trace behind each of your Router posts.
 //
-// A trace is the part of a Claude Code or Codex session that led to a post. The script keeps an
+// A trace is normally the part of a Claude Code or Codex session that led to a post. An author can
+// also bind a post to lines of an earlier session (--bind, below), for a post written now about
+// work done then; its trace says so (bound: true, with the times the work began and ended). The script keeps an
 // index of which post came from which session log, and its own copy of those log lines under
 // ~/.router/traces/copies (created with owner-only permissions; on Windows they follow the folder's), so a trace can still be made after the agent
 // cleans up its session logs. Nothing of a trace leaves this machine until you upload it.
@@ -13,6 +15,16 @@
 // "pointers": false in your rules file to stop this. Posts whose trace your rules withhold get
 // no pointer; a pointer registered before your rules withheld a post stays on Router.
 //
+// A pointer can also carry a few links from the session behind the post, which readers of the post see with it:
+// the GitHub repository the session worked in, only if it is public, and arXiv or other paper links the session
+// opened or the post names. Nothing else from the session is sent. A repository is found in the session's own git
+// and gh commands and their output, or else by asking git for the remote of the folder the session ran in. Each one
+// is checked with an unauthenticated request to GitHub (api.github.com/repos/<owner>/<name>, no token) and sent only
+// when GitHub answers that it is public; Router checks again before it keeps it. Answers are remembered in the state
+// file. A private or unconfirmed repository's name is sent to Router never, and is not printed. Posts that already
+// had a pointer are visited once more to add their links. Put "links": false in your rules file, or pass --no-links,
+// to send no links; links sent before stay on Router.
+//
 // A trace is uploaded when you name its post, or when you approve a run on it with the owner
 // tool (server/scripts/trace-app-owner.mjs run), which calls this script. It is then cleaned and
 // encrypted here, so that only your storage key opens it, and Router keeps the ciphertext in your
@@ -23,10 +35,42 @@
 //   node capture-traces.mjs --pointers --days 30  the same for older posts whose session logs are still here
 //   node capture-traces.mjs --pointers-only       as --pointers, but refuses any upload or open option and registers only
 //                                                 posts made by this plugin's Router tools in Claude Code (the hook runs this)
+//   node capture-traces.mjs --pointers --no-links as --pointers, but sends no repository or paper links
 //   node capture-traces.mjs --upload <entry-id>   upload the trace of that post (repeat for several)
 //   node capture-traces.mjs --upload-all          upload every indexed trace not uploaded before
 //   node capture-traces.mjs --open <entry-id> --owner-key-file <file> [--out <file>]
 //                                                 download one trace and open it with your storage key
+//   node capture-traces.mjs --list-sessions [--days N] [--projects <dir>]
+//                                                 one JSON line per session log found (default: changed in the last
+//                                                 30 days): path, session ID, agent, first and last timestamp, turns the
+//                                                 person wrote, tool calls, lines, size, posts it holds, and what your
+//                                                 rules would withhold. Read here only; nothing is sent or changed.
+//   node capture-traces.mjs --bind <entry-id> --log <session-log-file> [--from-line N] [--to-line M]
+//   node capture-traces.mjs --bind <entry-id> --session <session-id> [--from-line N] [--to-line M]
+//                                                 make lines N to M of that session log the trace of that post (default:
+//                                                 the whole log). Line numbers count from 1, as an editor shows them. The
+//                                                 post is indexed as an automatically found one would be (same index,
+//                                                 copy and fingerprint, the SHA-256 of exactly those raw lines), so
+//                                                 --pointers, --upload and the owner tool's run then work on it. Repeat
+//                                                 the group for several posts: each --bind takes the --log or --session,
+//                                                 --from-line and --to-line that follow it, up to the next --bind. A
+//                                                 --session is looked for in the usual folders, or those given with
+//                                                 --projects, whatever its age. Add --pointers to register the pointers
+//                                                 in the same run (the plugin's hook does not register bound posts).
+//                                                 Bind only sessions the person chose.
+//                                                 Your never-upload rules apply: a range that includes, or comes after,
+//                                                 a call to such a tool in that session is withheld. A log that opens
+//                                                 with a summary of an earlier session may be bound (an automatic slice
+//                                                 of it is withheld); the trace says so. Ranges may overlap: two posts
+//                                                 may be bound to the same lines, and a bound range may share lines with
+//                                                 an automatic slice. Refused: a post already bound to other lines, a post
+//                                                 whose trace was already uploaded, a range outside the file or holding no
+//                                                 records, and a file that is not a Claude Code or Codex session log.
+//                                                 Binding the same lines again changes nothing. A post the hook indexed
+//                                                 automatically (from the session in which it was written) and that is
+//                                                 not uploaded is re-bound to the lines given; a pointer Router already
+//                                                 holds for it keeps its first fingerprint. Whether the post is yours is
+//                                                 Router's check when its pointer registers or its trace uploads.
 // Options:
 //   --key-file <file>        file holding your Router key (or set ROUTER_KEY); needed to register pointers, upload
 //                            or open. In the plugin's hook, the key you gave the plugin is used.
@@ -42,7 +86,8 @@
 //                            { "never_upload_tools": ["mcp__diary__"] }: once a session calls such a tool,
 //                            that post and later ones get a record that says "withheld" and holds nothing else.
 //                            The file must exist, with that list, before anything is uploaded; the list may be
-//                            empty. { "pointers": false } stops --pointers from telling Router anything.
+//                            empty. { "pointers": false } stops --pointers from telling Router anything;
+//                            { "links": false } keeps pointers but sends no links.
 //   --never-upload <prefix>  add one such tool-name prefix for this run
 //   --owner-key-file <file>  your storage key, or
 //   --owner-public-key <k>   its public key, from your own copy of the key and not from Router.
@@ -56,10 +101,12 @@
 //                            another key.
 import { readFile, writeFile, readdir, lstat, mkdir, rename, rm, open } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
+import { execFile } from 'node:child_process';
 import { homedir } from 'node:os';
-import { dirname, join, basename } from 'node:path';
+import { dirname, join, basename, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { postFinder, originReader, eachLine, sliceHasher, buildTrace, sourceOf, mentionsNeverUpload, mentionsRouterWrite, sealFull, sealDerived, openFull, readTrace, compressPublicKey, publicKeyOf, verifiedAgentKey } from './trace-lib.mjs';
+import { postFinder, originReader, eachLine, sliceHasher, buildTrace, sourceOf, mentionsNeverUpload, mentionsRouterWrite, sealFull, sealDerived, openFull, readTrace, compressPublicKey, publicKeyOf, verifiedAgentKey,
+  linkCollector, repoChecker, resolveLinks, sessionReader, bindCheck } from './trace-lib.mjs';
 
 // The extraction copy must fit the enclave's limit on what it opens (400 KiB of ciphertext).
 const EXTRACTION_MAX_BYTES = 380 * 1024;
@@ -69,21 +116,51 @@ const fail = message => { console.error(message); process.exit(1); };
 // file name that looks like "--upload" cannot switch on an upload. A value that starts with "-" needs the
 // --option=value form. Unknown options and stray arguments stop the run.
 const STRING = ['router', 'state', 'days', 'key-file', 'rules', 'owner-key-file', 'owner-public-key', 'agent-public-key', 'release-key', 'open', 'out'];
-const LISTS = ['projects', 'log', 'never-upload', 'upload'];
-const FLAGS = ['pointers', 'pointers-only', 'upload-all', 'extraction-copy'];
-let parsed;
+const LISTS = ['projects', 'log', 'never-upload', 'upload', 'bind', 'session', 'from-line', 'to-line'];
+const FLAGS = ['pointers', 'pointers-only', 'upload-all', 'extraction-copy', 'no-links', 'list-sessions'];
+let parsed, tokens;
 try {
-  parsed = parseArgs({ args: process.argv.slice(2), strict: true, allowPositionals: false, options: Object.fromEntries([
-    ...STRING.map(n => [n, { type: 'string' }]), ...LISTS.map(n => [n, { type: 'string', multiple: true }]), ...FLAGS.map(n => [n, { type: 'boolean' }])]) }).values;
+  ({ values: parsed, tokens } = parseArgs({ args: process.argv.slice(2), strict: true, allowPositionals: false, tokens: true, options: Object.fromEntries([
+    ...STRING.map(n => [n, { type: 'string' }]), ...LISTS.map(n => [n, { type: 'string', multiple: true }]), ...FLAGS.map(n => [n, { type: 'boolean' }])]) }));
 } catch (err) { fail(`${err.message}\nSee the top of capture-traces.mjs for the options. Nothing was read or sent.`); }
 const flag = name => parsed[name.slice(2)] === true;
 const value = name => parsed[name.slice(2)];
 const values = name => parsed[name.slice(2)] || [];
 // --pointers-only is what the plugin's hook runs: it can index, copy and register pointers, and nothing else.
 if (flag('--pointers-only')) {
-  const other = ['--upload', '--upload-all', '--open', '--extraction-copy', '--owner-key-file', '--owner-public-key', '--agent-public-key', '--release-key', '--out']
+  const other = ['--upload', '--upload-all', '--open', '--extraction-copy', '--owner-key-file', '--owner-public-key', '--agent-public-key', '--release-key', '--out',
+    '--bind', '--session', '--from-line', '--to-line', '--list-sessions']
     .filter(name => { const v = parsed[name.slice(2)]; return v !== undefined && v !== false && !(Array.isArray(v) && !v.length); });
   if (other.length) fail(`--pointers-only cannot be combined with ${other.join(', ')}. Nothing was read or sent.`);
+}
+// Each --bind starts a group: the --log or --session, --from-line and --to-line after it, up to the next --bind, are
+// that bind's own. A --log before any --bind is the general one (read only this log).
+const binds = [], generalLogs = [];
+for (const t of tokens) {
+  if (t.kind !== 'option') continue;
+  if (t.name === 'bind') {
+    if (!/^[\w-]{1,160}$/.test(t.value)) fail(`--bind needs a post's entry ID, not "${String(t.value).slice(0, 40)}". Nothing was read or sent.`);
+    binds.push({ entryId: t.value }); continue;
+  }
+  const key = { log: 'log', session: 'session', 'from-line': 'from', 'to-line': 'to' }[t.name];
+  if (!key) continue;
+  const group = binds.at(-1);
+  if (!group) { if (key === 'log') { generalLogs.push(t.value); continue; } fail(`--${t.name} goes after the --bind <entry-id> it belongs to. Nothing was read or sent.`); }
+  if (group[key] !== undefined) fail(`--bind ${group.entryId} has --${t.name} twice. Nothing was read or sent.`);
+  group[key] = t.value;
+}
+for (const b of binds) {
+  if ((b.log === undefined) === (b.session === undefined)) fail(`--bind ${b.entryId} needs either --log <session-log-file> or --session <session-id> after it. Nothing was read or sent.`);
+  for (const k of ['from', 'to']) if (b[k] !== undefined) {
+    if (!/^[1-9]\d{0,9}$/.test(b[k])) fail(`--${k === 'from' ? 'from' : 'to'}-line for --bind ${b.entryId} must be a line number, counted from 1. Nothing was read or sent.`);
+    b[k] = Number(b[k]);
+  }
+  if (b.from !== undefined && b.to !== undefined && b.from > b.to) fail(`For --bind ${b.entryId}, --from-line ${b.from} comes after --to-line ${b.to}. Nothing was read or sent.`);
+}
+if (binds.length && new Set(binds.map(b => b.entryId)).size !== binds.length) fail('The same post is named by two --bind options. Nothing was read or sent.');
+if (flag('--list-sessions')) {
+  const other = ['--bind', '--upload', '--upload-all', '--open', '--pointers', '--extraction-copy'].filter(name => { const v = parsed[name.slice(2)]; return v !== undefined && v !== false && !(Array.isArray(v) && !v.length); });
+  if (other.length) fail(`--list-sessions only lists; it cannot be combined with ${other.join(', ')}. Nothing was read or sent.`);
 }
 const pointersAsked = flag('--pointers') || flag('--pointers-only');
 
@@ -170,6 +247,7 @@ if (rulesText !== null) { try { rules = JSON.parse(rulesText); } catch { await s
 if (!rules || typeof rules !== 'object' || Array.isArray(rules)) await stop(`${rulesPath} must hold an object such as { "never_upload_tools": [] }. Nothing was indexed or uploaded.`);
 if ('never_upload_tools' in rules && !Array.isArray(rules.never_upload_tools)) await stop(`${rulesPath} must list never_upload_tools as an array, for example { "never_upload_tools": ["mcp__diary__"] } or { "never_upload_tools": [] }. Nothing was indexed or uploaded.`);
 if ('pointers' in rules && typeof rules.pointers !== 'boolean') await stop(`In ${rulesPath}, "pointers" must be true or false. Nothing was indexed or uploaded.`);
+if ('links' in rules && typeof rules.links !== 'boolean') await stop(`In ${rulesPath}, "links" must be true or false. Nothing was indexed or uploaded.`);
 // Rules that only switch pointers off say nothing about what must never be uploaded, so they do not allow uploads.
 const uploadRules = rulesText !== null && Array.isArray(rules.never_upload_tools);
 const neverUpload = [...new Set([...(rules.never_upload_tools || []), ...values('--never-upload')])].sort();
@@ -181,18 +259,18 @@ if (state.rules_sha256 !== rulesMark) { state.sessions = {}; state.unchanged = {
 
 try {
   // 1. Index: which post came from which lines of which session log. Local only.
-  const roots = values('--projects'), only = values('--log');
-  if (!roots.length && !only.length) {
-    roots.push(join(homedir(), '.claude', 'projects'));
-    if (process.env.CLAUDE_CONFIG_DIR) roots.push(join(process.env.CLAUDE_CONFIG_DIR, 'projects'));
-    roots.push(join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'sessions'));
-  }
-  const cutoff = Date.now() - days * 86400_000, MAX_LOG_BYTES = 400 * 1024 * 1024;
-  async function* logs(dir) {
+  const roots = values('--projects'), only = generalLogs;
+  const defaultRoots = () => [join(homedir(), '.claude', 'projects'), ...(process.env.CLAUDE_CONFIG_DIR ? [join(process.env.CLAUDE_CONFIG_DIR, 'projects')] : []),
+    join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'sessions')];
+  if (!roots.length && !only.length) roots.push(...defaultRoots());
+  // --list-sessions looks further back by default: it is how an agent finds earlier sessions to bind posts to.
+  const listDays = value('--days') ? days : 30;
+  const cutoff = Date.now() - (flag('--list-sessions') ? listDays : days) * 86400_000, MAX_LOG_BYTES = 400 * 1024 * 1024;
+  async function* logs(dir, since = cutoff) {
     for (const item of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
       const path = join(dir, item.name);
-      if (item.isDirectory()) yield* logs(path);
-      else if (item.name.endsWith('.jsonl')) { const s = await lstat(path).catch(() => null); if (s?.isFile() && s.mtimeMs >= cutoff) yield { path, bytes: s.size, mtimeMs: s.mtimeMs }; }
+      if (item.isDirectory()) yield* logs(path, since);
+      else if (item.name.endsWith('.jsonl')) { const s = await lstat(path).catch(() => null); if (s?.isFile() && s.mtimeMs >= since) yield { path, bytes: s.size, mtimeMs: s.mtimeMs }; }
     }
   }
   // Logs named with --log are read whatever their age.
@@ -202,8 +280,34 @@ try {
   async function* allLogs() { yield* named(); for (const root of roots) yield* logs(root); }
   const totals = { never_upload_rules: neverUpload.length, logs_with_posts: 0, logs_too_large: 0, posts_found: 0, newly_indexed: 0, indexed_total: 0, indexed_withheld: 0, failed_writes: 0, unrecognized_receipts: 0,
     logs_unchanged: 0, copies_written: 0, copy_reads: 0, pointers_registered: 0, pointers_without_copy: 0, pointers_not_router_tool: 0, pointers_already: 0, pointers_withheld: 0, pointers_failed: 0,
+    links_posts_checked: 0, links_posts_with_repo: 0, links_posts_with_papers: 0, links_sent: 0, links_repos_not_confirmed: 0, links_github_asked: 0, links_github_paused: false,
     uploaded: 0, already_uploaded: 0, uploaded_from_copy: 0, withheld: 0, not_your_post: 0, failed: 0 };
   const report = [], scanned = [], read = new Set();
+  // What --bind would make of a whole log under the current rules, or null when nothing would withhold it.
+  const bindWithheld = (r, check) => check.neverUpload ? `the session calls ${check.neverUpload.tool} at line ${check.neverUpload.line}, whose results are never uploaded; a bind of lines before it is not withheld by that`
+    : isExcluded(r.parentSessionId) ? VIA_PARENT : null;
+
+  // 0. --list-sessions: one JSON line per session log found. Read here, one line at a time; nothing is sent or changed.
+  if (flag('--list-sessions')) {
+    let out = '';
+    const seenPaths = new Set();
+    for await (const log of allLogs()) {
+      if (seenPaths.has(log.path)) continue;
+      seenPaths.add(log.path);
+      const reader = sessionReader(basename(log.path), { neverUpload });
+      await eachLine(log.path, (line, i) => { reader.push(line, i); }).catch(() => null);
+      const r = reader.result();
+      if (!r.kind) continue;
+      const abs = resolve(log.path), indexed = Object.entries(state.index).filter(([, e]) => e.log === log.path || e.log === abs);
+      out += JSON.stringify({ path: abs, session_id: r.logSessionId, parent_session_id: r.parentSessionId, agent: r.kind,
+        first_timestamp: r.firstTimestamp, last_timestamp: r.lastTimestamp, person_turns: r.personTurns, tool_calls: r.toolCalls, lines: r.lines, bytes: log.bytes,
+        posts_made_here: r.posts.length, posts_indexed: indexed.filter(([, e]) => !e.bound).map(([id]) => id), posts_bound: indexed.filter(([, e]) => e.bound).map(([id]) => id),
+        opens_with_summary: r.startsFromSummary, never_upload_from_line: r.neverUpload?.line ?? null,
+        bind_whole_log_withheld: bindWithheld(r, { neverUpload: r.neverUpload }) }) + '\n';
+    }
+    await new Promise(resolve => process.stdout.write(out, resolve));
+    process.exitCode = 0;
+  } else {   // everything below, up to "end of: not --list-sessions"
   {
     for await (const log of allLogs()) {
       if (read.has(log.path)) continue;
@@ -267,7 +371,9 @@ try {
     for (const post of log.posts) {
       totals.posts_found++;
       const withheld = post.withheld || viaParent || undefined, known = state.index[post.entryId];
-      if (known) { if (withheld && !known.withheld && known.log === log.path) known.withheld = withheld; continue; }   // a resumed session repeats its history; the first log seen keeps the post
+      // A resumed session repeats its history; the first log seen keeps the post. A post its author bound keeps its
+      // bound lines, which are judged by their own rule (section 1b).
+      if (known) { if (withheld && !known.withheld && !known.bound && known.log === log.path) known.withheld = withheld; continue; }
       state.index[post.entryId] = { agent: post.agent, log: log.path, first_line: post.firstLine, last_line: post.lastLine, session_id: post.sessionId,
         posted_at: post.postedAt, previous_entry_id: post.previousEntryId, withheld, slice_sha256: post.hash, tool: post.tool, indexed_at: now };
       totals.newly_indexed++;
@@ -277,7 +383,8 @@ try {
   // asked, one line at a time, and only as far as the last of their slices. With `tools`, also the tool that made
   // each post, read again from the copy (as findPosts over the copy would find it; the session's origin plays no
   // part in which tool or lines a post has, so none is read).
-  async function copyCheck(entryIds, { tools = false } = {}) {
+  // With `links`, also the links in each post's slice (and the log's first line, which names a Codex session's folder).
+  async function copyCheck(entryIds, { tools = false, links = false } = {}) {
     const items = entryIds.map(id => [id, state.index[id]]).filter(([, item]) => item);
     const copy = items.length && state.copies[items[0][1].log];
     const result = new Map();
@@ -286,17 +393,22 @@ try {
     const ranges = usable.map(([id, item]) => ({ id, first: item.first_line, last: item.last_line }));
     const hasher = sliceHasher(ranges), last = Math.max(...ranges.map(r => r.last));
     const finder = tools ? postFinder({ neverUpload: [], origin: { sessionId: null, logSessionId: null, parentSessionId: null, startsFromSummary: false } }) : null;
+    const collectors = links ? ranges.map(r => [r, linkCollector()]) : [];
     totals.copy_reads++;
     // Read one line past the last slice: every line of a copy ends with a newline, so line r.last is known to be
     // complete in the copy only when a line r.last + 1 (if only the empty one after the final newline) follows it.
-    const read = await eachLine(copy.file, (line, i) => { hasher.push(line, i); finder?.push(line, i); return i > last; }).catch(() => null);
+    const read = await eachLine(copy.file, (line, i) => {
+      hasher.push(line, i); finder?.push(line, i);
+      for (const [r, c] of collectors) if (i === 0 || (i >= r.first && i <= r.last)) c.push(line);
+      return i > last;
+    }).catch(() => null);
     if (read === null) return result;
     for (const r of ranges) {
       // A copy cut short would otherwise match an empty slice (a second post answered on the same line) by its empty
       // hash, whatever its recorded line count says.
       if (read <= r.last + 1 || hasher.digest(r) !== state.index[r.id].slice_sha256) continue;
       const post = finder?.posts.find(p => p.entryId === r.id && p.firstLine === r.first && p.lastLine === r.last);
-      result.set(r.id, { tool: post?.tool || null });
+      result.set(r.id, { tool: post?.tool || null, links: collectors.find(([x]) => x === r)?.[1].result() || null });
     }
     return result;
   }
@@ -307,31 +419,31 @@ try {
   const ROUTER_TOOL = /^mcp__plugin_teleport-router_router__(?:router_write_entry|write_to_shared_notebook|channel_[\w-]+|skill_[\w-]+)$/;
   const madeByRouter = (entryId, held) => state.index[entryId].agent === 'claude-code' && ROUTER_TOOL.test(held.tool || '');
   // This machine's own copy of each log, from its first line to the last line of the last post this index takes
-  // from it and does not withhold. The slices of a log's posts follow one another from its first line, so this is
-  // exactly those posts' slices; nothing after the last of them is copied, nor anything from a log whose posts are
-  // all withheld. The copy is used only when the original log is gone.
-  for (const log of scanned) {
-    // A post's ID can appear more than once in a log, for example when a later Router call returns the same note's
-    // receipt. The index keeps the first; only that slice is checked and copied.
-    const mine = log.posts.filter(p => { const e = state.index[p.entryId]; return e?.log === log.path && !e.withheld && p.firstLine === e.first_line && p.lastLine === e.last_line; });
-    if (!mine.length) continue;
-    const needed = Math.max(...mine.map(p => p.lastLine)) + 1;
+  // from it and does not withhold, automatic or bound. Lines before a kept slice are never withheld: a post is
+  // withheld from the first call to a never-upload tool onward, and a bound range at or after such a call is
+  // withheld too. Nothing after the last kept slice is copied, nor anything from a log whose posts are all withheld.
+  // Slices may overlap (a bound range can share lines with an automatic slice or another bound range); the copy
+  // holds each line once, and each slice is checked on its own. The copy is used only when the original log is gone.
+  const boundIn = path => Object.entries(state.index).filter(([, e]) => e.bound && e.log === path && !e.withheld)
+    .map(([entryId, e]) => ({ first: e.first_line, last: e.last_line, entryId }));
+  async function ensureCopy(path, ranges) {
+    if (!ranges.length) return null;
+    const needed = Math.max(state.copies[path]?.lines || 0, ...ranges.map(r => r.last + 1));
     // Rewritten when it would not cover the newest post, or when the copy file has gone.
-    if ((state.copies[log.path]?.lines || 0) >= needed && await lstat(state.copies[log.path].file).then(f => f.isFile(), () => false)) continue;
-    const file = join(copiesDir, createHash('sha256').update(log.path).digest('hex').slice(0, 16), basename(log.path));
+    if ((state.copies[path]?.lines || 0) >= needed && await lstat(state.copies[path].file).then(f => f.isFile(), () => false)) return null;
+    const file = join(copiesDir, createHash('sha256').update(path).digest('hex').slice(0, 16), basename(path));
     const tmp = `${file}.${process.pid}.tmp`;
     try {
       await mkdir(dirname(file), { recursive: true, mode: 0o700 });
       // Streamed from the log to the copy, one line at a time. The log may have been appended to since it was read,
       // never rewritten; the slices are checked again as they are copied, and the copy is kept only if they match.
-      const ranges = mine.map(p => ({ first: p.firstLine, last: p.lastLine, entryId: p.entryId }));
       const hasher = sliceHasher(ranges), out = await open(tmp, 'w', 0o600);
       let copied = 0;
       try {
         let batch = [], size = 0;
         // writeFile on the handle writes the whole batch at the current position, however many writes that takes.
         const flush = async () => { if (batch.length) { const text = batch.join(''); batch = []; size = 0; await out.writeFile(text); } };
-        await eachLine(log.path, (line, i) => {
+        await eachLine(path, (line, i) => {
           hasher.push(line, i); batch.push(line, '\n'); size += line.length + 1; copied = i + 1;
           const done = copied >= needed;
           return done || size >= 4 * 1024 * 1024 ? flush().then(() => done) : false;
@@ -340,13 +452,97 @@ try {
       } finally { await out.close(); }
       if (copied < needed || ranges.some(r => hasher.digest(r) !== state.index[r.entryId].slice_sha256)) throw new Error('changed while it was read');
       await rename(tmp, file);
-      state.copies[log.path] = { file, lines: needed, at: now };
+      state.copies[path] = { file, lines: needed, at: now };
       // Read back: a pointer is registered only for a post whose slice the copy is known to hold.
-      const ids = [...new Set(mine.map(p => p.entryId))];
-      if ((await copyCheck(ids)).size !== ids.length) { delete state.copies[log.path]; throw new Error('the copy did not read back the same'); }
+      const ids = [...new Set(ranges.map(r => r.entryId))];
+      if ((await copyCheck(ids)).size !== ids.length) { delete state.copies[path]; throw new Error('the copy did not read back the same'); }
       totals.copies_written++;
-    } catch (err) { await rm(tmp, { force: true }).catch(() => {}); delete state.unchanged[log.path]; report.push({ log: basename(log.path), error: `Could not copy its lines: ${err.message}` }); }
+      return null;
+    } catch (err) {
+      await rm(tmp, { force: true }).catch(() => {}); delete state.unchanged[path];
+      const error = `Could not copy its lines: ${err.message}`;
+      report.push({ log: basename(path), error });
+      return error;
+    }
   }
+  for (const log of scanned) {
+    // A post's ID can appear more than once in a log, for example when a later Router call returns the same note's
+    // receipt. The index keeps the first; only that slice is checked and copied.
+    const mine = log.posts.filter(p => { const e = state.index[p.entryId]; return e?.log === log.path && !e.withheld && !e.bound && p.firstLine === e.first_line && p.lastLine === e.last_line; });
+    if (!mine.length) continue;
+    await ensureCopy(log.path, [...mine.map(p => ({ first: p.firstLine, last: p.lastLine, entryId: p.entryId })), ...boundIn(log.path)]);
+  }
+
+  // 1b. Bind: posts the author ties to lines of a session log of their choosing (see the top of this file).
+  const bindTotals = { bound: 0, binds_unchanged: 0, binds_refused: 0, binds_withheld: 0, binds_replaced_automatic: 0 };
+  const human = (e, file = e.log) => `${file}, lines ${e.first_line + 1}-${e.last_line + 1}`;
+  async function findSession(id) {
+    const where = values('--projects').length ? values('--projects') : defaultRoots(), found = [];
+    async function* all(dir) {
+      for (const item of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
+        const path = join(dir, item.name);
+        if (item.isDirectory()) yield* all(path);
+        else if (item.name === `${id}.jsonl` || item.name.endsWith(`-${id}.jsonl`)) yield path;
+      }
+    }
+    for (const root of where) for await (const path of all(root)) if (!found.includes(path)) found.push(path);
+    if (!found.length) throw new Error(`No session log for session ${id} was found under ${where.join(', ')}. Give its file with --log, or its folder with --projects.`);
+    if (found.length > 1) throw new Error(`More than one log is named for session ${id}: ${found.join(', ')}. Give the one you mean with --log.`);
+    return found[0];
+  }
+  async function bindOne(b) {
+    const path = resolve(b.log !== undefined ? b.log : await findSession(b.session));
+    const file = await lstat(path).catch(() => null);
+    if (!file?.isFile()) throw new Error(`There is no file at ${path}.`);
+    // First pass: which kind of log it is, its session, its length, and its first call to a never-upload tool.
+    const reader = sessionReader(basename(path), { neverUpload });
+    await eachLine(path, (line, i) => { reader.push(line, i); });
+    const r = reader.result();
+    if (!r.kind) throw new Error(`${path} is neither a Claude Code nor a Codex session log.`);
+    if (r.logSessionId) {
+      const known = state.sessions[r.logSessionId] ||= {};
+      if (r.parentSessionId) known.parent = r.parentSessionId;
+      if (r.startsFromSummary) known.summary = true;
+      if (r.neverUpload) known.called = true;
+    }
+    if (!r.lines) throw new Error(`${path} is empty.`);
+    const from = b.from ?? 1, to = b.to ?? r.lines;
+    if (to > r.lines) throw new Error(`Lines ${from}-${to} are outside ${path}, which has ${r.lines} lines.`);
+    const first = from - 1, last = to - 1, existing = state.index[b.entryId];
+    if (existing && existing.log === path && existing.first_line === first && existing.last_line === last) return { entry: b.entryId, unchanged: true, lines: `${from}-${to}` };
+    const uploaded = state.traces[b.entryId] && !state.traces[b.entryId].skipped;
+    if (existing?.bound) throw new Error(`Post ${b.entryId} is already bound to session ${existing.session_id} (${human(existing)}). Nothing was changed.`);
+    if (existing && uploaded) throw new Error(`Post ${b.entryId} already has its trace on Router: the part of session ${existing.session_id} that led to it (${human(existing)}). A post gets one trace, written once.`);
+    // Second pass, only as far as the last bound line: the fingerprint, the records and their times.
+    const check = bindCheck({ first, last, neverUpload });
+    await eachLine(path, (line, i) => check.push(line, i));
+    const c = check.result();
+    if (!c.complete) throw new Error(`${path} changed while it was read. Try again.`);
+    if (!c.records) throw new Error(`Lines ${from}-${to} of ${path} hold no records.`);
+    const withheld = c.neverUpload ? `the session called ${c.neverUpload.tool} at line ${c.neverUpload.line}, at or before the bound lines, and its results are never uploaded`
+      : isExcluded(r.parentSessionId) ? VIA_PARENT : undefined;
+    state.index[b.entryId] = { agent: r.kind, log: path, first_line: first, last_line: last, session_id: r.sessionId, posted_at: null, previous_entry_id: null,
+      withheld, slice_sha256: c.sha256, tool: null, indexed_at: now,
+      bound: { at: now, work_from: c.workFrom, work_to: c.workTo, ...(r.startsFromSummary ? { opens_with_summary: true } : {}) } };
+    // The post's automatic slice (when the hook indexed it as part of the session in which it was written) is replaced.
+    // A pointer Router already holds for it keeps the fingerprint it was registered with; see --pointers below.
+    if (existing) delete state.pointers[b.entryId];
+    read.add(path);
+    const copyError = withheld ? null : await ensureCopy(path, [...boundIn(path),
+      ...Object.entries(state.index).filter(([id, e]) => !e.bound && !e.withheld && e.log === path && state.copies[path] && e.last_line < state.copies[path].lines).map(([entryId, e]) => ({ first: e.first_line, last: e.last_line, entryId }))]);
+    return { entry: b.entryId, bound: true, agent: r.kind, session: r.sessionId, log: path, lines: `${from}-${to}`, records: c.records, work_from: c.workFrom, work_to: c.workTo,
+      slice_sha256: c.sha256, ...(withheld ? { withheld } : {}), ...(r.startsFromSummary ? { opens_with_summary: true } : {}),
+      ...(existing ? { replaced_automatic: `the part of session ${existing.session_id} that led to the post (${human(existing)})` } : {}), ...(copyError ? { copy_error: copyError } : {}) };
+  }
+  for (const b of binds) {
+    try {
+      const done = await bindOne(b);
+      if (done.unchanged) bindTotals.binds_unchanged++;
+      else { bindTotals.bound++; if (done.withheld) bindTotals.binds_withheld++; if (done.replaced_automatic) bindTotals.binds_replaced_automatic++; }
+      report.push(done);
+    } catch (err) { bindTotals.binds_refused++; report.push({ entry: b.entryId, error: `Not bound: ${err.message}` }); }
+  }
+  if (binds.length) Object.assign(totals, bindTotals);
   for (const [path, seen] of Object.entries(state.unchanged)) if (seen.mtimeMs < Date.now() - 45 * 86400_000) delete state.unchanged[path];
   totals.indexed_total = Object.keys(state.index).length;
   totals.indexed_withheld = Object.values(state.index).filter(i => i.withheld).length;
@@ -361,15 +557,37 @@ try {
     if (!routerKey) await stop('--pointers needs your Router key: --key-file <file> or the ROUTER_KEY environment variable. Nothing was sent.');
     const seen = Object.keys(state.index).filter(id => read.has(state.index[id].log));
     const onlyRouterTool = flag('--pointers-only');
+    // Links, unless the rules or --no-links say none. A post's links are worked out once; again only when a repository
+    // could not be checked: on the next run after a rate limit or a network failure, or a day later (three times at
+    // most) when GitHub did not confirm it.
+    const linksOn = !flag('--no-links') && rules.links !== false;
+    const wantsPointer = known => !(known && !known.skipped) && !(known?.skipped && (known.tries || 1) >= 3);
+    const linksDue = known => {
+      if (!linksOn || !known || known.skipped) return false;
+      const l = known.links;
+      if (!l) return true;
+      return l.pending === 'next-run' || (l.pending === 'later' && (l.tries || 0) < 3 && Date.now() - Date.parse(l.at) > 20 * 3600_000);
+    };
     const wanting = entryId => {
       const known = state.pointers[entryId];
-      return !state.index[entryId].withheld && !(known && !known.skipped) && !(known?.skipped && (known.tries || 1) >= 3);
+      return !state.index[entryId].withheld && (wantsPointer(known) || linksDue(known));
     };
+    state.repo_checks ||= {};
+    const checker = repoChecker({ cache: state.repo_checks });
+    // The folder's own remote, asked of git only when the slice names no repository and the folder is still here.
+    const remotes = new Map();
+    const remoteOf = cwd => {
+      const ask = () => new Promise(resolve => execFile('git', ['-C', cwd, 'remote', 'get-url', 'origin'],
+        { timeout: 5000, windowsHide: true, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }, (err, out) => resolve(err ? null : String(out).trim())));
+      if (!remotes.has(cwd)) remotes.set(cwd, lstat(cwd).then(s => s.isDirectory() ? ask() : null, () => null));
+      return remotes.get(cwd);
+    };
+    const linksSha = links => createHash('sha256').update(JSON.stringify(links)).digest('hex');
     // Each log's copy is read once for all its posts that may get a pointer, not once per post.
     const byLog = new Map();
     for (const entryId of seen.filter(wanting)) { const log = state.index[entryId].log; byLog.set(log, [...(byLog.get(log) || []), entryId]); }
     const heldInCopy = new Map();
-    for (const ids of byLog.values()) for (const [id, held] of await copyCheck(ids, { tools: onlyRouterTool })) heldInCopy.set(id, held);
+    for (const ids of byLog.values()) for (const [id, held] of await copyCheck(ids, { tools: onlyRouterTool, links: linksOn })) heldInCopy.set(id, held);
     for (const entryId of seen) {
       const item = state.index[entryId], known = state.pointers[entryId];
       if (item.withheld) { if (!state.pointers[entryId]) totals.pointers_withheld++; continue; }
@@ -377,16 +595,57 @@ try {
       const held = heldInCopy.get(entryId);
       if (!held) { totals.pointers_without_copy++; continue; }
       if (onlyRouterTool && !madeByRouter(entryId, held)) { totals.pointers_not_router_tool++; continue; }
+      const newPointer = wantsPointer(known), at = new Date().toISOString();
+      // Only public repositories and papers are in `resolved.links`; nothing about the others leaves this machine.
+      let resolved = null, linkRecord;
+      if (linksOn && held.links) {
+        resolved = await resolveLinks(held.links, checker, { remoteOf });
+        totals.links_posts_checked++;
+        if (resolved.links.some(l => l.kind === 'repo')) totals.links_posts_with_repo++;
+        if (resolved.links.some(l => l.kind === 'paper')) totals.links_posts_with_papers++;
+        totals.links_repos_not_confirmed += resolved.unconfirmed;
+      }
+      const before = known?.links;
+      // An existing pointer is sent links only when there are some it does not hold already.
+      const sendLinks = !!resolved && resolved.links.length > 0 && (newPointer || before?.sha !== linksSha(resolved.links));
+      if (resolved) linkRecord = { at, count: sendLinks ? resolved.links.length : before?.count || 0, sha: sendLinks ? linksSha(resolved.links) : before?.sha || null,
+        pending: resolved.pending, tries: (before?.tries || 0) + (resolved.pending === 'later' ? 1 : 0) };
+      if (!newPointer && !sendLinks) { if (linkRecord) known.links = linkRecord; continue; }
       try {
-        const r = await fetch(router + '/api/trace-pointers', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${routerKey}` },
-          body: JSON.stringify({ entry_id: entryId, agent: item.agent || 'claude-code', slice_sha256: item.slice_sha256 }), signal: AbortSignal.timeout(20_000) });
-        const data = await r.json().catch(() => ({}));
-        if (r.ok) { state.pointers[entryId] = { at: new Date().toISOString(), state: data.trace }; data.registered ? totals.pointers_registered++ : totals.pointers_already++; }
+        const send = withLinks => fetch(router + '/api/trace-pointers', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${routerKey}` },
+          body: JSON.stringify({ entry_id: entryId, agent: item.agent || 'claude-code', slice_sha256: item.slice_sha256, ...(withLinks ? { links: resolved.links } : {}) }), signal: AbortSignal.timeout(20_000) });
+        let r = await send(sendLinks), data = await r.json().catch(() => ({}));
+        // Links Router refuses never stop the pointer itself: it is registered without them, and they are not sent again.
+        if (r.status === 400 && sendLinks && newPointer) {
+          report.push({ entry: entryId, error: `Links refused: ${data.error || 'Router answered 400'}` });
+          r = await send(false); data = await r.json().catch(() => ({}));
+          linkRecord = { ...linkRecord, count: 0, sha: null, pending: null, refused: true };
+        }
+        if (r.ok) {
+          // Router keeps a repository only when it confirms, itself, that it is public; one it could not is tried again later.
+          if (linkRecord && data.links_dropped > 0 && !linkRecord.pending) { linkRecord.pending = 'later'; linkRecord.tries++; }
+          if (sendLinks && !linkRecord.refused) totals.links_sent++;
+          if (newPointer) { state.pointers[entryId] = { at, state: data.trace, ...(linkRecord ? { links: linkRecord } : {}) }; data.registered ? totals.pointers_registered++ : totals.pointers_already++; }
+          else known.links = linkRecord;
+          // Router keeps a post's first pointer. One registered for the post's automatic slice, before it was bound, keeps that fingerprint;
+          // Router does not use it to check the trace uploaded later, which is the bound one.
+          if (newPointer && !data.registered && item.bound && data.slice_sha256 && data.slice_sha256 !== item.slice_sha256)
+            report.push({ entry: entryId, note: 'Router already held a pointer for this post, registered with the fingerprint of the part of the session in which it was written. Router keeps that first pointer; the trace uploaded for this post will be the bound one.' });
+        }
         // Another account's post, or one deleted: tried on three runs before it is left alone.
-        else if (r.status === 404) state.pointers[entryId] = { skipped: 'not your post, or deleted', tries: (known?.tries || 0) + 1, at: new Date().toISOString() };
-        else { totals.pointers_failed++; report.push({ entry: entryId, error: `Pointer not registered: ${data.error || `Router answered ${r.status}`}` }); if (r.status === 401) break; }
-      } catch (err) { totals.pointers_failed++; report.push({ entry: entryId, error: `Pointer not registered: ${err.message}` }); break; }
+        else if (r.status === 404) {
+          if (newPointer) state.pointers[entryId] = { skipped: 'not your post, or deleted', tries: (known?.tries || 0) + 1, at };
+          else known.links = { ...linkRecord, pending: null, gone: true };
+          if (newPointer && item.bound) { totals.pointers_failed++; report.push({ entry: entryId, error: 'Router refused the pointer: it registers one only for a post of your own that still exists. Check the entry ID and the Router key. The binding stays on this machine.' }); }
+        }
+        else if (r.status === 400 && !newPointer) {
+          known.links = { ...linkRecord, count: before?.count || 0, sha: before?.sha || null, pending: null, refused: true };
+          report.push({ entry: entryId, error: `Links refused: ${data.error || 'Router answered 400'}` });
+        }
+        else { totals.pointers_failed++; report.push({ entry: entryId, error: `${newPointer ? 'Pointer' : 'Links'} not registered: ${data.error || `Router answered ${r.status}`}` }); if (r.status === 401) break; }
+      } catch (err) { totals.pointers_failed++; report.push({ entry: entryId, error: `${newPointer ? 'Pointer' : 'Links'} not registered: ${err.message}` }); break; }
     }
+    totals.links_github_asked = checker.stats.asked; totals.links_github_paused = checker.stats.stopped;
     await saveState();
   }
 
@@ -444,6 +703,22 @@ try {
     lines.length = count;
     return { lines, found: finder.result() };
   }
+  // The same for a bound post, read only as far as its last line: its range is checked again with bindCheck, and
+  // whether it is withheld is decided again (a never-upload call at or before its last line, or an excluded parent).
+  async function readBound(path, item) {
+    const origin = originReader(basename(item.log)), check = bindCheck({ first: item.first_line, last: item.last_line, neverUpload });
+    const lines = [];
+    await eachLine(path, (line, i) => {
+      origin.push(line);
+      if (i === 0 || (i >= item.first_line && i <= item.last_line)) lines[i] = line;
+      return check.push(line, i);
+    });
+    lines.length = item.last_line + 1;
+    return { lines, origin: origin.result(), check: check.result() };
+  }
+  const postOf = (entryId, item) => ({ entryId, agent: item.agent, firstLine: item.first_line, lastLine: item.last_line, previousEntryId: item.previous_entry_id,
+    sessionId: item.session_id, postedAt: item.posted_at, withheld: item.withheld,
+    ...(item.bound ? { bound: { at: item.bound.at, workFrom: item.bound.work_from, workTo: item.bound.work_to, opensWithSummary: !!item.bound.opens_with_summary } } : {}) });
   for (const entryId of wanted) {
     const item = state.index[entryId], known = state.traces[entryId];
     if (!item) { totals.failed++; report.push({ entry: entryId, error: 'No session log on this machine is indexed for that post. Try a larger --days.' }); continue; }
@@ -453,11 +728,19 @@ try {
     try {
       // The original log, or this machine's copy of its lines once the agent has cleaned the original up.
       // Read one line at a time; only the first line and this post's slice are kept (see readForUpload).
-      let read = await readForUpload(item.log, item).catch(err => { if (err.code !== 'ENOENT') throw err; return null; });
+      const reader = item.bound ? readBound : readForUpload;
+      let read = await reader(item.log, item).catch(err => { if (err.code !== 'ENOENT') throw err; return null; });
       const copy = state.copies[item.log];
-      if (!read && copy) { read = await readForUpload(copy.file, item).catch(() => null); fromCopy = !!read; }
+      if (!read && copy) { read = await reader(copy.file, item).catch(() => null); fromCopy = !!read; }
       let post, lines = read?.lines;
-      if (read) {
+      if (read && item.bound) {
+        const { check, origin } = read;
+        if (!check.complete || check.sha256 !== item.slice_sha256) throw new Error('The session log changed since this post was bound to it.');
+        post = postOf(entryId, item);
+        post.withheld ||= (check.neverUpload ? `the session called ${check.neverUpload.tool} at line ${check.neverUpload.line}, at or before the bound lines, and its results are never uploaded` : null)
+          || (isExcluded(origin.parentSessionId) ? VIA_PARENT : null);
+        if (post.withheld && !item.withheld) item.withheld = post.withheld;
+      } else if (read) {
         // Decide again whether this trace may be uploaded: an exclusion may have been learned since it was indexed.
         const fresh = read.found;
         post = fresh.posts.find(p => p.entryId === entryId);
@@ -466,8 +749,7 @@ try {
         if (post.withheld && !item.withheld) item.withheld = post.withheld;
       } else if (item.withheld) {
         // A withheld record holds no log lines, so it can be made from the index alone. Withheld posts are never copied.
-        post = { entryId, agent: item.agent, firstLine: item.first_line, lastLine: item.last_line, previousEntryId: item.previous_entry_id,
-          sessionId: item.session_id, postedAt: item.posted_at, withheld: item.withheld };
+        post = postOf(entryId, item);
         lines = [];
       } else throw Object.assign(new Error('gone'), { code: 'ENOENT' });
       const where = lines.length ? sourceOf(lines, post) : { cwd: null, git_branch: null, agent_version: null };
@@ -499,9 +781,10 @@ try {
     await saveState();
   }
   const pointing = pointersAsked && !pointersOff;
-  const mode = wanted.length ? (pointing ? 'index, pointers and upload' : 'index and upload')
-    : pointing ? 'index and pointers (post IDs, agent kind and fingerprints sent; no trace)' : 'index only (nothing sent)';
+  const mode = (wanted.length ? (pointing ? 'index, pointers and upload' : 'index and upload')
+    : pointing ? `index and pointers (post IDs, agent kind and fingerprints${!flag('--no-links') && rules.links !== false ? ', public repository and paper links' : ''} sent; no trace)` : 'index only (nothing sent)') + (binds.length ? ', with binds' : '');
   console.log(JSON.stringify({ mode, router: wanted.length || pointing ? router : undefined, days, pointers: pointersAsked && pointersOff ? 'off in your rules; nothing registered' : undefined,
     ...totals, traces: report }, null, 1));
-  if (totals.failed || totals.pointers_failed) process.exitCode = 1;
+  if (totals.failed || totals.pointers_failed || totals.binds_refused) process.exitCode = 1;
+  }   // end of: not --list-sessions
 } finally { await unlock(); }
