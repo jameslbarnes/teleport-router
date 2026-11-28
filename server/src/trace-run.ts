@@ -498,9 +498,10 @@ export function sandboxExecutor({ askHost, socketFor, ready = (socket: string) =
         if (Date.now() > until) return { ok: false, error: 'The sandbox could not start.' };
         await new Promise(r => setTimeout(r, 100));
       }
-      // JSON can take six bytes for one byte of text, and a prompt may be larger than an answer.
+      // JSON can take six bytes for one byte of an answer. A prompt, which may be larger (a whole trace and 64 KB), the
+      // sandbox holds to promptJsonBytes as JSON, so its reply is at most about 32 MB.
       const r = await unixPost(socket, '/job', { app: { code: app.code }, trace, info, limits, replies },
-        { timeoutMs: limits.timeMs + 5_000, maxBytes: 6 * Math.max(limits.answerBytes, MODEL_LIMITS.promptBytes) + 4096 });
+        { timeoutMs: limits.timeMs + 5_000, maxBytes: Math.max(6 * limits.answerBytes, MODEL_LIMITS.promptJsonBytes) + 4096 });
       return checkedStep(r.status === 200 ? JSON.parse(r.text) : null, limits) ?? { ok: false, error: 'The sandbox returned nothing usable.' };
     } catch (err) {
       return { ok: false, error: /timed out/.test(String((err as Error)?.message)) ? `The app ran out of time (${limits.timeMs / 1000} seconds), and the runner stopped it.` : 'The sandbox failed.' };

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { APP_LIMITS, appHash, APP_RUNTIME, runApp, runAppStep } from './trace-app.js';
-import { MODEL_LIMITS, modelDeclarationHash, type ModelConnector, type ModelDeclaration } from './trace-model.js';
+import { MODEL_LIMITS, modelDeclarationHash, modelGateway, runWithModel, type ModelConnector, type ModelDeclaration } from './trace-model.js';
 import { RunError, checkRunDescription, runBindingPreimage, runnerService, sandboxExecutor, sandboxJobHandler, subhostRunnerClient, traceRunner } from './trace-run.js';
 import { createHash } from 'node:crypto';
 // @ts-expect-error The sub-container host is plain JavaScript outside this package.
@@ -16,9 +16,11 @@ const servers: http.Server[] = [];
 afterEach(async () => { await Promise.all(servers.splice(0).map(s => new Promise(r => { s.closeAllConnections?.(); s.close(() => r(null)); }))); });
 function serve(path: string, handler: (url: string, body: any, method: string) => Promise<[number, unknown] | [number, string]> | [number, unknown]) {
   const server = http.createServer((req, res) => {
-    let text = '';
-    req.on('data', c => { text += c; });
+    // Joined as bytes, as subhost/sandbox.mjs does: decoding chunk by chunk would split characters at chunk boundaries.
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => { chunks.push(c); });
     req.on('end', async () => {
+      const text = Buffer.concat(chunks).toString('utf8');
       const [status, value] = await handler(req.url || '', text ? JSON.parse(text) : undefined, req.method || '');
       const out = typeof value === 'string' ? value : JSON.stringify(value);
       res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(out);
@@ -211,4 +213,33 @@ describe('runs whose app may call a model', () => {
     reply = () => [200, { ok: true, ask: 'both' }];
     expect(await run()).toEqual({ ok: false, error: 'The sandbox returned nothing usable.' });
   }, 20_000);
+
+  it('carries a prompt of several MB from a sandbox job, over its socket, through the gateway to the provider byte for byte', async () => {
+    // A real sandbox job behind a socket, as subhost/sandbox.mjs answers it: JSON in, JSON out.
+    const handle = sandboxJobHandler(runAppStep);
+    const pipes = new Map<string, string>();
+    const executor = sandboxExecutor({
+      askHost: async (method, id) => { if (method === 'POST') { const p = socketPath('sandbox'); pipes.set(id, p); await serve(p, async (_u, body) => [200, await handle(body)]); } },
+      socketFor: id => pipes.get(id)!, ready: () => true,
+    });
+    // Quotes, backslashes, tabs and control characters cost JSON up to six bytes each on the way out of the sandbox.
+    const trace = '{"type":"user","message":{"content":"é中 \\"quoted\\" \\\\ \t\u0001 text"}}\n'.repeat(50_000);
+    const prompt = 'Q: ' + trace;
+    expect(Buffer.byteLength(prompt)).toBeGreaterThan(3 * 1024 * 1024);
+    const declaration: ModelDeclaration = { ...DECL, calls: 1, prompt_bytes: 4 * 1024 * 1024 };
+    const code = 'function analyze(trace, info, replies) { return replies.length ? "done: " + replies[0] : { ask: "Q: " + trace } }';
+    const sent: string[] = [];
+    const gateway = modelGateway({ declaration, apiKey: KEY, connect: async () => ({
+      baseURL: 'https://model.example/v1', release: 'ee'.repeat(32), verdict: 'VERIFIED (simulated)', close: async () => {},
+      fetch: async (_url, init) => {
+        const content = JSON.parse(String(init.body)).messages[0].content;
+        sent.push(content);
+        return Response.json({ choices: [{ message: { content: `got ${Buffer.byteLength(content)} bytes` } }] });
+      } }) });
+    const info = { entry_id: 'a-note', bytes: Buffer.byteLength(trace) };
+    const result = await runWithModel(replies => executor({ runtime: APP_RUNTIME, code, purpose: '' }, trace, info, APP_LIMITS, replies), gateway);
+    expect(sent).toHaveLength(1);
+    expect(sent[0] === prompt).toBe(true);
+    expect(result).toMatchObject({ ok: true, answer: `done: got ${Buffer.byteLength(prompt)} bytes` });
+  }, 60_000);
 });
