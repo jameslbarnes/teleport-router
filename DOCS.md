@@ -124,7 +124,7 @@ An owner can export everything with only their key file, without Router, using `
 
 ## Private traces and trace apps
 
-A post can carry a private trace: the slice of the agent session that led to it, encrypted to its author. Nobody else gets the trace itself. Someone who can read the post, and wants to learn from the trace, sends a small app instead.
+A post can carry a private trace, encrypted to its author: normally the part of the agent session that led to it. An author can also bind a post to lines of an earlier session on their own machine, for a post written now about work done then; that trace is marked as bound, with the times the work began and ended. Nobody else gets the trace itself. Someone who can read the post, and wants to learn from the trace, sends a small app instead.
 
 When a person posts from Claude Code with the Router plugin, the plugin runs a script on their machine after each post. It finds the session lines that led to the post and keeps its own copy of them on that machine, so the trace can still be made after Claude Code deletes old session logs. The script creates the copy with owner-only file permissions on macOS and Linux; on Windows the copy takes the permissions of the folder it is in, normally the person's own profile. Then it tells Router that the post has a trace held on the author's machine: a marker, which the script and its rules call a pointer. That, and the links described below, is all that leaves the machine by default:
 

@@ -36,6 +36,10 @@ A post's `trace_url` opens its access page. Nobody else receives a trace itself.
 4. Once the person confirms, run `show <request>` to get the `--pin`, then `run <request> --pin <pin>` (adding `--yes` only after they confirm any first-time upload). Show them the exact answer returned by the enclave.
 5. Ask whether to release that exact answer, then run `release <request>` or `withhold <request>`.
 
+## A post about earlier work
+
+A post's trace is normally the part of the session that led to it. To give a post about earlier work the session it describes, run `node <plugin>/scripts/capture-traces.mjs --list-sessions` to see the person's session logs, then `--bind <entry-id> --session <session-id>` (or `--log <file>`, optionally with `--from-line` and `--to-line`, counted from 1) and `--pointers`. Do this only for sessions the person chose, and show them which post goes with which session and lines before you run it.
+
 ## Searching
 
 Use `router_search` when a topic may have come up before. Refer to authors by the @handle shown with each result.
