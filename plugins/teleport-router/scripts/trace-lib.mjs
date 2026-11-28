@@ -1,9 +1,12 @@
 // The private trace behind one Router post: find it in a Claude Code or Codex session log, clean it,
 // and encrypt it so that only its owner's key opens it.
 //
-// A trace is the part of the session that led to the post: every kept record after the
-// session's previous post (or its start) up to the result of this post's write call. The
-// slices split a session cleanly, so no record belongs to two posts.
+// A trace is normally the part of the session that led to the post: every kept record after the
+// session's previous post (or its start) up to the result of this post's write call. These automatic
+// slices split a session cleanly. An author can also bind a post to lines of an earlier session
+// (bindCheck below, capture-traces.mjs --bind). A bound range may overlap an automatic slice or
+// another bound range, so two traces can hold the same record; nothing here relies on slices being
+// disjoint.
 //
 // The envelope is the same format as server/src/trace-envelope.ts; server/src/trace-capture.test.ts
 // checks the two against each other. Node built-ins only, so the plugin needs no install step.
@@ -237,7 +240,7 @@ export function sessionOrigin(lines, fileName = '') {
  * call result(). Only the first lines are read, so a caller can stop reading the log there.
  */
 export function originReader(fileName = '') {
-  let at = 0, codex = null, sessionId = null, startsFromSummary = false;
+  let at = 0, codex = null, sessionId = null, startsFromSummary = false, conversation = false;
   const reader = {
     done: false,
     push(raw) {
@@ -259,17 +262,19 @@ export function originReader(fileName = '') {
       if (!record || !['user', 'assistant', 'summary'].includes(record.type)) return;
       sessionId ||= record.sessionId || null;
       startsFromSummary = record.type === 'summary' || record.isCompactSummary === true;
+      conversation = true;
       reader.done = true;
     },
+    // `kind` is 'codex', 'claude-code', or null for a file that is neither kind of session log.
     result() {
       if (codex) {
         const id = codex.id || codex.session_id || null;
-        return { sessionId: id, logSessionId: id, parentSessionId: codex.parent_thread_id || null, startsFromSummary };
+        return { kind: 'codex', sessionId: id, logSessionId: id, parentSessionId: codex.parent_thread_id || null, startsFromSummary };
       }
       // A Claude Code subagent's log carries the session ID of the session that started it, under its own file name.
       const stem = fileName.replace(/\.jsonl$/, '');
       const subagent = !!(stem && sessionId && stem !== sessionId);
-      return { sessionId, logSessionId: subagent ? stem : sessionId, parentSessionId: subagent ? sessionId : null, startsFromSummary };
+      return { kind: conversation && sessionId ? 'claude-code' : null, sessionId, logSessionId: subagent ? stem : sessionId, parentSessionId: subagent ? sessionId : null, startsFromSummary };
     },
   };
   return reader;
@@ -326,6 +331,99 @@ export function sliceHasher(ranges) {
       }
     },
     digest: r => hashes.get(r).digest('hex'),
+  };
+}
+
+// ── Earlier sessions: listing them, and binding a post to some of their lines ───────────────
+
+/** A record's own timestamp, parsed only from lines that may have one. */
+const timestampOf = raw => { const t = raw.includes('"timestamp"') ? parse(raw)?.timestamp : null; return typeof t === 'string' ? t : null; };
+/** The tool calls a record makes, as full tool names: a Claude Code tool_use, a Codex MCP call (mcp__server__tool)
+ *  or a Codex function, custom tool or shell call. */
+function toolCallsOf(record) {
+  const call = codexMcpCall(record);
+  if (call) return [`mcp__${call.server}__${call.tool}`];
+  if (record?.type === 'response_item' && ['function_call', 'custom_tool_call', 'local_shell_call'].includes(record.payload?.type))
+    return [String(record.payload.name || record.payload.type)];
+  return blocksOf(record).filter(b => b.type === 'tool_use' && typeof b.name === 'string').map(b => b.name);
+}
+const CALL_HINTS = ['"tool_use"', 'McpToolCall', 'function_call', 'custom_tool_call', 'local_shell_call'];
+/** The first never-upload pattern a line's tool calls match, read only when the line mentions one. */
+function neverUploadIn(raw, neverUpload) {
+  if (!neverUpload.length || !neverUpload.some(p => mentionsTool(raw, p))) return null;
+  for (const name of toolCallsOf(parse(raw))) { const hit = neverUpload.find(p => name.includes(p)); if (hit) return hit; }
+  return null;
+}
+/** A turn written by the person: Claude Code user text that is not a tool result, metadata or carried-over summary;
+ *  in Codex, a user_message event. */
+function personTurn(record) {
+  if (record?.type === 'event_msg') return record.payload?.type === 'user_message';
+  if (record?.type !== 'user' || record.isMeta || record.isCompactSummary) return false;
+  const content = record.message?.content;
+  return typeof content === 'string' ? content.length > 0 : blocksOf(record).some(b => b.type === 'text');
+}
+
+/**
+ * What an agent choosing earlier sessions needs to know about one log, read one line at a time (push every line in
+ * order, then result()). Computed locally; nothing is sent. Line numbers in the result count from 1.
+ */
+export function sessionReader(fileName = '', { neverUpload = NEVER_UPLOAD_TOOLS } = {}) {
+  const origin = originReader(fileName);
+  const finder = postFinder({ neverUpload: [], origin: { sessionId: null, logSessionId: null, parentSessionId: null, startsFromSummary: false } });
+  let count = 0, lastEmpty = false, firstTimestamp = null, lastStamped = null, personTurns = 0, toolCalls = 0, never = null;
+  return {
+    push(raw, i) {
+      origin.push(raw);
+      finder.push(raw, i);
+      count = i + 1;
+      lastEmpty = raw.length === 0;
+      // Only the first stamped record is parsed for its time here, and the last one at the end.
+      if (raw.includes('"timestamp"')) { if (firstTimestamp === null) firstTimestamp = timestampOf(raw); lastStamped = raw; }
+      const hit = never ? null : neverUploadIn(raw, neverUpload);
+      if (hit) never = { line: i + 1, tool: hit };
+      if (!CALL_HINTS.some(h => raw.includes(h)) && !/"type":"user"|user_message/.test(raw)) return;
+      const record = parse(raw);
+      if (!record) return;
+      if (personTurn(record)) personTurns++;
+      // An MCP call Codex also records as a function call is counted once, from its item_completed record.
+      toolCalls += toolCallsOf(record).filter(name => !(record.type === 'response_item' && name.startsWith('mcp__'))).length;
+    },
+    result() {
+      const o = origin.result();
+      // The lines a person would count: a final empty line after the last newline is not one.
+      return { ...o, lines: lastEmpty ? count - 1 : count, firstTimestamp, lastTimestamp: lastStamped === null ? null : timestampOf(lastStamped), personTurns, toolCalls,
+        posts: finder.result().posts.map(p => p.entryId), neverUpload: never };
+    },
+  };
+}
+
+/**
+ * Checks lines [first, last] (counted from 0, inclusive) of a session log that an author binds a post to. Push the
+ * log's lines in order from line 0; push() returns true once `last` is read, and the rest of the log is not needed.
+ * Returns the range's fingerprint (SHA-256 of the raw lines joined with "\n", as for an automatic slice), how many
+ * lines in it hold a record, the timestamps of its first and last records, and the first call to a never-upload tool
+ * in the range or anywhere before it, which withholds the post.
+ */
+export function bindCheck({ first, last, neverUpload = NEVER_UPLOAD_TOOLS }) {
+  const hash = createHash('sha256');
+  let records = 0, workFrom = null, lastStamped = null, never = null, reached = -1;
+  return {
+    push(raw, i) {
+      if (i > last) return true;
+      reached = i;
+      const hit = never ? null : neverUploadIn(raw, neverUpload);
+      if (hit) never = { line: i + 1, tool: hit };
+      if (i >= first) {
+        hash.update(i > first ? '\n' + raw : raw);
+        const text = raw.trim();
+        if (text.startsWith('{') && text.endsWith('}')) {
+          records++;
+          if (raw.includes('"timestamp"')) { if (workFrom === null) workFrom = timestampOf(raw); lastStamped = raw; }
+        }
+      }
+      return i >= last;
+    },
+    result: () => ({ complete: reached >= last, sha256: hash.digest('hex'), records, workFrom, workTo: lastStamped === null ? null : timestampOf(lastStamped), neverUpload: never }),
   };
 }
 
@@ -449,7 +547,10 @@ const clip = (s, limit) => s.length <= limit ? s
 export function buildTrace({ post, lines, source = {}, extraSecrets = [], maxBytes = 5_000_000 }) {
   const header = { v: 1, kind: 'router-post-trace', entry_id: post.entryId, agent: post.agent || 'claude-code', session_id: post.sessionId,
     posted_at: post.postedAt, previous_entry_id: post.previousEntryId, ...source,
-    slice: { first_line: post.firstLine, last_line: post.lastLine } };
+    slice: { first_line: post.firstLine, last_line: post.lastLine },
+    // A post its author bound to lines of an earlier session: written after the work, which ran from work_from to work_to.
+    ...(post.bound ? { bound: true, bound_at: post.bound.at, work_from: post.bound.workFrom, work_to: post.bound.workTo,
+      ...(post.bound.opensWithSummary ? { opens_with_summary: 'The session log opens with a summary of an earlier session, which could not be checked against the author\'s rules; the author chose these lines.' } : {}) } : {}) };
   if (post.withheld) {
     const doc = { ...header, withheld: `Not uploaded: ${post.withheld}.`, records: [] };
     return { plaintext: gzipSync(Buffer.from(JSON.stringify(doc))), summary: { withheld: true, records: 0, shortened_to: null } };
