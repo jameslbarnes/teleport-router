@@ -34,11 +34,12 @@ async function publish(receipt: any, key: string) {
   }
   expect((await api(`/api/entries/${receipt.entry_id}/publish`, {}, key)).ok).toBe(true);
 }
-async function getEntryTool(key: string, id: string) {
+async function callTool(key: string, name: string, args: Record<string, unknown>) {
   const client = new Client({ name: 'trace-pointer-test', version: '1' });
   await client.connect(new SSEClientTransport(new URL(`${base}/mcp/sse?key=${key}`)));
-  try { return await client.callTool({ name: 'router_get_entry', arguments: { entry_id: id } }); } finally { await client.close(); }
+  try { return await client.callTool({ name, arguments: args }); } finally { await client.close(); }
 }
+const getEntryTool = (key: string, id: string) => callTool(key, 'router_get_entry', { entry_id: id });
 
 describe('trace pointers through the server', () => {
   beforeAll(async () => {
@@ -46,7 +47,7 @@ describe('trace pointers through the server', () => {
     child = spawn(process.execPath, ['--import', 'tsx', 'src/http.ts'], {
       cwd: process.cwd(),
       env: { ...process.env, PORT: String(port), BASE_URL: base, STAGED_STORAGE: 'memory', STAGING_DELAY_MS: '3600000', TINYCLOUD_GROUPS: 'memory', TINYCLOUD_AUTHORS: '',
-        MODERATOR_URL: '', TELEGRAM_BOT_TOKEN: '', MATRIX_HOMESERVER_URL: '', SENDGRID_API_KEY: '', ANTHROPIC_API_KEY: '',
+        TRACE_LINKS_REPO_CHECK: 'off', MODERATOR_URL: '', TELEGRAM_BOT_TOKEN: '', MATRIX_HOMESERVER_URL: '', SENDGRID_API_KEY: '', ANTHROPIC_API_KEY: '',
         FIREBASE_SERVICE_ACCOUNT: '', FIREBASE_SERVICE_ACCOUNT_BASE64: '', GOOGLE_APPLICATION_CREDENTIALS: '' },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -106,6 +107,39 @@ describe('trace pointers through the server', () => {
     expect(JSON.stringify(viaTool.content)).toContain('held on the author');
     for (const key of [outsider.key, undefined]) expect((await status(groupPost.entry_id, key)).status).toBe(404);
     expect((await getEntryTool(outsider.key, groupPost.entry_id)).isError).toBe(true);
+  });
+
+  it('adds links to an existing pointer, keeps no repository it cannot confirm, and shows the links to readers only', async () => {
+    const PAPER = { kind: 'paper', url: 'https://arxiv.org/abs/2401.01234' };
+    const links = [{ kind: 'repo', url: 'https://github.com/octo/unconfirmed' }, PAPER];
+    const withLinks = (key: string, l: unknown) => api('/api/trace-pointers', { entry_id: groupPost.entry_id, agent: 'claude-code', slice_sha256: SLICE, links: l }, key);
+    const added = await withLinks(author.key, links);
+    expect(added.status).toBe(200);
+    expect(await added.json()).toMatchObject({ registered: false, trace: 'held_locally', agent: 'claude-code', slice_sha256: SLICE, links: [PAPER], links_dropped: 1 });
+    expect((await withLinks(member.key, [PAPER])).status).toBe(404);
+    expect((await withLinks(author.key, [{ kind: 'site', url: 'https://example.com/' }])).status).toBe(400);
+    expect((await withLinks(author.key, [{ kind: 'paper', url: 'https://arxiv.org/abs/2401.01234?x=1' }])).status).toBe(400);
+
+    // Readers: the pointer API, the note's page data, router_get_entry and router_search.
+    expect(await (await status(groupPost.entry_id, member.key)).json()).toMatchObject({ links: [PAPER] });
+    expect(await (await api(`/api/entry/${groupPost.entry_id}`, undefined, member.key)).json()).toMatchObject({ traceLinks: [PAPER] });
+    const viaTool = await getEntryTool(member.key, groupPost.entry_id);
+    expect((viaTool.structuredContent as any).trace_links).toEqual([PAPER]);
+    expect(JSON.stringify(viaTool.content)).toContain(PAPER.url);
+    const searched = await callTool(member.key, 'router_search', { query: `Group note with a trace ${tag}` });
+    expect(JSON.stringify(searched.content)).toContain(PAPER.url);
+
+    // Everyone else learns nothing.
+    for (const key of [outsider.key, undefined]) {
+      expect((await status(groupPost.entry_id, key)).status).toBe(404);
+      const page = await api(`/api/entry/${groupPost.entry_id}`, undefined, key);
+      expect(page.status).toBe(404);
+      expect(await page.text()).not.toContain('arxiv');
+    }
+    const hidden = await getEntryTool(outsider.key, groupPost.entry_id);
+    expect(hidden.isError).toBe(true);
+    expect(JSON.stringify(hidden)).not.toContain('arxiv');
+    expect(JSON.stringify((await callTool(outsider.key, 'router_search', { query: `Group note with a trace ${tag}` })).content)).not.toContain('arxiv');
   });
 
   it('stops showing it to a member once removed', async () => {

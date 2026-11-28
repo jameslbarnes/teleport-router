@@ -13,6 +13,16 @@
 // "pointers": false in your rules file to stop this. Posts whose trace your rules withhold get
 // no pointer; a pointer registered before your rules withheld a post stays on Router.
 //
+// A pointer can also carry a few links from the session behind the post, which readers of the post see with it:
+// the GitHub repository the session worked in, only if it is public, and arXiv or other paper links the session
+// opened or the post names. Nothing else from the session is sent. A repository is found in the session's own git
+// and gh commands and their output, or else by asking git for the remote of the folder the session ran in. Each one
+// is checked with an unauthenticated request to GitHub (api.github.com/repos/<owner>/<name>, no token) and sent only
+// when GitHub answers that it is public; Router checks again before it keeps it. Answers are remembered in the state
+// file. A private or unconfirmed repository's name is sent to Router never, and is not printed. Posts that already
+// had a pointer are visited once more to add their links. Put "links": false in your rules file, or pass --no-links,
+// to send no links; links sent before stay on Router.
+//
 // A trace is uploaded when you name its post, or when you approve a run on it with the owner
 // tool (server/scripts/trace-app-owner.mjs run), which calls this script. It is then cleaned and
 // encrypted here, so that only your storage key opens it, and Router keeps the ciphertext in your
@@ -23,6 +33,7 @@
 //   node capture-traces.mjs --pointers --days 30  the same for older posts whose session logs are still here
 //   node capture-traces.mjs --pointers-only       as --pointers, but refuses any upload or open option and registers only
 //                                                 posts made by this plugin's Router tools in Claude Code (the hook runs this)
+//   node capture-traces.mjs --pointers --no-links as --pointers, but sends no repository or paper links
 //   node capture-traces.mjs --upload <entry-id>   upload the trace of that post (repeat for several)
 //   node capture-traces.mjs --upload-all          upload every indexed trace not uploaded before
 //   node capture-traces.mjs --open <entry-id> --owner-key-file <file> [--out <file>]
@@ -42,7 +53,8 @@
 //                            { "never_upload_tools": ["mcp__diary__"] }: once a session calls such a tool,
 //                            that post and later ones get a record that says "withheld" and holds nothing else.
 //                            The file must exist, with that list, before anything is uploaded; the list may be
-//                            empty. { "pointers": false } stops --pointers from telling Router anything.
+//                            empty. { "pointers": false } stops --pointers from telling Router anything;
+//                            { "links": false } keeps pointers but sends no links.
 //   --never-upload <prefix>  add one such tool-name prefix for this run
 //   --owner-key-file <file>  your storage key, or
 //   --owner-public-key <k>   its public key, from your own copy of the key and not from Router.
@@ -56,10 +68,12 @@
 //                            another key.
 import { readFile, writeFile, readdir, lstat, mkdir, rename, rm, open } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
+import { execFile } from 'node:child_process';
 import { homedir } from 'node:os';
 import { dirname, join, basename } from 'node:path';
 import { parseArgs } from 'node:util';
-import { postFinder, originReader, eachLine, sliceHasher, buildTrace, sourceOf, mentionsNeverUpload, mentionsRouterWrite, sealFull, sealDerived, openFull, readTrace, compressPublicKey, publicKeyOf, verifiedAgentKey } from './trace-lib.mjs';
+import { postFinder, originReader, eachLine, sliceHasher, buildTrace, sourceOf, mentionsNeverUpload, mentionsRouterWrite, sealFull, sealDerived, openFull, readTrace, compressPublicKey, publicKeyOf, verifiedAgentKey,
+  linkCollector, repoChecker, resolveLinks } from './trace-lib.mjs';
 
 // The extraction copy must fit the enclave's limit on what it opens (400 KiB of ciphertext).
 const EXTRACTION_MAX_BYTES = 380 * 1024;
@@ -70,7 +84,7 @@ const fail = message => { console.error(message); process.exit(1); };
 // --option=value form. Unknown options and stray arguments stop the run.
 const STRING = ['router', 'state', 'days', 'key-file', 'rules', 'owner-key-file', 'owner-public-key', 'agent-public-key', 'release-key', 'open', 'out'];
 const LISTS = ['projects', 'log', 'never-upload', 'upload'];
-const FLAGS = ['pointers', 'pointers-only', 'upload-all', 'extraction-copy'];
+const FLAGS = ['pointers', 'pointers-only', 'upload-all', 'extraction-copy', 'no-links'];
 let parsed;
 try {
   parsed = parseArgs({ args: process.argv.slice(2), strict: true, allowPositionals: false, options: Object.fromEntries([
@@ -170,6 +184,7 @@ if (rulesText !== null) { try { rules = JSON.parse(rulesText); } catch { await s
 if (!rules || typeof rules !== 'object' || Array.isArray(rules)) await stop(`${rulesPath} must hold an object such as { "never_upload_tools": [] }. Nothing was indexed or uploaded.`);
 if ('never_upload_tools' in rules && !Array.isArray(rules.never_upload_tools)) await stop(`${rulesPath} must list never_upload_tools as an array, for example { "never_upload_tools": ["mcp__diary__"] } or { "never_upload_tools": [] }. Nothing was indexed or uploaded.`);
 if ('pointers' in rules && typeof rules.pointers !== 'boolean') await stop(`In ${rulesPath}, "pointers" must be true or false. Nothing was indexed or uploaded.`);
+if ('links' in rules && typeof rules.links !== 'boolean') await stop(`In ${rulesPath}, "links" must be true or false. Nothing was indexed or uploaded.`);
 // Rules that only switch pointers off say nothing about what must never be uploaded, so they do not allow uploads.
 const uploadRules = rulesText !== null && Array.isArray(rules.never_upload_tools);
 const neverUpload = [...new Set([...(rules.never_upload_tools || []), ...values('--never-upload')])].sort();
@@ -202,6 +217,7 @@ try {
   async function* allLogs() { yield* named(); for (const root of roots) yield* logs(root); }
   const totals = { never_upload_rules: neverUpload.length, logs_with_posts: 0, logs_too_large: 0, posts_found: 0, newly_indexed: 0, indexed_total: 0, indexed_withheld: 0, failed_writes: 0, unrecognized_receipts: 0,
     logs_unchanged: 0, copies_written: 0, copy_reads: 0, pointers_registered: 0, pointers_without_copy: 0, pointers_not_router_tool: 0, pointers_already: 0, pointers_withheld: 0, pointers_failed: 0,
+    links_posts_checked: 0, links_posts_with_repo: 0, links_posts_with_papers: 0, links_sent: 0, links_repos_not_confirmed: 0, links_github_asked: 0, links_github_paused: false,
     uploaded: 0, already_uploaded: 0, uploaded_from_copy: 0, withheld: 0, not_your_post: 0, failed: 0 };
   const report = [], scanned = [], read = new Set();
   {
@@ -277,7 +293,8 @@ try {
   // asked, one line at a time, and only as far as the last of their slices. With `tools`, also the tool that made
   // each post, read again from the copy (as findPosts over the copy would find it; the session's origin plays no
   // part in which tool or lines a post has, so none is read).
-  async function copyCheck(entryIds, { tools = false } = {}) {
+  // With `links`, also the links in each post's slice (and the log's first line, which names a Codex session's folder).
+  async function copyCheck(entryIds, { tools = false, links = false } = {}) {
     const items = entryIds.map(id => [id, state.index[id]]).filter(([, item]) => item);
     const copy = items.length && state.copies[items[0][1].log];
     const result = new Map();
@@ -286,17 +303,22 @@ try {
     const ranges = usable.map(([id, item]) => ({ id, first: item.first_line, last: item.last_line }));
     const hasher = sliceHasher(ranges), last = Math.max(...ranges.map(r => r.last));
     const finder = tools ? postFinder({ neverUpload: [], origin: { sessionId: null, logSessionId: null, parentSessionId: null, startsFromSummary: false } }) : null;
+    const collectors = links ? ranges.map(r => [r, linkCollector()]) : [];
     totals.copy_reads++;
     // Read one line past the last slice: every line of a copy ends with a newline, so line r.last is known to be
     // complete in the copy only when a line r.last + 1 (if only the empty one after the final newline) follows it.
-    const read = await eachLine(copy.file, (line, i) => { hasher.push(line, i); finder?.push(line, i); return i > last; }).catch(() => null);
+    const read = await eachLine(copy.file, (line, i) => {
+      hasher.push(line, i); finder?.push(line, i);
+      for (const [r, c] of collectors) if (i === 0 || (i >= r.first && i <= r.last)) c.push(line);
+      return i > last;
+    }).catch(() => null);
     if (read === null) return result;
     for (const r of ranges) {
       // A copy cut short would otherwise match an empty slice (a second post answered on the same line) by its empty
       // hash, whatever its recorded line count says.
       if (read <= r.last + 1 || hasher.digest(r) !== state.index[r.id].slice_sha256) continue;
       const post = finder?.posts.find(p => p.entryId === r.id && p.firstLine === r.first && p.lastLine === r.last);
-      result.set(r.id, { tool: post?.tool || null });
+      result.set(r.id, { tool: post?.tool || null, links: collectors.find(([x]) => x === r)?.[1].result() || null });
     }
     return result;
   }
@@ -361,15 +383,37 @@ try {
     if (!routerKey) await stop('--pointers needs your Router key: --key-file <file> or the ROUTER_KEY environment variable. Nothing was sent.');
     const seen = Object.keys(state.index).filter(id => read.has(state.index[id].log));
     const onlyRouterTool = flag('--pointers-only');
+    // Links, unless the rules or --no-links say none. A post's links are worked out once; again only when a repository
+    // could not be checked: on the next run after a rate limit or a network failure, or a day later (three times at
+    // most) when GitHub did not confirm it.
+    const linksOn = !flag('--no-links') && rules.links !== false;
+    const wantsPointer = known => !(known && !known.skipped) && !(known?.skipped && (known.tries || 1) >= 3);
+    const linksDue = known => {
+      if (!linksOn || !known || known.skipped) return false;
+      const l = known.links;
+      if (!l) return true;
+      return l.pending === 'next-run' || (l.pending === 'later' && (l.tries || 0) < 3 && Date.now() - Date.parse(l.at) > 20 * 3600_000);
+    };
     const wanting = entryId => {
       const known = state.pointers[entryId];
-      return !state.index[entryId].withheld && !(known && !known.skipped) && !(known?.skipped && (known.tries || 1) >= 3);
+      return !state.index[entryId].withheld && (wantsPointer(known) || linksDue(known));
     };
+    state.repo_checks ||= {};
+    const checker = repoChecker({ cache: state.repo_checks });
+    // The folder's own remote, asked of git only when the slice names no repository and the folder is still here.
+    const remotes = new Map();
+    const remoteOf = cwd => {
+      const ask = () => new Promise(resolve => execFile('git', ['-C', cwd, 'remote', 'get-url', 'origin'],
+        { timeout: 5000, windowsHide: true, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } }, (err, out) => resolve(err ? null : String(out).trim())));
+      if (!remotes.has(cwd)) remotes.set(cwd, lstat(cwd).then(s => s.isDirectory() ? ask() : null, () => null));
+      return remotes.get(cwd);
+    };
+    const linksSha = links => createHash('sha256').update(JSON.stringify(links)).digest('hex');
     // Each log's copy is read once for all its posts that may get a pointer, not once per post.
     const byLog = new Map();
     for (const entryId of seen.filter(wanting)) { const log = state.index[entryId].log; byLog.set(log, [...(byLog.get(log) || []), entryId]); }
     const heldInCopy = new Map();
-    for (const ids of byLog.values()) for (const [id, held] of await copyCheck(ids, { tools: onlyRouterTool })) heldInCopy.set(id, held);
+    for (const ids of byLog.values()) for (const [id, held] of await copyCheck(ids, { tools: onlyRouterTool, links: linksOn })) heldInCopy.set(id, held);
     for (const entryId of seen) {
       const item = state.index[entryId], known = state.pointers[entryId];
       if (item.withheld) { if (!state.pointers[entryId]) totals.pointers_withheld++; continue; }
@@ -377,16 +421,52 @@ try {
       const held = heldInCopy.get(entryId);
       if (!held) { totals.pointers_without_copy++; continue; }
       if (onlyRouterTool && !madeByRouter(entryId, held)) { totals.pointers_not_router_tool++; continue; }
+      const newPointer = wantsPointer(known), at = new Date().toISOString();
+      // Only public repositories and papers are in `resolved.links`; nothing about the others leaves this machine.
+      let resolved = null, linkRecord;
+      if (linksOn && held.links) {
+        resolved = await resolveLinks(held.links, checker, { remoteOf });
+        totals.links_posts_checked++;
+        if (resolved.links.some(l => l.kind === 'repo')) totals.links_posts_with_repo++;
+        if (resolved.links.some(l => l.kind === 'paper')) totals.links_posts_with_papers++;
+        totals.links_repos_not_confirmed += resolved.unconfirmed;
+      }
+      const before = known?.links;
+      // An existing pointer is sent links only when there are some it does not hold already.
+      const sendLinks = !!resolved && resolved.links.length > 0 && (newPointer || before?.sha !== linksSha(resolved.links));
+      if (resolved) linkRecord = { at, count: sendLinks ? resolved.links.length : before?.count || 0, sha: sendLinks ? linksSha(resolved.links) : before?.sha || null,
+        pending: resolved.pending, tries: (before?.tries || 0) + (resolved.pending === 'later' ? 1 : 0) };
+      if (!newPointer && !sendLinks) { if (linkRecord) known.links = linkRecord; continue; }
       try {
-        const r = await fetch(router + '/api/trace-pointers', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${routerKey}` },
-          body: JSON.stringify({ entry_id: entryId, agent: item.agent || 'claude-code', slice_sha256: item.slice_sha256 }), signal: AbortSignal.timeout(20_000) });
-        const data = await r.json().catch(() => ({}));
-        if (r.ok) { state.pointers[entryId] = { at: new Date().toISOString(), state: data.trace }; data.registered ? totals.pointers_registered++ : totals.pointers_already++; }
+        const send = withLinks => fetch(router + '/api/trace-pointers', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${routerKey}` },
+          body: JSON.stringify({ entry_id: entryId, agent: item.agent || 'claude-code', slice_sha256: item.slice_sha256, ...(withLinks ? { links: resolved.links } : {}) }), signal: AbortSignal.timeout(20_000) });
+        let r = await send(sendLinks), data = await r.json().catch(() => ({}));
+        // Links Router refuses never stop the pointer itself: it is registered without them, and they are not sent again.
+        if (r.status === 400 && sendLinks && newPointer) {
+          report.push({ entry: entryId, error: `Links refused: ${data.error || 'Router answered 400'}` });
+          r = await send(false); data = await r.json().catch(() => ({}));
+          linkRecord = { ...linkRecord, count: 0, sha: null, pending: null, refused: true };
+        }
+        if (r.ok) {
+          // Router keeps a repository only when it confirms, itself, that it is public; one it could not is tried again later.
+          if (linkRecord && data.links_dropped > 0 && !linkRecord.pending) { linkRecord.pending = 'later'; linkRecord.tries++; }
+          if (sendLinks && !linkRecord.refused) totals.links_sent++;
+          if (newPointer) { state.pointers[entryId] = { at, state: data.trace, ...(linkRecord ? { links: linkRecord } : {}) }; data.registered ? totals.pointers_registered++ : totals.pointers_already++; }
+          else known.links = linkRecord;
+        }
         // Another account's post, or one deleted: tried on three runs before it is left alone.
-        else if (r.status === 404) state.pointers[entryId] = { skipped: 'not your post, or deleted', tries: (known?.tries || 0) + 1, at: new Date().toISOString() };
-        else { totals.pointers_failed++; report.push({ entry: entryId, error: `Pointer not registered: ${data.error || `Router answered ${r.status}`}` }); if (r.status === 401) break; }
-      } catch (err) { totals.pointers_failed++; report.push({ entry: entryId, error: `Pointer not registered: ${err.message}` }); break; }
+        else if (r.status === 404) {
+          if (newPointer) state.pointers[entryId] = { skipped: 'not your post, or deleted', tries: (known?.tries || 0) + 1, at };
+          else known.links = { ...linkRecord, pending: null, gone: true };
+        }
+        else if (r.status === 400 && !newPointer) {
+          known.links = { ...linkRecord, count: before?.count || 0, sha: before?.sha || null, pending: null, refused: true };
+          report.push({ entry: entryId, error: `Links refused: ${data.error || 'Router answered 400'}` });
+        }
+        else { totals.pointers_failed++; report.push({ entry: entryId, error: `${newPointer ? 'Pointer' : 'Links'} not registered: ${data.error || `Router answered ${r.status}`}` }); if (r.status === 401) break; }
+      } catch (err) { totals.pointers_failed++; report.push({ entry: entryId, error: `${newPointer ? 'Pointer' : 'Links'} not registered: ${err.message}` }); break; }
     }
+    totals.links_github_asked = checker.stats.asked; totals.links_github_paused = checker.stats.stopped;
     await saveState();
   }
 
@@ -500,7 +580,7 @@ try {
   }
   const pointing = pointersAsked && !pointersOff;
   const mode = wanted.length ? (pointing ? 'index, pointers and upload' : 'index and upload')
-    : pointing ? 'index and pointers (post IDs, agent kind and fingerprints sent; no trace)' : 'index only (nothing sent)';
+    : pointing ? `index and pointers (post IDs, agent kind and fingerprints${!flag('--no-links') && rules.links !== false ? ', public repository and paper links' : ''} sent; no trace)` : 'index only (nothing sent)';
   console.log(JSON.stringify({ mode, router: wanted.length || pointing ? router : undefined, days, pointers: pointersAsked && pointersOff ? 'off in your rules; nothing registered' : undefined,
     ...totals, traces: report }, null, 1));
   if (totals.failed || totals.pointers_failed) process.exitCode = 1;

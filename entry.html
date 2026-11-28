@@ -63,6 +63,19 @@
             margin-bottom: 0;
         }
 
+        .trace-links {
+            list-style: none;
+            margin: var(--s-2) 0 0;
+            padding: 0;
+            font-size: var(--t-sm);
+            overflow-wrap: anywhere;
+        }
+
+        .trace-link-kind {
+            color: var(--fg-muted);
+            font-size: var(--t-xs);
+        }
+
         .entry-permalink {
             margin-top: var(--s-4);
             padding-top: var(--s-3);
@@ -375,6 +388,7 @@
                     </div>
                     <div class="entry-content">${entry.contentHtml ?? escapeHtml(entry.content)}</div>
                     <p id="trace"><a href="/trace-access?entry=${encodeURIComponent(entry.id)}">Private trace</a></p>
+                    <ul id="trace-links" class="trace-links" aria-label="Links from the session behind this note" hidden></ul>
                     ${renderManagement(entry)}
                     <div class="entry-permalink">
                         <button type="button" class="copy-link-action" data-copy-id="${escapeHtml(entry.id)}">Copy link</button>
@@ -385,6 +399,31 @@
             `;
 
             return html;
+        }
+
+        // Links from the session behind the note: its public GitHub repository and the papers it opened. They come from
+        // the author's machine, so they are untrusted. Only https addresses of the two kinds Router accepts are shown,
+        // put in the page as text and as an href attribute, never as HTML.
+        const TRACE_REPO = /^https:\/\/github\.com\/[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100}$/;
+        const TRACE_PAPER = /^https:\/\/(?:arxiv\.org\/abs|doi\.org|openreview\.net|aclanthology\.org|www\.biorxiv\.org\/content|www\.medrxiv\.org\/content|www\.semanticscholar\.org\/paper|pubmed\.ncbi\.nlm\.nih\.gov|pmc\.ncbi\.nlm\.nih\.gov\/articles|proceedings\.mlr\.press|papers\.nips\.cc\/paper|proceedings\.neurips\.cc\/paper)[\/?][A-Za-z0-9._~\/?=:;()-]{1,240}$/;
+        function showTraceLinks(links) {
+            const list = document.getElementById('trace-links');
+            if (!list) return;
+            const shown = (Array.isArray(links) ? links : []).filter(link => link && typeof link.url === 'string'
+                && ((link.kind === 'repo' && TRACE_REPO.test(link.url)) || (link.kind === 'paper' && TRACE_PAPER.test(link.url))));
+            list.replaceChildren(...shown.map(link => {
+                const item = document.createElement('li');
+                const kind = document.createElement('span');
+                kind.className = 'trace-link-kind';
+                kind.textContent = link.kind === 'repo' ? 'Repository' : 'Paper';
+                const anchor = document.createElement('a');
+                anchor.href = link.url;
+                anchor.rel = 'noopener noreferrer';
+                anchor.textContent = link.url.replace(/^https:\/\//, '');
+                item.append(kind, ' ', anchor);
+                return item;
+            }));
+            list.hidden = shown.length === 0;
         }
 
         // One badge and one sentence for each state the receipt can be in.
@@ -784,6 +823,7 @@
                     renderReplyForm(entry) +
                     `<div id="replies-container">${renderReplies(replies)}</div>`;
 
+                showTraceLinks(entry.traceLinks);
                 document.getElementById('delete-post')?.addEventListener('click', deletePost);
                 document.getElementById('publish-post')?.addEventListener('click', publishPost);
                 wireSignIn();

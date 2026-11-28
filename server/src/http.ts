@@ -16,6 +16,7 @@ import { tracePointer } from './trace-pointer.js';
 import { traceAccess, traceRequestStore, TraceRequestError } from './trace-access.js';
 import { traceAgentPairing, traceAgentPairStore, TraceAgentPairError } from './trace-agent-pair.js';
 import { tracePointerStore, tracePointers, TracePointerError } from './trace-pointer-store.js';
+import { githubPublicRepoCheck, type TraceLink } from './trace-links.js';
 import { answerCustody, simulatedRunnerClient, subhostRunnerClient, tinyCloudTraceSource, traceRunner, workerExecutor } from './trace-run.js';
 import { modelKeyVault } from './trace-model.js';
 import { enabledTraceModels, traceAccessTool } from './trace-access-tool.js';
@@ -1314,7 +1315,13 @@ const tracePointerService = tracePointers({
     if (!author?.tinycloud) return false;
     return !!(await insights.traceMetadata(author, entry.id) as any)?.full;
   },
+  // A repository link is stored only once GitHub, asked here without credentials, says it is public.
+  // TRACE_LINKS_REPO_CHECK=off (tests) asks nobody and so stores no repository link.
+  publicRepo: process.env.TRACE_LINKS_REPO_CHECK === 'off' ? undefined : githubPublicRepoCheck(),
 });
+/** The links on a post's trace pointer, one per line, for callers that have already checked that the reader may read the post. */
+const traceLinksText = (links: TraceLink[]) => links.length
+  ? `\nLinks from the session: ${links.map(l => `${l.url} (${l.kind === 'repo' ? 'repository' : 'paper'})`).join(', ')}` : '';
 const handleTraceAccess = traceAccess({
   store: traceRequests,
   // Answers to requesters who gave no key are released to a key only this enclave holds.
@@ -2727,18 +2734,20 @@ async function createMCPServer(secretKey: string) {
       const followedHandles = new Set((searchUser?.following || []).map(f => f.handle));
 
       // Combine and sort by timestamp, boosting followed users
-      return [
+      const combined = [
         ...entryResults.map(e => ({
           id: e.id,
           timestamp: e.timestamp,
           text: `[${new Date(e.timestamp).toISOString().split('T')[0]}] ${e.handle ? '@' + e.handle : e.pseudonym}${groupId ? ` (group #${groupId})` : ''}: ${e.content}\nPrivate trace: ${BASE_URL}${tracePointer(e.id)}`,
           followed: !!(e.handle && followedHandles.has(e.handle)),
+          entry: true,
         })),
         ...conversationResults.map(c => ({
           id: c.id,
           timestamp: c.timestamp,
           text: `[${new Date(c.timestamp).toISOString().split('T')[0]}] ${c.pseudonym} posted a conversation with ${formatPlatformName(c.platform)}: ${c.summary}`,
           followed: false,
+          entry: false,
         })),
       ]
         .sort((a, b) => {
@@ -2746,6 +2755,12 @@ async function createMCPServer(secretKey: string) {
           return b.timestamp - a.timestamp;
         })
         .slice(0, limit);
+      // Every note here passed canView above, so its trace pointer's links may be shown with it.
+      return Promise.all(combined.map(async ({ entry, ...result }) => {
+        if (!entry) return result;
+        const links = (await tracePointerService.infoOf(result.id).catch(() => null))?.links ?? [];
+        return { ...result, text: result.text + traceLinksText(links) };
+      }));
     };
 
     const formatRouterSearchText = ({
@@ -3490,16 +3505,17 @@ async function createMCPServer(secretKey: string) {
         const author = entry.handle ? `@${entry.handle}` : entry.pseudonym;
         const traceHelp = keyRecovery ? 'requests are paused during key recovery' : 'request with router_trace_access';
         // Readers of the post may learn whether its trace exists and where it is; the check above has passed.
-        const traceState = await tracePointerService.stateOf(entry.id).catch(() => null);
+        const traceInfo = await tracePointerService.infoOf(entry.id).catch(() => ({ state: null, links: [] as TraceLink[] }));
+        const traceState = traceInfo.state;
         const traceWhere = traceState === 'uploaded' ? 'uploaded, encrypted to its author; '
           : traceState === 'held_locally' ? 'held on the author\'s machine until they approve a run; ' : '';
 
         return {
           content: [{
             type: 'text' as const,
-            text: `[${date}] ${author} posted a ${type}:\n\n${entry.content}\n\nPrivate trace: ${BASE_URL}${tracePointer(entry.id)} (${traceWhere}${traceHelp})`,
+            text: `[${date}] ${author} posted a ${type}:\n\n${entry.content}\n\nPrivate trace: ${BASE_URL}${tracePointer(entry.id)} (${traceWhere}${traceHelp})${traceLinksText(traceInfo.links)}`,
           }],
-          structuredContent: { entry_id: entry.id, content: entry.content, trace_url: BASE_URL + tracePointer(entry.id), trace_state: traceState, ...(isAuthor ? { receipt: sharingReceipt(entry, BASE_URL, storage.isPending(entry.id)) } : {}) },
+          structuredContent: { entry_id: entry.id, content: entry.content, trace_url: BASE_URL + tracePointer(entry.id), trace_state: traceState, trace_links: traceInfo.links, ...(isAuthor ? { receipt: sharingReceipt(entry, BASE_URL, storage.isPending(entry.id)) } : {}) },
         };
       }
 
@@ -6315,11 +6331,15 @@ const server = createServer(async (req, res) => {
         return;
       }
 
-      res.writeHead(200, { 'Content-Type': 'application/json' });
       const visibleEntry = stripHiddenContent(normalized, isAuthor);
+      // The reader may read the post (checked above), so they may see its trace pointer's links; a page reader of a
+      // post written for agents only, whose text is left out, gets none either.
+      const traceLinks = visibleEntry.content === normalized.content ? (await tracePointerService.infoOf(entry.id).catch(() => null))?.links ?? [] : [];
+      res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         ...visibleEntry,
         contentHtml: entryHtml(visibleEntry.content),
+        traceLinks,
         canDelete: !keyRecovery && isAuthor,
         ...(isAuthor ? { sharingReceipt: sharingReceipt(entry, BASE_URL, storage instanceof StagedStorage && storage.isPending(entry.id)) } : {}),
       }));
@@ -8295,7 +8315,7 @@ const server = createServer(async (req, res) => {
         const user = signedIn ? await storage.getUserByKeyHash(hashSecretKey(key!)) : null;
         const actor = { pseudonym: signedIn ? derivePseudonym(key!) : '', handle: user?.handle ?? null, registered: !!user };
         const result = req.method === 'POST'
-          ? await tracePointerService.register(actor, JSON.parse(await readBody(req, 4096)))
+          ? await tracePointerService.register(actor, JSON.parse(await readBody(req, 8192)))
           : await tracePointerService.status(actor, url.searchParams.get('entry'));
         res.writeHead(200); res.end(JSON.stringify(result));
       } catch (err) {
