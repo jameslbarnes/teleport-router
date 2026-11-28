@@ -431,7 +431,10 @@ export function workerExecutor(moduleUrl: string): AppExecutor {
 export function unixPost(socketPath: string, path: string, body: unknown, { method = 'POST', timeoutMs = 30_000, maxBytes = 64 * 1024 } = {}): Promise<{ status: number; text: string }> {
   return new Promise((resolve, reject) => {
     const data = body === undefined ? undefined : JSON.stringify(body);
-    const req = httpRequest({ socketPath, method, path, timeout: timeoutMs,
+    // One connection per request, never pooled: a pooled socket has no error listener once its reply is read, and on
+    // Linux a peer that closes straight after answering a large body can still fail that socket's write (EPIPE),
+    // which would then be an uncaught error in this process. Unpooled, it reaches req's listener below.
+    const req = httpRequest({ socketPath, method, path, timeout: timeoutMs, agent: false,
       headers: data === undefined ? {} : { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) } }, res => {
       const chunks: Buffer[] = []; let size = 0;
       res.on('data', (c: Buffer) => { size += c.length; if (size > maxBytes) req.destroy(new Error('reply too large')); else chunks.push(c); });
