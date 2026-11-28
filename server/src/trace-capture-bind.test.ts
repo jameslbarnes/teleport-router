@@ -1,0 +1,362 @@
+// Binding a post to lines of an earlier session, and listing sessions, in the plugin's capture script.
+// Synthetic session logs only; the script runs against a stub Router on this machine and a scratch home folder.
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { createHash, randomBytes } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { createServer, type Server } from 'node:http';
+import { mkdtemp, mkdir, writeFile, readFile, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { openPart, checkPartMeta } from './trace-envelope.js';
+import { runAppStep, APP_RUNTIME } from './trace-app.js';
+// The capture client ships with the plugin as plain JavaScript.
+// @ts-ignore
+import { bindCheck, sessionReader, buildTrace, findPosts, sealFull, readTrace, publicKeyOf } from '../../plugins/teleport-router/scripts/trace-lib.mjs';
+
+const CLI = resolve('../plugins/teleport-router/scripts/capture-traces.mjs');
+const sha = (text: string) => createHash('sha256').update(text).digest('hex');
+const WRITE = 'mcp__plugin_teleport-router_router__router_write_entry';
+const receipt = (id: string) => JSON.stringify({ receipt: { version: 1, entry_id: id, state: 'pending' } });
+
+let n = 0;
+const claude = (session: string) => {
+  const rec = (type: string, message?: unknown, extra: Record<string, unknown> = {}) =>
+    JSON.stringify({ type, uuid: `u${++n}`, sessionId: session, timestamp: `2026-10-01T10:${String(Math.floor(n / 60) % 60).padStart(2, '0')}:${String(n % 60).padStart(2, '0')}Z`, cwd: '/work', ...(message ? { message } : {}), ...extra });
+  return {
+    rec,
+    user: (text: string) => rec('user', { role: 'user', content: text }),
+    say: (text: string) => rec('assistant', { role: 'assistant', content: [{ type: 'text', text }] }),
+    use: (id: string, name: string, input: unknown = {}) => rec('assistant', { role: 'assistant', content: [{ type: 'tool_use', id, name, input }] }),
+    result: (id: string, content: unknown) => rec('user', { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content }] }),
+  };
+};
+/** An earlier session: some work, then a diary read at line 8 (counted from 1). */
+function oldSession(session = 'old-session') {
+  const c = claude(session);
+  return [
+    c.user('find out why the nightly job is slow'),                       // 1
+    c.use('t1', 'Bash', { command: 'cat job.log' }),                       // 2
+    c.result('t1', 'the polling loop runs every second'),                 // 3
+    c.say('The polling loop is the cause.'),                               // 4
+    c.user('fix it'),                                                      // 5
+    c.say('Fixed: it polls every thirty seconds.'),                        // 6
+    c.user('now read my diary'),                                           // 7
+    c.use('d1', 'mcp__diary__diary_read', {}),                             // 8
+    c.result('d1', 'DIARY TEXT'),                                          // 9
+  ];
+}
+/** The session the onboarding agent works in now: it writes a post, which the hook would index automatically. */
+function currentSession(entryId: string, session = 'new-session') {
+  const c = claude(session);
+  return [c.user('write a post about the nightly job work'), c.use('w1', WRITE, { entry: 'Polling every second caused the load.' }), c.result('w1', receipt(entryId))];
+}
+const codexLog = (thread = 'codex-thread') => {
+  const line = (type: string, payload: Record<string, unknown>) => JSON.stringify({ timestamp: `2026-10-02T09:00:${String(++n % 60).padStart(2, '0')}Z`, type, payload });
+  return [
+    line('session_meta', { id: thread, session_id: thread, cwd: 'C:/work', cli_version: '9.9.9' }),
+    line('event_msg', { type: 'user_message', message: 'why is it slow' }),
+    line('response_item', { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'why is it slow' }] }),
+    line('response_item', { type: 'function_call', call_id: 'c1', name: 'shell', arguments: '{"cmd":"cat job.log"}' }),
+    line('response_item', { type: 'function_call_output', call_id: 'c1', output: 'polling every second' }),
+    line('event_msg', { type: 'item_completed', thread_id: thread, item: { type: 'McpToolCall', id: 'm1', server: 'router', tool: 'router_write_entry', arguments: {}, status: 'completed', result: { content: [{ type: 'text', text: receipt('codex-post') }] } } }),
+  ];
+};
+
+describe('Binding a post to lines of a session log (the library)', () => {
+  it('fingerprints exactly the raw lines bound, with the times of their first and last records', () => {
+    const lines = oldSession();
+    const check = bindCheck({ first: 1, last: 5, neverUpload: ['mcp__diary__'] });
+    for (let i = 0; i < lines.length; i++) if (check.push(lines[i], i)) break;
+    const r = check.result();
+    expect(r.complete).toBe(true);
+    expect(r.sha256).toBe(sha(lines.slice(1, 6).join('\n')));
+    expect(r.records).toBe(5);
+    expect(r.workFrom).toBe(JSON.parse(lines[1]).timestamp);
+    expect(r.workTo).toBe(JSON.parse(lines[5]).timestamp);
+    expect(r.neverUpload).toBeNull();
+    // A range that reaches the diary read, or comes after it, finds it.
+    const late = bindCheck({ first: 8, last: 8, neverUpload: ['mcp__diary__'] });
+    lines.forEach((l, i) => late.push(l, i));
+    expect(late.result().neverUpload).toEqual({ line: 8, tool: 'mcp__diary__' });
+  });
+
+  it('marks a bound trace in its header, seals it in the same envelope, and gives apps the same shape of trace', async () => {
+    const lines = oldSession(), owner = '0x' + randomBytes(32).toString('hex');
+    const post = { entryId: 'bound-post', agent: 'claude-code', firstLine: 0, lastLine: 5, previousEntryId: null, sessionId: 'old-session', postedAt: null,
+      bound: { at: '2026-11-28T12:00:00.000Z', workFrom: JSON.parse(lines[0]).timestamp, workTo: JSON.parse(lines[5]).timestamp, opensWithSummary: false } };
+    const built = buildTrace({ post, lines, source: { log: 'old-session.jsonl' } });
+    const trace = readTrace(built.plaintext);
+    expect(trace).toMatchObject({ v: 1, kind: 'router-post-trace', entry_id: 'bound-post', bound: true, bound_at: '2026-11-28T12:00:00.000Z',
+      work_from: post.bound.workFrom, work_to: post.bound.workTo, posted_at: null, slice: { first_line: 0, last_line: 5 } });
+    expect(trace).not.toHaveProperty('opens_with_summary');
+    expect(trace.records).toHaveLength(6);
+    // An automatic trace has none of the bound fields, and the same envelope opens both.
+    const auto = readTrace(buildTrace({ post: findPosts(currentSession('auto-post')).posts[0], lines: currentSession('auto-post') }).plaintext);
+    for (const key of ['bound', 'bound_at', 'work_from', 'work_to']) expect(auto).not.toHaveProperty(key);
+    const c = { ownerDid: 'did:pkh:eip155:1:0x' + '12'.repeat(20), entryId: 'bound-post' };
+    const sealed = sealFull(built.plaintext, c, publicKeyOf(owner));
+    expect(checkPartMeta(sealed.meta, ['owner'], ['release', 'agent'])).toEqual(sealed.meta);
+    expect(openPart(sealed.meta, sealed.ciphertext, c, 'full', 'owner', owner).equals(built.plaintext)).toBe(true);
+    // The app's trace argument is that JSON text. An app written for automatic traces runs unchanged, and can see the marks.
+    const text = JSON.stringify(trace);
+    const count = { runtime: APP_RUNTIME as typeof APP_RUNTIME, purpose: 'count', code: 'function analyze(trace) { const t = JSON.parse(trace); return t.records.length + " records, bound " + (t.bound === true) + " from " + t.work_from }' };
+    expect(await runAppStep(count, text, { entry_id: 'bound-post', bytes: text.length })).toEqual({ ok: true, answer: `6 records, bound true from ${post.bound.workFrom}` });
+    const plainApp = { runtime: APP_RUNTIME as typeof APP_RUNTIME, purpose: 'tools', code: 'function analyze(trace) { return JSON.parse(trace).records.filter(r => r.type === "assistant").length + "" }' };
+    expect(await runAppStep(plainApp, text, { entry_id: 'bound-post', bytes: text.length })).toEqual({ ok: true, answer: '3' });
+  });
+
+  it('summarises a Claude Code and a Codex log for an agent choosing sessions', () => {
+    const read = (lines: string[], name: string) => { const r = sessionReader(name, { neverUpload: ['mcp__diary__'] }); [...lines, ''].forEach((l, i) => r.push(l, i)); return r.result(); };
+    expect(read(oldSession(), 'old-session.jsonl')).toMatchObject({ kind: 'claude-code', logSessionId: 'old-session', lines: 9, personTurns: 3, toolCalls: 2,
+      posts: [], neverUpload: { line: 8, tool: 'mcp__diary__' }, startsFromSummary: false });
+    expect(read(codexLog(), 'rollout-2026-10-02T09-00-00-codex-thread.jsonl')).toMatchObject({ kind: 'codex', logSessionId: 'codex-thread', lines: 6, personTurns: 1, toolCalls: 2,
+      posts: ['codex-post'], neverUpload: null });
+    expect(read(['{"hello":"world"}'], 'notes.jsonl').kind).toBeNull();
+  });
+});
+
+// ── The script itself ─────────────────────────────────────────────────────────────────────
+
+const ownerKey = '0x' + randomBytes(32).toString('hex'), ownerDid = 'did:pkh:eip155:1:0x' + '34'.repeat(20);
+const stored = new Map<string, any>();
+const pointerAnswers = new Map<string, [number, unknown]>();
+let routerUrl = '', server: Server;
+beforeAll(async () => {
+  server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+      const send = (status: number, value: unknown) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); };
+      if (req.url === '/api/traces/owner') return send(200, { owner_public_key: publicKeyOf(ownerKey), owner_did: ownerDid, handle: 'member', space: 'space' });
+      if (req.url === '/api/traces') { if (stored.has(body.entry_id)) return send(409, { error: 'This post already has its trace.' }); stored.set(body.entry_id, body.full); return send(200, { full_sha256: body.full.meta.sha256 }); }
+      if (req.url === '/api/traces/get') { const full = stored.get(body.entry_id); return full ? send(200, { ...full, owner_did: ownerDid }) : send(404, { error: 'Not found' }); }
+      if (req.url === '/api/trace-pointers') { const [status, value] = pointerAnswers.get(body.entry_id) ?? [200, { entry_id: body.entry_id, trace: 'held_locally', registered: true }]; return send(status, value); }
+      send(404, { error: 'not found' });
+    });
+  });
+  await new Promise<void>(r => server.listen(0, '127.0.0.1', () => r()));
+  const address = server.address();
+  routerUrl = `http://127.0.0.1:${typeof address === 'object' && address ? address.port : 0}`;
+});
+afterAll(() => new Promise<void>(r => server.close(() => r())));
+
+async function scratch() {
+  const home = await mkdtemp(join(tmpdir(), 'router-bind-synthetic-'));
+  const projects = join(home, 'projects'), codex = join(home, 'codex-sessions');
+  await mkdir(join(projects, 'p1'), { recursive: true }); await mkdir(codex, { recursive: true });
+  await writeFile(join(home, 'rules.json'), JSON.stringify({ never_upload_tools: ['mcp__diary__'] }));
+  await writeFile(join(home, 'owner.key'), ownerKey);
+  const log = async (lines: string[], name: string, dir = join(projects, 'p1')) => { const path = join(dir, name); await writeFile(path, lines.join('\n') + '\n'); return path; };
+  // Never read the real machine's logs or keys: every default location points into the scratch folder.
+  const env = { ...process.env, HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: '', CODEX_HOME: join(home, '.codex'), ROUTER_KEY: 'synthetic-router-key-0123456789', CLAUDE_PLUGIN_OPTION_ROUTER_KEY: '' };
+  const run = (args: string[]) => new Promise<{ code: number; stdout: string; stderr: string; json: any }>(done =>
+    execFile(process.execPath, [CLI, '--state', join(home, 'state', 'state.json'), '--rules', join(home, 'rules.json'), '--router', routerUrl, '--projects', projects, '--projects', codex, ...args],
+      { env, timeout: 60_000 }, (err, stdout, stderr) => {
+        let json = null; try { json = JSON.parse(stdout); } catch { /* not JSON */ }
+        done({ code: err ? (typeof (err as any).code === 'number' ? (err as any).code : 1) : 0, stdout, stderr, json });
+      }));
+  const state = async () => JSON.parse(await readFile(join(home, 'state', 'state.json'), 'utf8'));
+  return { home, projects, codex, log, run, state, done: () => rm(home, { recursive: true, force: true }) };
+}
+
+describe('capture-traces.mjs --bind', () => {
+  it('binds a whole log or a range, indexes it like an automatic post, and fingerprints exactly those raw lines', async () => {
+    const s = await scratch();
+    try {
+      const lines = oldSession(), path = await s.log(lines, 'old-session.jsonl');
+      const r = await s.run(['--bind', 'whole-post', '--log', path, '--bind', 'range-post', '--session', 'old-session', '--from-line', '2', '--to-line', '6']);
+      expect(r.code, r.stderr + r.stdout).toBe(0);
+      expect(r.json.bound).toBe(2);
+      const { index, copies } = await s.state();
+      expect(index['range-post']).toMatchObject({ agent: 'claude-code', log: path, first_line: 1, last_line: 5, session_id: 'old-session', slice_sha256: sha(lines.slice(1, 6).join('\n')),
+        bound: { work_from: JSON.parse(lines[1]).timestamp, work_to: JSON.parse(lines[5]).timestamp } });
+      expect(index['range-post'].withheld).toBeUndefined();
+      // The whole log reaches the diary read, so it is withheld, and gets no copy of its own.
+      expect(index['whole-post']).toMatchObject({ first_line: 0, last_line: 8, slice_sha256: sha(lines.join('\n')) });
+      expect(index['whole-post'].withheld).toContain('mcp__diary__');
+      // The copy covers the bound range, and nothing past it.
+      expect(copies[path].lines).toBe(6);
+      expect((await readFile(copies[path].file, 'utf8')).split('\n').slice(0, 6)).toEqual(lines.slice(0, 6));
+      // Binding the same lines again changes nothing; other lines are refused, naming the session it is bound to.
+      const again = await s.run(['--bind', 'range-post', '--log', path, '--from-line', '2', '--to-line', '6']);
+      expect(again.code).toBe(0); expect(again.json.binds_unchanged).toBe(1);
+      const other = await s.run(['--bind', 'range-post', '--log', path, '--from-line', '1', '--to-line', '3']);
+      expect(other.code).toBe(1);
+      expect(other.json.traces[0].error).toContain('already bound to session old-session');
+      expect((await s.state()).index['range-post'].first_line).toBe(1);
+    } finally { await s.done(); }
+  });
+
+  it('refuses a range outside the file, an empty range, a file that is not a session log, and a session it cannot find', async () => {
+    const s = await scratch();
+    try {
+      const path = await s.log(oldSession(), 'old-session.jsonl');
+      const blank = await s.log([...oldSession('blank-session').slice(0, 2), '', ''], 'blank-session.jsonl');
+      const notes = await s.log(['{"hello":"world"}'], 'notes.jsonl');
+      const r = await s.run(['--bind', 'a1', '--log', path, '--from-line', '5', '--to-line', '12', '--bind', 'a2', '--log', blank, '--from-line', '3', '--to-line', '4',
+        '--bind', 'a3', '--log', notes, '--bind', 'a4', '--session', 'no-such-session']);
+      expect(r.code).toBe(1);
+      const errors = r.json.traces.map((t: any) => t.error);
+      expect(errors[0]).toContain('Lines 5-12 are outside'); expect(errors[0]).toContain('which has 9 lines');
+      expect(errors[1]).toContain('Lines 3-4 of'); expect(errors[1]).toContain('hold no records');
+      expect(errors[2]).toContain('is neither a Claude Code nor a Codex session log');
+      expect(errors[3]).toContain('No session log for session no-such-session');
+      expect(Object.keys((await s.state()).index)).toEqual([]);
+      // The groups are checked before anything is read.
+      for (const bad of [['--bind', 'x'], ['--from-line', '2'], ['--bind', 'x', '--log', path, '--from-line', '0'], ['--bind', 'x', '--log', path, '--from-line', '4', '--to-line', '2']]) {
+        const out = await s.run(bad);
+        expect(out.code, bad.join(' ')).toBe(1); expect(out.stderr).toContain('Nothing was read or sent.');
+      }
+    } finally { await s.done(); }
+  });
+
+  it('withholds a range that includes or comes after a never-upload call, and not one before it', async () => {
+    const s = await scratch();
+    try {
+      const path = await s.log(oldSession(), 'old-session.jsonl');
+      const r = await s.run(['--bind', 'before', '--log', path, '--to-line', '7', '--bind', 'during', '--log', path, '--from-line', '7', '--to-line', '9', '--bind', 'after', '--log', path, '--from-line', '9']);
+      expect(r.code, r.stdout).toBe(0);
+      const { index } = await s.state();
+      expect(index.before.withheld).toBeUndefined();
+      expect(index.during.withheld).toContain('at line 8, at or before the bound lines');
+      expect(index.after.withheld).toContain('at line 8, at or before the bound lines');
+    } finally { await s.done(); }
+  });
+
+  it('allows overlap: two bound ranges share lines with each other and with an automatic slice, and each is checked on its own', async () => {
+    const s = await scratch();
+    try {
+      const c = claude('mixed-session');
+      const lines = [c.user('look at the job'), c.say('It polls every second.'), c.use('w1', WRITE, { entry: 'x' }), c.result('w1', receipt('auto-post')), c.user('more'), c.say('Done.')];
+      const path = await s.log(lines, 'mixed-session.jsonl');
+      const r = await s.run(['--bind', 'b1', '--log', path, '--from-line', '1', '--to-line', '3', '--bind', 'b2', '--log', path, '--from-line', '2', '--to-line', '6', '--pointers']);
+      expect(r.code, r.stdout).toBe(0);
+      const { index, copies } = await s.state();
+      expect(index['auto-post']).toMatchObject({ first_line: 0, last_line: 3 });
+      expect(index.b1).toMatchObject({ first_line: 0, last_line: 2, slice_sha256: sha(lines.slice(0, 3).join('\n')) });
+      expect(index.b2).toMatchObject({ first_line: 1, last_line: 5, slice_sha256: sha(lines.slice(1, 6).join('\n')) });
+      expect(copies[path].lines).toBe(6);
+      // All three get pointers: the copy holds each slice.
+      expect(r.json.pointers_registered).toBe(3);
+    } finally { await s.done(); }
+  });
+
+  it('binds a log that opens with a summary of an earlier session, which an automatic slice of it would withhold, and says so in the trace', async () => {
+    const s = await scratch();
+    try {
+      const c = claude('resumed-session');
+      const lines = [c.rec('user', { role: 'user', content: 'This session continues an earlier one. Summary: the job was slow.' }, { isCompactSummary: true }),
+        c.user('so fix it'), c.say('Fixed.'), c.use('w1', WRITE, { entry: 'x' }), c.result('w1', receipt('resumed-auto'))];
+      const path = await s.log(lines, 'resumed-session.jsonl');
+      const r = await s.run(['--bind', 'resumed-bound', '--log', path, '--to-line', '3']);
+      expect(r.code, r.stdout).toBe(0);
+      const { index } = await s.state();
+      expect(index['resumed-auto'].withheld).toContain('summary of an earlier session');
+      expect(index['resumed-bound'].withheld).toBeUndefined();
+      expect(index['resumed-bound'].bound.opens_with_summary).toBe(true);
+      const up = await s.run(['--upload', 'resumed-bound', '--owner-key-file', join(s.home, 'owner.key')]);
+      expect(up.code, up.stdout + up.stderr).toBe(0);
+      const out = join(s.home, 'opened.json');
+      expect((await s.run(['--open', 'resumed-bound', '--owner-key-file', join(s.home, 'owner.key'), '--out', out])).code).toBe(0);
+      expect(JSON.parse(await readFile(out, 'utf8')).opens_with_summary).toContain('the author chose these lines');
+    } finally { await s.done(); }
+  });
+
+  it('uploads and opens a bound post with the same envelope as an automatic one, from the copy once the log is gone', async () => {
+    const s = await scratch();
+    try {
+      const old = oldSession(), oldPath = await s.log(old, 'old-session.jsonl');
+      await s.log(currentSession('auto-two', 'other-session'), 'other-session.jsonl');
+      const bound = await s.run(['--bind', 'bound-two', '--log', oldPath, '--to-line', '6']);
+      expect(bound.code, bound.stdout).toBe(0);
+      await rm(oldPath);
+      const up = await s.run(['--upload', 'bound-two', '--upload', 'auto-two', '--owner-key-file', join(s.home, 'owner.key')]);
+      expect(up.code, up.stdout + up.stderr).toBe(0);
+      expect(up.json).toMatchObject({ uploaded: 2, uploaded_from_copy: 1 });
+      expect(Object.keys(stored.get('bound-two').meta).sort()).toEqual(Object.keys(stored.get('auto-two').meta).sort());
+      const open = async (id: string) => { const out = join(s.home, `${id}.json`); expect((await s.run(['--open', id, '--owner-key-file', join(s.home, 'owner.key'), '--out', out])).code).toBe(0); return JSON.parse(await readFile(out, 'utf8')); };
+      const b = await open('bound-two'), a = await open('auto-two');
+      expect(b).toMatchObject({ kind: 'router-post-trace', entry_id: 'bound-two', bound: true, work_from: JSON.parse(old[0]).timestamp, work_to: JSON.parse(old[5]).timestamp, session_id: 'old-session' });
+      expect(b.records).toHaveLength(6);
+      expect(JSON.stringify(b)).not.toContain('DIARY');
+      expect(a.bound).toBeUndefined();
+      expect(Object.keys(a).filter(k => !(k in b))).toEqual([]);
+    } finally { await s.done(); }
+  });
+
+  it('re-binds a post the hook indexed automatically, until its trace is uploaded, and says what Router holds', async () => {
+    const s = await scratch();
+    try {
+      const oldPath = await s.log(oldSession(), 'old-session.jsonl');
+      await s.log(currentSession('onboarding-post'), 'new-session.jsonl');
+      const first = await s.run(['--pointers']);
+      expect((await s.state()).index['onboarding-post']).toMatchObject({ session_id: 'new-session' });
+      expect(first.json.pointers_registered).toBe(1);
+      // Router keeps the first pointer, with the automatic slice's fingerprint.
+      pointerAnswers.set('onboarding-post', [200, { entry_id: 'onboarding-post', trace: 'held_locally', registered: false, slice_sha256: 'a'.repeat(64) }]);
+      const r = await s.run(['--bind', 'onboarding-post', '--log', oldPath, '--to-line', '6', '--pointers']);
+      expect(r.code, r.stdout).toBe(0);
+      expect(r.json.binds_replaced_automatic).toBe(1);
+      expect(r.json.traces.find((t: any) => t.entry === 'onboarding-post' && t.bound).replaced_automatic).toContain('session new-session');
+      expect(r.json.traces.find((t: any) => t.note)?.note).toContain('Router keeps that first pointer');
+      expect((await s.state()).index['onboarding-post']).toMatchObject({ session_id: 'old-session', last_line: 5 });
+      // A later automatic scan of the session the post was written in keeps the binding.
+      await s.run([]);
+      expect((await s.state()).index['onboarding-post'].session_id).toBe('old-session');
+      // Once uploaded, the post's trace is written; a bound post cannot move either.
+      expect((await s.run(['--upload', 'onboarding-post', '--owner-key-file', join(s.home, 'owner.key')])).code).toBe(0);
+      const moved = await s.run(['--bind', 'onboarding-post', '--log', oldPath, '--to-line', '3']);
+      expect(moved.json.traces[0].error).toContain('already bound to session old-session');
+      // An automatic post whose trace was uploaded is not re-bound.
+      await s.log(currentSession('auto-uploaded', 'third-session'), 'third-session.jsonl');
+      expect((await s.run(['--upload', 'auto-uploaded', '--owner-key-file', join(s.home, 'owner.key')])).json.uploaded).toBe(1);
+      const late = await s.run(['--bind', 'auto-uploaded', '--log', oldPath, '--to-line', '3']);
+      expect(late.json.traces[0].error).toContain('already has its trace on Router: the part of session third-session that led to it');
+      // Router's refusal of a pointer for a bound post is shown, not skipped quietly.
+      pointerAnswers.set('not-mine', [404, { error: 'Note not found.' }]);
+      const refused = await s.run(['--bind', 'not-mine', '--log', oldPath, '--to-line', '2', '--pointers']);
+      expect(refused.code).toBe(1);
+      expect(refused.json.traces.find((t: any) => t.entry === 'not-mine' && t.error).error).toContain('Router refused the pointer');
+    } finally { await s.done(); }
+  });
+
+  it('is refused with --pointers-only, which the plugin\'s hook runs', async () => {
+    const s = await scratch();
+    try {
+      const path = await s.log(oldSession(), 'old-session.jsonl');
+      for (const extra of [['--bind', 'x', '--log', path], ['--list-sessions']]) {
+        const r = await s.run(['--pointers-only', ...extra]);
+        expect(r.code).toBe(1);
+        expect(r.stderr).toContain('--pointers-only cannot be combined with');
+      }
+      await expect(stat(join(s.home, 'state', 'state.json'))).rejects.toThrow();
+    } finally { await s.done(); }
+  });
+});
+
+describe('capture-traces.mjs --list-sessions', () => {
+  it('prints one line per Claude Code or Codex session log, and sends and changes nothing', async () => {
+    const s = await scratch();
+    try {
+      const path = await s.log(oldSession(), 'old-session.jsonl');
+      await s.log(codexLog(), 'rollout-2026-10-02T09-00-00-codex-thread.jsonl', s.codex);
+      await s.log(['{"hello":"world"}'], 'notes.jsonl');
+      await s.run(['--bind', 'listed-post', '--log', path, '--to-line', '4']);
+      const before = await readFile(join(s.home, 'state', 'state.json'), 'utf8');
+      const r = await s.run(['--list-sessions']);
+      expect(r.code, r.stderr).toBe(0);
+      const rows = r.stdout.trim().split('\n').map(line => JSON.parse(line)).sort((a, b) => a.agent.localeCompare(b.agent));
+      expect(rows).toHaveLength(2);
+      expect(rows[0]).toMatchObject({ path, session_id: 'old-session', agent: 'claude-code', person_turns: 3, tool_calls: 2, lines: 9, posts_made_here: 0,
+        posts_bound: ['listed-post'], posts_indexed: [], never_upload_from_line: 8, opens_with_summary: false });
+      const written = (await readFile(path, 'utf8')).trim().split('\n').map(line => JSON.parse(line).timestamp);
+      expect([rows[0].first_timestamp, rows[0].last_timestamp]).toEqual([written[0], written.at(-1)]);
+      expect(rows[0].bind_whole_log_withheld).toContain('line 8');
+      expect(rows[0].bytes).toBeGreaterThan(0);
+      expect(rows[1]).toMatchObject({ session_id: 'codex-thread', agent: 'codex', person_turns: 1, tool_calls: 2, lines: 6, posts_made_here: 1, never_upload_from_line: null, bind_whole_log_withheld: null });
+      expect(rows[1].first_timestamp < rows[1].last_timestamp).toBe(true);
+      expect(await readFile(join(s.home, 'state', 'state.json'), 'utf8')).toBe(before);
+    } finally { await s.done(); }
+  });
+});
