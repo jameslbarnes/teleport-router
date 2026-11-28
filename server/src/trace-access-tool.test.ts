@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { enabledTraceModels, traceAccessTool } from './trace-access-tool.js';
 import { SYSTEM_SKILLS } from './http.js';
+import { MODEL_LIMITS } from './trace-model.js';
 
 /** SHA-256 of the trace-only pairing tool description and schema with no model providers enabled. */
 const MASTER_TOOL_SHA256 = '15d039bc1c0a9a518af88cc7cb35e02086078439d8115d05cda2e97956c696f1';
@@ -28,6 +29,14 @@ describe('router_trace_access as agents read it', () => {
     expect(on.description).toContain('The key you send stays in your own conversation log, so make a key for this with a small spending limit.');
     expect(on.description).not.toMatch(/\bClaudes?\b/);
     expect((traceAccessTool(['redpill', 'tinfoil']).inputSchema.properties as any).model.properties.provider.enum).toEqual(['redpill', 'tinfoil']);
+  });
+
+  it('lets a declared prompt be as large as a whole trace and 64 KB, and says older owner tools stop at 256 KB', () => {
+    const on = traceAccessTool(['redpill']);
+    expect((on.inputSchema.properties as any).model.properties.prompt_bytes.maximum).toBe(MODEL_LIMITS.promptBytes);
+    expect(MODEL_LIMITS.promptBytes).toBe(16 * 1024 * 1024 + 64 * 1024);
+    expect(on.description).toContain(`prompt_bytes may be up to ${MODEL_LIMITS.promptBytes}, a whole trace and 64 KB for your question`);
+    expect(on.description).toContain('older than 0.6.6 cannot review a prompt_bytes over 262144 (256 KB)');
   });
 
   it('reads the enabled providers from TRACE_MODELS, ignoring anything that is not an attested provider', () => {

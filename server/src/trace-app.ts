@@ -13,7 +13,7 @@
  * Router itself only checks and hashes apps. The QuickJS engine loads on first use, in the runner.
  */
 import { createHash } from 'node:crypto';
-import { MODEL_LIMITS } from './trace-model.js';
+import { MODEL_LIMITS, PROMPT_JSON_TOO_LARGE, TRACE_BYTES, jsonStringBytes, sizeText } from './trace-model.js';
 
 export const APP_RUNTIME = 'quickjs-wasm/v1';
 export interface AppLimits {
@@ -25,7 +25,7 @@ export const APP_LIMITS: Readonly<AppLimits> = Object.freeze({
   codeBytes: 32 * 1024,
   purposeChars: 280,
   answerBytes: 8 * 1024,
-  traceBytes: 16 * 1024 * 1024,
+  traceBytes: TRACE_BYTES,
   memoryBytes: 256 * 1024 * 1024,
   stackBytes: 1024 * 1024,
   timeMs: 10_000,
@@ -165,10 +165,12 @@ export async function runAppStep(app: TraceApp, trace: string, info: AppInfo, li
       const ask = hold(vm.getProp(called.value, 'ask'));
       if (vm.typeof(ask) === 'string') {
         const prompt = bounded(ask, MODEL_LIMITS.promptBytes);
-        if (prompt === null) return { ok: false, error: `A prompt must be at most ${MODEL_LIMITS.promptBytes / 1024} KB.` };
+        if (prompt === null) return { ok: false, error: `A prompt must be at most ${sizeText(MODEL_LIMITS.promptBytes)}: a whole trace and 64 KB more.` };
         // A lone surrogate cannot leave the sandbox unchanged: the copy turns each into three replacement characters,
         // so its length differs from the length inside. Such a prompt is refused rather than sent altered.
         if (!prompt.units || prompt.text.length !== prompt.units || !wellFormed(prompt.text)) return { ok: false, error: 'A prompt must be non-empty plain text.' };
+        // The sandbox's reply carries the prompt as JSON; this keeps that reply, and the request to the provider, bounded.
+        if (jsonStringBytes(prompt.text) > MODEL_LIMITS.promptJsonBytes) return { ok: false, error: PROMPT_JSON_TOO_LARGE };
         return { ask: prompt.text };
       }
     }

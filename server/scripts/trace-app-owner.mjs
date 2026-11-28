@@ -279,7 +279,8 @@ async function main() {
   const codeHash = app => appHash({ code: app.code, runtime: APP_RUNTIME });
   const declared = r => {
     try { return checkModelDeclaration(r.model?.declaration ?? null); }
-    catch { fail('The request carries a malformed model declaration. Nothing ran; decline it.'); }
+    // Router checked the declaration when the request was made, so one this tool refuses most likely means the tool is older than Router.
+    catch { fail('The request carries a model declaration this owner tool does not accept, though Router accepted it. Nothing ran. Update the Router plugin and review the request again; decline it only if the newer tool refuses it too.'); }
   };
   const reviewPin = r => {
     const model = declared(r);

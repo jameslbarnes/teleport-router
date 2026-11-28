@@ -1,6 +1,6 @@
 /** The router_trace_access tool as agents read it. When this server lets apps call no model, the description and
  *  schema say nothing about models, so an agent never puts a paid key into its tool call to be refused. */
-import { ATTESTED_PROVIDERS, type AttestedProvider } from './trace-model.js';
+import { ATTESTED_PROVIDERS, MODEL_LIMITS, OLD_PROMPT_BYTES, type AttestedProvider } from './trace-model.js';
 
 /** The attested providers this server lets apps call, from TRACE_MODELS (for example "redpill,tinfoil"). Unset or empty: none. */
 export function enabledTraceModels(value: string | undefined = process.env.TRACE_MODELS): AttestedProvider[] {
@@ -15,6 +15,7 @@ export function traceAccessTool(providers: readonly AttestedProvider[]) {
   const models = providers.length > 0;
   const description = BEFORE + (models
     ? ' An app can also ask a language model: declare model {provider, model, calls, prompt_bytes, reply_tokens} and give model_key, then analyze(trace, info, replies) may return {ask: prompt}; the runner sends the prompt and runs the function again from the start with the reply added to replies (empty at first).'
+      + ` prompt_bytes may be up to ${MODEL_LIMITS.promptBytes}, a whole trace and 64 KB for your question; in practice the model's context window is the limit, and the provider refuses a longer prompt. Owners whose Router plugin is older than 0.6.6 cannot review a prompt_bytes over ${OLD_PROMPT_BYTES} (256 KB).`
       + ` Only attested providers are accepted (here ${providers.join(' or ')}), and the calls are billed to your own key there.`
       + ' The key you send stays in your own conversation log, so make a key for this with a small spending limit. The owner sees the declaration, and Router never shows or logs the key.'
     : '') + AFTER;
@@ -34,7 +35,7 @@ export function traceAccessTool(providers: readonly AttestedProvider[]) {
         provider: { type: 'string', enum: [...providers], description: 'An attested provider: the runner checks its proof of confidential compute before sending anything.' },
         model: { type: 'string', description: 'The model ID at that provider.' },
         calls: { type: 'integer', minimum: 1, maximum: 8 },
-        prompt_bytes: { type: 'integer', minimum: 1, maximum: 262144, description: 'The most bytes one prompt may hold.' },
+        prompt_bytes: { type: 'integer', minimum: 1, maximum: MODEL_LIMITS.promptBytes, description: 'The most bytes of UTF-8 one prompt may hold: up to a whole trace and 64 KB more. The owner sees this before allowing the run.' },
         reply_tokens: { type: 'integer', minimum: 1, maximum: 4096, description: 'The most tokens one reply may hold, reasoning included: a model that reasons first needs a few hundred even for a short answer.' },
       }, required: ['provider', 'model', 'calls', 'prompt_bytes', 'reply_tokens'] },
       model_key: { type: 'string', description: 'Required exactly when model is given: your own API key at that provider, made for this with a small spending limit. It stays in your conversation log. Router seals it at once and passes it to one run only.' },
