@@ -6012,6 +6012,14 @@ const server = createServer(async (req, res) => {
   }
 
   try {
+    // The current plugin version, so the plugin's session-start hook can say when it is behind. The same answer for
+    // everyone and nothing else in it; it may be cached unless the request carried a key.
+    if (req.method === 'GET' && url.pathname === '/api/plugin-version') {
+      if (!res.hasHeader('Cache-Control')) res.setHeader('Cache-Control', 'public, max-age=300');
+      res.writeHead(200);
+      res.end(JSON.stringify({ version: ROUTER_MCP_VERSION }));
+      return;
+    }
     if (req.method === 'GET' && url.pathname === '/api/posting-rules-guide') {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify({ coach: POSTING_RULES_COACH, installation: RULES_INSTALL_GUIDANCE }));
