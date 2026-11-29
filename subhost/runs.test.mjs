@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import http from 'node:http';
-import { cpSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,13 +12,14 @@ import {
   RUN_DOMAIN, bindingPreimage, canonicalJson, codeHash, main, reportDataFor, runBindingPreimage, runnerConfig, runnersCodeHash,
   runsRequestCheck, sandboxConfig, sha256Hex, validateSpec,
 } from './host.mjs';
-import { eventDigest, parseQuote, replayRtmr, verifyRunBundle } from './verify.mjs';
-import { runnerSpec, sandboxSpec, subhostBlock } from './embed.mjs';
+import { eventDigest, parseQuote, replayRtmr, verifyAcceptedRunBundle, verifyRunBundle } from './verify.mjs';
+import { nextRunners, runnerSpec, sandboxSpec, subhostBlock, withBlock } from './embed.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const image = `docker.io/x/router@sha256:${'a'.repeat(64)}`;
 const RUNNER = validateSpec({ name: 'trace-runner', image, cmd: ['node', '-e', 'runner'], workdir: '/app/server', env: { NODE_ENV: 'production' }, user: 'node' });
 const SANDBOX = validateSpec({ name: 'trace-sandbox', image, cmd: ['node', '-e', 'sandbox'], workdir: '/app/server', env: {}, user: 'node' });
+const PINNED = { runner: RUNNER, sandbox: SANDBOX };
 const KEY = `0x04${'ab'.repeat(64)}`;
 const APP = 'db82f581256a3c9244c4d7129a67336990d08cdf';
 const RUN = 'cd'.repeat(32);
@@ -82,9 +83,10 @@ test('Router may send a model declaration with a prepare and the requester\'s mo
 });
 
 // A synthetic run bundle that verifyRunBundle should accept, then variations it must refuse.
-function syntheticRunBundle({ nonce, runHash = RUN, publicKey = KEY }) {
-  const template = 'services:\n  router:\n    image: r:${GIT_SHA}@${IMAGE_DIGEST}\n';
-  const deployed = `services:\n  router:\n    image: r:abcdef0@sha256:${'2'.repeat(64)}\n`;
+// The bundle of an enclave deployed from `template`, whose host says it runs `runner` and `sandbox`.
+const PLAIN_TEMPLATE = 'services:\n  router:\n    image: r:${GIT_SHA}@${IMAGE_DIGEST}\n';
+function syntheticRunBundle({ nonce, runHash = RUN, publicKey = KEY, runner: RUNNER = PINNED.runner, sandbox: SANDBOX = PINNED.sandbox, template = PLAIN_TEMPLATE }) {
+  const deployed = template.replace(/\$\{GIT_SHA\}/g, 'abcdef0').replace(/\$\{[A-Z_]*IMAGE_DIGEST\}/g, `sha256:${'2'.repeat(64)}`);
   const manifest = { runner: 'docker-compose' };
   const appCompose = canonicalJson({ ...manifest, docker_compose_file: deployed, pre_launch_script: 'echo hi' });
   const composeHash = sha256Hex(appCompose);
@@ -223,4 +225,176 @@ test('host: Router prepares and runs through the runner; each run gets its own s
     for (const s of servers) { s.closeAllConnections?.(); s.close(); }
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// Owners' tools accept the pinned runner and sandbox, or the one pair the enclave is about to move to.
+const image2 = `docker.io/x/router@sha256:${'b'.repeat(64)}`;
+const NEXT_RUNNER = validateSpec({ ...RUNNER, image: image2 });
+const NEXT_SANDBOX = validateSpec({ ...SANDBOX, image: image2 });
+const specLine = (name, spec) => `      - ${name}=${Buffer.from(canonicalJson(spec), 'utf8').toString('base64')}\n`;
+const templateFor = (runner, sandbox) => `${PLAIN_TEMPLATE}  subhost:\n    environment:\n${specLine('SUBHOST_RUNNER_SPEC', runner)}${specLine('SUBHOST_SANDBOX_SPEC', sandbox)}`;
+const pair = (runner, sandbox) => ({ runnerSpec: runner, sandboxSpec: sandbox, template: templateFor(runner, sandbox) });
+const CURRENT = pair(RUNNER, SANDBOX), NEXT = pair(NEXT_RUNNER, NEXT_SANDBOX);
+// A bundle from an enclave whose host says it runs (runner, sandbox) and whose compose file names (composeRunner, composeSandbox).
+function run(runner, sandbox, composeRunner = runner, composeSandbox = sandbox) {
+  const nonce = randomBytes(32).toString('hex');
+  const { bundle, expected: { approved } } = syntheticRunBundle({ nonce, runner, sandbox, template: templateFor(composeRunner, composeSandbox) });
+  return { bundle, expected: { nonce, runHash: RUN, publicKey: KEY, approved } };
+}
+
+test('owner pins: the current pair is accepted and labelled, with or without a next pair', () => {
+  const { bundle, expected } = run(RUNNER, SANDBOX);
+  for (const pins of [{ current: CURRENT }, { current: CURRENT, next: null }, { current: CURRENT, next: NEXT }]) {
+    const facts = verifyAcceptedRunBundle(bundle, expected, pins);
+    assert.equal(facts.pins, 'current');
+    assert.equal(facts.codeHash, runnersCodeHash(RUNNER, SANDBOX));
+  }
+});
+
+test('owner pins: with no next pair the check is verifyRunBundle, with the same facts and the same refusals', () => {
+  const { bundle, expected } = run(RUNNER, SANDBOX);
+  const asToday = { ...expected, ...CURRENT };
+  assert.deepEqual(verifyAcceptedRunBundle(bundle, expected, { current: CURRENT }), { ...verifyRunBundle(bundle, asToday), pins: 'current' });
+  const message = fn => { try { fn(); } catch (err) { return err.message; } return 'accepted'; };
+  const cases = [
+    run(NEXT_RUNNER, NEXT_SANDBOX).bundle, // the pair a later tool would call next
+    { ...bundle, runner_spec: { ...RUNNER, cmd: ['node', '-e', 'evil'] } },
+    { ...bundle, sandbox_spec: 'not a spec' },
+    { ...bundle, code_hash: 'ff'.repeat(32) },
+    { ...bundle, version: 2 },
+    null,
+  ];
+  for (const b of cases) {
+    const today = message(() => verifyRunBundle(b, asToday));
+    assert.notEqual(today, 'accepted');
+    assert.equal(message(() => verifyAcceptedRunBundle(b, expected, { current: CURRENT })), today);
+  }
+  for (const change of [e => { e.nonce = randomBytes(32).toString('hex'); }, e => { e.runHash = 'ef'.repeat(32); }, e => { e.approved.app_ids = ['0'.repeat(40)]; }]) {
+    const e = structuredClone(expected); change(e);
+    const today = message(() => verifyRunBundle(bundle, { ...e, ...CURRENT }));
+    assert.notEqual(today, 'accepted');
+    assert.equal(message(() => verifyAcceptedRunBundle(bundle, e, { current: CURRENT })), today);
+  }
+});
+
+test('owner pins: the next pair is accepted and labelled next, under every other check', () => {
+  const { bundle, expected } = run(NEXT_RUNNER, NEXT_SANDBOX);
+  const pins = { current: CURRENT, next: NEXT };
+  const facts = verifyAcceptedRunBundle(bundle, expected, pins);
+  assert.equal(facts.pins, 'next');
+  assert.equal(facts.codeHash, runnersCodeHash(NEXT_RUNNER, NEXT_SANDBOX));
+  assert.notEqual(facts.codeHash, runnersCodeHash(RUNNER, SANDBOX));
+  assert.deepEqual(facts.runner, { appId: APP, name: 'trace-runner', codeHash: facts.codeHash });
+  const refuse = (mutate, why) => { const b = structuredClone(bundle); const e = structuredClone(expected); mutate(b, e); assert.throws(() => verifyAcceptedRunBundle(b, e, pins), undefined, why); };
+  refuse((b, e) => { e.nonce = randomBytes(32).toString('hex'); }, 'stale nonce');
+  refuse((b, e) => { e.runHash = 'ef'.repeat(32); }, 'another run');
+  refuse((b, e) => { e.publicKey = `0x04${'cd'.repeat(64)}`; }, 'another key');
+  refuse((b, e) => { e.approved.app_ids = ['0'.repeat(40)]; }, 'another CVM');
+  refuse((b, e) => { e.approved.os = []; }, 'another OS');
+  refuse((b, e) => { e.approved.manifests = [{ runner: 'docker-compose', allowed_envs: ['X'] }]; }, 'another deploy manifest');
+  refuse((b, e) => { e.approved.pre_launch_script_sha256 = []; }, 'another pre-launch script');
+  refuse(b => { const q = Buffer.from(b.quote, 'hex'); q[600] ^= 1; b.quote = q.toString('hex'); }, 'report data altered');
+  refuse(b => { b.code_hash = runnersCodeHash(RUNNER, SANDBOX); }, 'next specs under the current code hash');
+});
+
+test('owner pins: mixed pairs, and specs the compose file does not name, are refused', () => {
+  const pins = { current: CURRENT, next: NEXT };
+  const refused = (r, why) => assert.throws(() => verifyAcceptedRunBundle(r.bundle, r.expected, pins), undefined, why);
+  // Each of these is consistent in itself (the quote binds the hash of the specs the bundle shows), so only the pairing refuses it.
+  refused(run(NEXT_RUNNER, SANDBOX), 'next runner with the current sandbox');
+  refused(run(RUNNER, NEXT_SANDBOX), 'current runner with the next sandbox');
+  refused(run(NEXT_RUNNER, SANDBOX, RUNNER, SANDBOX), 'mixed pair under the current compose file');
+  refused(run(NEXT_RUNNER, SANDBOX, NEXT_RUNNER, NEXT_SANDBOX), 'mixed pair under the next compose file');
+  refused(run(NEXT_RUNNER, NEXT_SANDBOX, RUNNER, SANDBOX), 'next pair while the compose file names the current one');
+  refused(run(RUNNER, SANDBOX, NEXT_RUNNER, NEXT_SANDBOX), 'current pair while the compose file names the next one');
+  refused(run(RUNNER, SANDBOX, NEXT_RUNNER, SANDBOX), 'a compose file that itself names a mixed pair');
+  // A bundle that shows one pair while its quote binds the other pair's hash.
+  const lying = run(RUNNER, SANDBOX);
+  lying.bundle.runner_spec = NEXT_RUNNER; lying.bundle.sandbox_spec = NEXT_SANDBOX; lying.bundle.code_hash = runnersCodeHash(NEXT_RUNNER, NEXT_SANDBOX);
+  refused(lying, 'next specs shown over a quote for the current pair');
+});
+
+test('owner pins: a pair that is neither current nor next is refused', () => {
+  const image3 = `docker.io/x/router@sha256:${'c'.repeat(64)}`;
+  const other = [validateSpec({ ...RUNNER, image: image3 }), validateSpec({ ...SANDBOX, image: image3 })];
+  for (const pins of [{ current: CURRENT }, { current: CURRENT, next: NEXT }]) {
+    const { bundle, expected } = run(...other);
+    assert.throws(() => verifyAcceptedRunBundle(bundle, expected, pins), /different spec than the approved one/);
+  }
+  // Without a next pair, the next pair is just another unknown one.
+  const { bundle, expected } = run(NEXT_RUNNER, NEXT_SANDBOX);
+  assert.throws(() => verifyAcceptedRunBundle(bundle, expected, { current: CURRENT }), /different spec than the approved one/);
+});
+
+test('owner pins: a tool whose template does not name its own pair accepts nothing', () => {
+  const { bundle, expected } = run(RUNNER, SANDBOX);
+  assert.throws(() => verifyAcceptedRunBundle(bundle, expected, { current: CURRENT, next: { ...NEXT, template: CURRENT.template } }), /next compose template does not name/);
+  assert.throws(() => verifyAcceptedRunBundle(bundle, expected, { current: { ...CURRENT, template: NEXT.template } }), /current compose template does not name/);
+  assert.throws(() => verifyAcceptedRunBundle(bundle, expected, { current: { ...CURRENT, template: PLAIN_TEMPLATE } }), /exactly one SUBHOST_RUNNER_SPEC/);
+  assert.throws(() => verifyAcceptedRunBundle(bundle, expected, { current: CURRENT, next: { ...NEXT, sandboxSpec: { ...NEXT_SANDBOX, extra: 1 } } }), /unknown field/);
+});
+
+test('next pins come from the repository at build time; malformed ones stop the build and never reach the enclave', () => {
+  const root = mkdtempSync(join(tmpdir(), 'subhost-next-'));
+  const file = name => join(root, 'subhost', `${name}.json`);
+  const base = name => JSON.parse(readFileSync(join(ROOT, 'subhost', `${name}.base.json`), 'utf8'));
+  const nextPin = name => ({ ...base(name), image: image2 });
+  const drop = () => { for (const name of ['runner.next', 'sandbox.next']) rmSync(file(name), { force: true }); };
+  try {
+    mkdirSync(join(root, 'subhost'));
+    for (const f of ['host.mjs', 'probe.mjs', 'probe.base.json', 'runner.mjs', 'sandbox.mjs', 'runner.base.json', 'sandbox.base.json']) cpSync(join(ROOT, 'subhost', f), join(root, 'subhost', f));
+    cpSync(join(ROOT, 'docker-compose.template.yml'), join(root, 'docker-compose.template.yml'));
+    const template = readFileSync(join(root, 'docker-compose.template.yml'), 'utf8').replace(/\r\n/g, '\n');
+    const block = subhostBlock(root);
+    assert.equal(nextRunners(root), null, 'no next files, no next pair');
+
+    const bad = (write, pattern, why) => { drop(); write(); assert.throws(() => nextRunners(root), pattern, why); };
+    bad(() => writeFileSync(file('runner.next'), JSON.stringify(nextPin('runner'))), /must both exist/, 'only the runner');
+    bad(() => writeFileSync(file('sandbox.next'), JSON.stringify(nextPin('sandbox'))), /must both exist/, 'only the sandbox');
+    const both = (runner, sandbox = JSON.stringify(nextPin('sandbox'))) => () => { writeFileSync(file('runner.next'), runner); writeFileSync(file('sandbox.next'), sandbox); };
+    bad(both('{ not json'), SyntaxError, 'not JSON');
+    bad(both(''), SyntaxError, 'empty file');
+    bad(both(JSON.stringify({ ...nextPin('runner'), image: 'PENDING' })), /pinned by its sha256 digest/, 'no digest');
+    bad(both(JSON.stringify({ ...nextPin('runner'), image: 'docker.io/x/router:latest' })), /pinned by its sha256 digest/, 'a tag, not a digest');
+    bad(both(JSON.stringify({ ...nextPin('runner'), privileged: true })), /unknown field/, 'unknown field');
+    bad(both(JSON.stringify({ ...nextPin('runner'), user: 'root' })), /non-root/, 'root');
+    bad(both(JSON.stringify(base('runner')), JSON.stringify(base('sandbox'))), /repeat the current pins/, 'left behind after the move');
+
+    drop(); both(JSON.stringify(nextPin('runner')))();
+    const next = nextRunners(root);
+    assert.equal(next.runner.image, image2);
+    assert.equal(next.sandbox.image, image2);
+    assert.deepEqual(next.runner.cmd, runnerSpec(root).cmd);
+    // The enclave's side does not move: same block, same template.
+    assert.equal(subhostBlock(root), block);
+    assert.equal(withBlock(template, subhostBlock(root)), template);
+    // The next template is the current one with the two spec lines changed and nothing else.
+    const a = template.split('\n'), b = next.template.split('\n');
+    assert.equal(a.length, b.length);
+    assert.deepEqual(a.flatMap((line, i) => line === b[i] ? [] : [line.trim().split('=')[0]]), ['- SUBHOST_RUNNER_SPEC', '- SUBHOST_SANDBOX_SPEC']);
+
+    // A tool built now accepts the enclave before the move as current and after it as next...
+    const pins = {
+      current: { runnerSpec: runnerSpec(root), sandboxSpec: sandboxSpec(root), template },
+      next: { runnerSpec: next.runner, sandboxSpec: next.sandbox, template: next.template },
+    };
+    const nonce = randomBytes(32).toString('hex');
+    const before = syntheticRunBundle({ nonce, runner: runnerSpec(root), sandbox: sandboxSpec(root), template });
+    const moved = syntheticRunBundle({ nonce, runner: next.runner, sandbox: next.sandbox, template: next.template });
+    const expected = { nonce, runHash: RUN, publicKey: KEY, approved: moved.expected.approved };
+    assert.equal(verifyAcceptedRunBundle(before.bundle, expected, pins).pins, 'current');
+    assert.equal(verifyAcceptedRunBundle(moved.bundle, expected, pins).pins, 'next');
+
+    // ...and the release that makes the next pins current writes exactly the template that tool expected.
+    for (const name of ['runner', 'sandbox']) cpSync(file(`${name}.next`), file(`${name}.base`));
+    assert.throws(() => nextRunners(root), /repeat the current pins/);
+    drop();
+    assert.equal(nextRunners(root), null);
+    assert.equal(withBlock(template, subhostBlock(root)), next.template);
+    assert.deepEqual(runnerSpec(root), next.runner);
+    // A tool built from that release refuses the image the enclave left, so it refuses a rollback.
+    const after = { current: { runnerSpec: runnerSpec(root), sandboxSpec: sandboxSpec(root), template: next.template } };
+    assert.equal(verifyAcceptedRunBundle(moved.bundle, expected, after).pins, 'current');
+    assert.throws(() => verifyAcceptedRunBundle(before.bundle, expected, after), /different spec than the approved one/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

@@ -8,7 +8,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
-import { runnerSpec, sandboxSpec } from '../subhost/embed.mjs';
+import { nextRunners, runnerSpec, sandboxSpec } from '../subhost/embed.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(join(ROOT, 'browser', 'package.json'));
@@ -22,6 +22,8 @@ const WASM_OUT = join(ROOT, 'plugins', 'teleport-router', 'scripts', 'tinycloud_
 const embedded = {
   runner: runnerSpec(ROOT),
   sandbox: sandboxSpec(ROOT),
+  // The pair the enclave is about to move to, or null. Malformed next pins throw here and stop the build.
+  next: nextRunners(ROOT),
   template: readFileSync(join(ROOT, 'docker-compose.template.yml'), 'utf8').replace(/\r\n/g, '\n'),
   approved: JSON.parse(readFileSync(join(ROOT, 'subhost', 'approved.json'), 'utf8')),
 };
@@ -33,6 +35,7 @@ export function loadAttestationDefaults(approvedFile) {
   return {
     runner: EMBEDDED.runner,
     sandbox: EMBEDDED.sandbox,
+    next: EMBEDDED.next,
     template: EMBEDDED.template,
     approved: approvedFile ? JSON.parse(readFileSync(approvedFile, 'utf8')) : EMBEDDED.approved,
   };

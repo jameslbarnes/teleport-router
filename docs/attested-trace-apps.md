@@ -90,6 +90,18 @@ Inside Router's enclave, two safeguards make up for that closeness. The part tha
 
 Turning it on takes two deploys, each with the owner's approval: the first ships the code, so CI builds a Router image carrying it; the second pins that image in `subhost/runner.base.json` and `subhost/sandbox.base.json`, updates the compose template and approved template, and sets `TRACE_APPS=subhost` on Router.
 
+### Moving the runner to a newer image
+
+An owner's tool accepts a run only from the runner and sandbox it was built with. Moving the enclave to a new runner in one release made every owner whose plugin was older refuse every run until they updated, twice in November. So the move now takes three releases, each with the owner's approval:
+
+1. A code release, so CI builds the Router image the new runner will use.
+2. A plugin-only release that names that image as the next runner and sandbox (`subhost/runner.next.json` and `subhost/sandbox.next.json`). The enclave does not change. Owner tools built from this release accept the current pair, and the next pair once the enclave runs it. Then wait some days while plugins update.
+3. A release that makes the next pair current and removes the next files. The enclave moves. Owners who updated at any time after step 2 keep working; their tool says it matched its next pins.
+
+Nothing is fetched when a run is checked: the tool accepts what was built into it, at most two pairs, and no list from Router, the storage node or anywhere else can add one. A pair is a runner, a sandbox and the compose file that names exactly those two. The tool accepts a whole pair or nothing, so a new runner beside the old sandbox is refused, and so is a runner the measured compose file does not name. All the other checks (the app, the OS, the deploy manifest, the quote and the binding to this run) are the same for either pair. The tool prints which pair matched and the start of its code hash.
+
+The window opens something an owner should know: between steps 2 and 3 an updated tool would also accept the next runner early, if the enclave were moved to it before step 3. That runner is one the release named in public and built from reviewed code, and the tool says which pair it matched. Step 3 must change only the two pins, a tool older than step 2 still refuses after the move, and a tool from step 3 refuses the old pair, so rolling the enclave back needs a plugin release as well. The steps and their checks are in `subhost/README.md`.
+
 ## Changes to the Nov 20 release
 
 - `router_trace_access` `request` takes `app: {code, purpose}` and `answer_public_key` instead of `reader_public_key`, and refuses requests without an app.

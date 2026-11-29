@@ -224,3 +224,36 @@ export function verifyRunBundle(bundle, expected) {
   if (reportDataFor(preimage) !== facts.quote.reportData) throw new Error('the quote does not carry this run binding');
   return { ...facts, codeHash: hash, reportData: facts.quote.reportData, runner: { appId: facts.appId, name: runner.name, codeHash: hash } };
 }
+
+/** The one spec a compose template hands the host under `variable`, as deterministic JSON. */
+function templateSpec(template, variable) {
+  const found = [...lf(template).matchAll(new RegExp(`^ *- ${variable}=([A-Za-z0-9+/=]+)$`, 'gm'))];
+  if (found.length !== 1) throw new Error(`the compose template does not hand the host exactly one ${variable}`);
+  return canonicalJson(validateSpec(JSON.parse(Buffer.from(found[0][1], 'base64').toString('utf8'))));
+}
+
+/**
+ * verifyRunBundle against the pins this tool was built with: the current runner and sandbox, or the
+ * one pair the enclave is about to move to (subhost/README.md, "Moving the runner to a newer image").
+ * A pair is a runner, a sandbox and the compose template that names exactly those two. The bundle is
+ * checked in full against one whole pair, never a part of each: a next runner with the current
+ * sandbox, or next specs under the current compose file, is refused. Every other check is
+ * verifyRunBundle's, unchanged. Returns its facts plus `pins`: 'current' or 'next'.
+ *   expected: { nonce, runHash, publicKey, approved }
+ *   pins: { current: { runnerSpec, sandboxSpec, template }, next?: the same, or null }
+ */
+export function verifyAcceptedRunBundle(bundle, expected, pins) {
+  const accepted = [['current', pins.current], ...(pins.next ? [['next', pins.next]] : [])].map(([label, pair]) => {
+    const runner = canonicalJson(validateSpec(pair.runnerSpec)), sandbox = canonicalJson(validateSpec(pair.sandboxSpec));
+    // The template is what ties a pair to the measured compose file, so it must carry this pair itself.
+    if (templateSpec(pair.template, 'SUBHOST_RUNNER_SPEC') !== runner || templateSpec(pair.template, 'SUBHOST_SANDBOX_SPEC') !== sandbox)
+      throw new Error(`this tool's ${label} compose template does not name its ${label} runner and sandbox`);
+    return { label, runner, sandbox, pair };
+  });
+  // What the bundle says it runs only chooses which pair to check it against. Anything that is not
+  // exactly the next pair is checked against the current one, and fails there as it always has.
+  const claimed = name => { try { return canonicalJson(validateSpec(bundle[name])); } catch { return null; } };
+  const runner = claimed('runner_spec'), sandbox = claimed('sandbox_spec');
+  const { label, pair } = accepted.find(a => a.runner === runner && a.sandbox === sandbox) || accepted[0];
+  return { ...verifyRunBundle(bundle, { ...expected, runnerSpec: pair.runnerSpec, sandboxSpec: pair.sandboxSpec, template: pair.template }), pins: label };
+}

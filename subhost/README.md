@@ -103,12 +103,53 @@ Phala's verifier before granting anything.
 
 `runner.base.json` and `sandbox.base.json` pin the Router image built from the
 merge that let a trace app's prompt hold a whole trace (PR 101). A spec whose image says PENDING is left out
-of the compose file and runs stay off. To move the runner to a newer Router image,
-pin its digest in both files and run `node subhost/embed.mjs`; owners' tools then
-accept the new runner only from a checkout that has the same pins. Router uses the
+of the compose file and runs stay off. Router uses the
 runner when `TRACE_APPS=subhost`. The runner's `REDPILL_RELEASES` lists the RedPill
 gateway releases it will send a prompt to (`docs/trace-app-model-calls.md`);
 `node scripts/redpill-releases.mjs` compares it with the releases RedPill has published.
+
+### Moving the runner to a newer image
+
+An owner's tool accepts a run only from the runner and sandbox it was built with, so
+moving the enclave to a new runner in one step makes every tool that has not updated
+refuse every run. To avoid that, tools learn the new runner before the enclave moves.
+It takes three releases:
+
+1. **Build the image.** A code release; CI builds the Router image the runner will use.
+2. **Announce it (plugin only).** Copy `runner.base.json` and `sandbox.base.json` to
+   `runner.next.json` and `sandbox.next.json`, set the new image digest in both, run
+   `node scripts/build-trace-owner.mjs` and release the plugin. The enclave does not
+   change: `embed.mjs` writes only the base files into the compose file. A tool built
+   from this release accepts the current pair, or the next pair once the enclave runs it.
+   Wait some days while people's plugins update.
+3. **Move.** Copy the two next files over the base files, delete the next files, and
+   run `node subhost/embed.mjs` and `node scripts/build-trace-owner.mjs`. The enclave
+   now runs the new pair. Tools from step 2 keep working, and say they matched their
+   next pins; tools from this release call the same pair current.
+
+What a tool accepts is fixed when it is built, from these files. It fetches no list
+and asks nobody at run time, and there are never more than two pairs. A pair is a
+runner, a sandbox and the compose template that names exactly those two, so a tool
+accepts the next runner only from an enclave whose measured compose file names the
+next runner and sandbox. A next runner with the current sandbox is refused, and so
+are next specs under the current compose file (`verifyAcceptedRunBundle` in
+`verify.mjs`). The tool prints which pair matched and the start of its code hash.
+
+Rules for this to work:
+
+- Step 3 must change nothing in the compose template except those two specs. The
+  next template is worked out in step 2 as the current template with the next specs
+  in place. If `host.mjs`, `runner.mjs`, `sandbox.mjs`, the probe or anything else
+  in the template also changes in step 3, tools from step 2 refuse, as they would
+  today. The same holds for any template change between steps 2 and 3, including a
+  new `REDPILL_RELEASES` list: make that change in the base and the next files
+  together and release the plugin again, or wait until after the move.
+- Tools older than step 2 still refuse after step 3 until they update.
+- A tool built from step 3 refuses the pair the enclave left. Rolling the enclave
+  back to the old image therefore needs a plugin release too.
+- `node subhost/embed.mjs --check` and the owner-tool build fail if only one next
+  file exists, if either is not a valid spec with an image digest, or if the next
+  files repeat the current pins (left behind after step 3).
 
 The apps share the CVM's kernel with Router, as the probe does. The WebAssembly
 sandbox and the sandbox container's missing network are what stand between a
