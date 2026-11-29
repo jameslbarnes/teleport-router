@@ -9,6 +9,11 @@
           },
           {
             "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/update-notice.mjs\" 2>/dev/null || true",
+            "timeout": 5
+          },
+          {
+            "type": "command",
             "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/register-pointers.mjs\" start >/dev/null 2>&1 || true",
             "async": true,
             "timeout": 150
