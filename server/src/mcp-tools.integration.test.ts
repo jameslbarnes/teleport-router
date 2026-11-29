@@ -172,6 +172,15 @@ describe('MCP Tool Integration Tests', () => {
         expect(names).toContain('router_search_matrix');
       }
     });
+
+    it('following is removed: router_follow is not listed and a call is refused as an unknown tool', async () => {
+      const { tools } = await regularClient.listTools();
+      expect(tools.map(t => t.name)).not.toContain('router_follow');
+      expect(JSON.stringify(tools)).not.toMatch(/router_follow|People this person follows/);
+      const result = await regularClient.callTool({ name: 'router_follow', arguments: { action: 'list' } });
+      expect(result.isError).toBe(true);
+      expect((result.content as any[])[0].text).toBe('Unknown tool: router_follow');
+    });
   });
 
   describe('router_onboard_identity', () => {
@@ -517,16 +526,13 @@ describe('MCP Tool Integration Tests', () => {
       expect(author).toContain(hiddenText);
     });
 
-    it('follow notes and daily question context do not disclose private posts', async () => {
+    it('daily question context does not disclose private posts', async () => {
       const hidden = 'Unrelated private discovery sentinel';
       const publicText = 'Public discovery regression sentinel';
       await publish(await write(modClient, hidden, {to: ['@somebodyelse']}), MODERATOR_KEY);
       await publish(await write(modClient, publicText), MODERATOR_KEY);
       const recipient = await connectClient(TEST_PORT, RECIPIENT_KEY);
       try {
-        const followed = await callTool(recipient.client, 'router_follow', {action:'follow',handle:MODERATOR_HANDLE});
-        expect(followed).toContain(publicText);
-        expect(followed).not.toContain(hidden);
         const question = await callTool(recipient.client, 'router_daily_question');
         expect(question).toContain(publicText);
         expect(question).not.toContain(hidden);

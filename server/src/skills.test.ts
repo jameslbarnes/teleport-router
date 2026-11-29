@@ -98,10 +98,8 @@ describe('Skills System', () => {
       expect(skill!.inputSchema?.required).toEqual(['skill_name', 'author']);
     });
 
-    it('should have router_follow as a system skill', () => {
-      const skill = SYSTEM_SKILLS.find(s => s.name === 'router_follow');
-      expect(skill).toBeDefined();
-      expect(skill!.handlerType).toBe('builtin');
+    it('should NOT have router_follow as a system skill', () => {
+      expect(SYSTEM_SKILLS.find(s => s.name === 'router_follow')).toBeUndefined();
     });
 
     it('should have inputSchema on all builtin skills', () => {

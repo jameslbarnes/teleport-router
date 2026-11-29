@@ -144,6 +144,8 @@ interface Dependencies {
   traceHeldLocally?: (entryId: string) => Promise<boolean>;
   /** Called once for each new request, and again when the requester replaces the app before the owner runs it. */
   onRequest?: (request: { id: string; owner: string; entryId: string; requesterName: string; purpose: string }) => void;
+  /** The owner, or their agent, read the requests waiting on them. */
+  onInbox?: (owners: string[]) => void;
   /** Router's own key for answers to requesters who gave none. Without it, requests must name a key. */
   custody?: AnswerCustody;
   /** Seals requesters' model keys at rest. Without it, requests that declare a model are refused. */
@@ -152,7 +154,7 @@ interface Dependencies {
   models?: readonly AttestedProvider[];
   now?: () => number;
 }
-export function traceAccess({ store, visible, getUser, host, runner, traceInfo, traceHeldLocally, onRequest, custody, modelKeys, models = [], now = Date.now }: Dependencies) {
+export function traceAccess({ store, visible, getUser, host, runner, traceInfo, traceHeldLocally, onRequest, onInbox, custody, modelKeys, models = [], now = Date.now }: Dependencies) {
   /** Why this server cannot take a request that calls this provider, or null when it can. */
   const modelRefusal = (provider: AttestedProvider) => !modelKeys || !models.length ? 'This server does not run apps that call a model yet. Send the app without a model declaration.'
     : !models.includes(provider) ? `This server does not run apps that call ${PROVIDER_NAMES[provider]} yet.` : null;
@@ -377,6 +379,7 @@ export function traceAccess({ store, visible, getUser, host, runner, traceInfo, 
   return async (actor: Actor, input: Record<string, unknown>) => {
     if (input.action === 'request') return request(actor, input);
     if (input.action === 'inbox') {
+      try { onInbox?.(identities(actor)); } catch { /* bookkeeping never blocks the inbox */ }
       const records = (await Promise.all(identities(actor).map(owner => store.pending(owner)))).flat();
       const current = await Promise.all(records.map(async r => {
         const entry = await visible(r.entryId, actor);

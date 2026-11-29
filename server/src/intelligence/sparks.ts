@@ -334,18 +334,7 @@ export async function getConnectionInfo(
   const sharedRoomIds: string[] = [];
   let recentInteractions = 0;
 
-  // Check Router: do they follow each other?
   if (storage) {
-    try {
-      const userA = await storage.getUser(handleA);
-      const userB = await storage.getUser(handleB);
-      const aFollowsB = userA?.following?.some(f => f.handle === handleB) || false;
-      const bFollowsA = userB?.following?.some(f => f.handle === handleA) || false;
-      if (aFollowsB || bFollowsA) recentInteractions++;
-    } catch {
-      // Non-fatal
-    }
-
     // Check Router: have they addressed entries to each other?
     try {
       const entriesA = await storage.getEntriesByHandle(handleA);

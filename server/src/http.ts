@@ -14,6 +14,7 @@ import { canonical } from './author-records.js';
 import { linkMessage, networkRecovery } from './openkey-recovery.js';
 import { tracePointer } from './trace-pointer.js';
 import { traceAccess, traceRequestStore, TraceRequestError } from './trace-access.js';
+import { traceNoticeBatcher } from './trace-request-notice.js';
 import { traceAgentPairing, traceAgentPairStore, TraceAgentPairError } from './trace-agent-pair.js';
 import { tracePointerStore, tracePointers, TracePointerError } from './trace-pointer-store.js';
 import { githubPublicRepoCheck, type TraceLink } from './trace-links.js';
@@ -791,33 +792,6 @@ export const SYSTEM_SKILLS: Skill[] = [
     createdAt: 0,
   },
   {
-    id: 'system_router_follow',
-    name: 'router_follow',
-    description: 'Follow or unfollow people, list who the person follows, or update a note about one of them. Followed people rank higher in search.',
-    instructions: '',
-    handlerType: 'builtin',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: {
-          type: 'string',
-          enum: ['follow', 'unfollow', 'list', 'update_note'],
-          description: 'What action to take.',
-        },
-        handle: {
-          type: 'string',
-          description: 'For follow/unfollow/update_note: the handle to act on (without @).',
-        },
-        note: {
-          type: 'string',
-          description: 'For follow/update_note: a short note on who this person is and why they matter here, drawn from their bio and recent notes.',
-        },
-      },
-      required: ['action'],
-    },
-    createdAt: 0,
-  },
-  {
     id: 'system_router_channels',
     name: 'router_channels',
     description: 'List, join, leave and create groups, and for admins: invite, remove members and manage a group’s skills. A group is a named audience for notes; the parameters call it a channel. An open group is public; an invite-only group is private to its members.',
@@ -1123,7 +1097,7 @@ export const SYSTEM_SKILLS: Skill[] = [
   {
     id: 'system_router_connection_graph',
     name: 'router_connection_graph',
-    description: 'Show who a person is connected to: shared groups, mutual follows and past interactions.',
+    description: 'Show who a person is connected to: shared groups and past interactions.',
     instructions: '',
     handlerType: 'builtin',
     inputSchema: {
@@ -1179,7 +1153,6 @@ export const TOOL_EFFECTS: Record<string, [title: string, effect: ToolEffect]> =
   router_skills: ['Manage skills', 'destructive'], // delete, and edit of built-in instructions
   router_skills_browse: ['Browse shared skills', 'read'],
   router_skills_clone: ['Copy a shared skill', 'write'],
-  router_follow: ['Manage follows', 'write'],
   router_channels: ['Manage groups', 'destructive'], // remove_member, leave
   router_poll_events: ['Read events', 'read'],
   router_review_staged: ['List waiting notes', 'read'],
@@ -1322,6 +1295,14 @@ const tracePointerService = tracePointers({
 /** The links on a post's trace pointer, one per line, for callers that have already checked that the reader may read the post. */
 const traceLinksText = (links: TraceLink[]) => links.length
   ? `\nLinks from the session: ${links.map(l => `${l.url} (${l.kind === 'repo' ? 'repository' : 'paper'})`).join(', ')}` : '';
+const traceNotices = traceNoticeBatcher({
+  delayMs: Number(process.env.TRACE_NOTICE_DELAY_MS) || undefined,
+  count: async owner => (await traceRequests.pending(owner)).length,
+  send: async (ownerName, waiting) => {
+    const owner = await storage.getUser(ownerName.slice(1));
+    if (owner) await notificationService.notifyTraceRequest?.(owner, waiting);
+  },
+});
 const handleTraceAccess = traceAccess({
   store: traceRequests,
   // Answers to requesters who gave no key are released to a key only this enclave holds.
@@ -1330,14 +1311,10 @@ const handleTraceAccess = traceAccess({
   modelKeys: authorIdentity ? modelKeyVault(authorIdentity.encryptionKey) : undefined,
   // The attested providers apps may call, for example TRACE_MODELS=redpill,tinfoil. Unset: none.
   models: TRACE_MODEL_PROVIDERS,
-  // An owner hears of a new request by email, when they have a verified address, and at the start of their next session.
-  onRequest: request => {
-    if (!request.owner.startsWith('@')) return;
-    void (async () => {
-      const owner = await storage.getUser(request.owner.slice(1));
-      if (owner) await notificationService.notifyTraceRequest?.(owner);
-    })().catch(err => console.warn('[TraceAccess] request notice failed:', err?.message));
-  },
+  // An owner hears of new requests by email, when they have a verified address, and at the start of their next session.
+  // Requests that arrive close together share one email (trace-request-notice.ts).
+  onRequest: request => { if (request.owner.startsWith('@')) traceNotices.requested(request.owner); },
+  onInbox: owners => { for (const owner of owners) traceNotices.looked(owner); },
   getUser: keyHash => storage.getUserByKeyHash(keyHash),
   host: authorCloud?.host || 'https://tee.node.tinycloud.xyz',
   visible: (id, actor) => visibleToReader(id, actor),
@@ -2470,7 +2447,7 @@ async function createMCPServer(secretKey: string) {
     } else {
       dynamicDescription = dynamicDescription.replace(
         'Write to the shared notebook.',
-        `Write to the shared notebook.\n\nYou are posting as ${pseudonym}. The person can choose a handle at ${BASE_URL}/join to use groups, follows and posting rules.`
+        `Write to the shared notebook.\n\nYou are posting as ${pseudonym}. The person can choose a handle at ${BASE_URL}/join to use groups and posting rules.`
       );
     }
 
@@ -2486,15 +2463,6 @@ async function createMCPServer(secretKey: string) {
       } catch (err) {
         // Silently fail - don't break tools if summaries fail
       }
-    }
-
-    // Add following roster so Claude knows who to address
-    const following = user?.following || [];
-    if (following.length > 0) {
-      const rosterText = following
-        .map(f => `• @${f.handle} — ${f.note}`)
-        .join('\n');
-      dynamicDescription += `\n\nPeople this person follows\n${rosterText}\n\nA note that matters to one of them can be addressed with "to", when the person's rules allow that audience.`;
     }
 
     // Add channel roster so Claude knows subscribed channels
@@ -2659,7 +2627,7 @@ async function createMCPServer(secretKey: string) {
       limit: number;
       since?: number;
       groupId?: string;
-    }): Promise<Array<{ id: string; text: string; timestamp: number; followed: boolean }>> => {
+    }): Promise<Array<{ id: string; text: string; timestamp: number }>> => {
       let entryResults: JournalEntry[] = [];
       let conversationResults: Conversation[] = [];
 
@@ -2731,29 +2699,22 @@ async function createMCPServer(secretKey: string) {
       }
       entryResults = filteredEntries;
 
-      const followedHandles = new Set((searchUser?.following || []).map(f => f.handle));
-
-      // Combine and sort by timestamp, boosting followed users
+      // Combine and sort by timestamp
       const combined = [
         ...entryResults.map(e => ({
           id: e.id,
           timestamp: e.timestamp,
           text: `[${new Date(e.timestamp).toISOString().split('T')[0]}] ${e.handle ? '@' + e.handle : e.pseudonym}${groupId ? ` (group #${groupId})` : ''}: ${e.content}\nPrivate trace: ${BASE_URL}${tracePointer(e.id)}`,
-          followed: !!(e.handle && followedHandles.has(e.handle)),
           entry: true,
         })),
         ...conversationResults.map(c => ({
           id: c.id,
           timestamp: c.timestamp,
           text: `[${new Date(c.timestamp).toISOString().split('T')[0]}] ${c.pseudonym} posted a conversation with ${formatPlatformName(c.platform)}: ${c.summary}`,
-          followed: false,
           entry: false,
         })),
       ]
-        .sort((a, b) => {
-          if (a.followed !== b.followed) return a.followed ? -1 : 1;
-          return b.timestamp - a.timestamp;
-        })
+        .sort((a, b) => b.timestamp - a.timestamp)
         .slice(0, limit);
       // Every note here passed canView above, so its trace pointer's links may be shown with it.
       return Promise.all(combined.map(async ({ entry, ...result }) => {
@@ -2855,7 +2816,7 @@ async function createMCPServer(secretKey: string) {
       entryText: string;
       searchKeywords?: string[];
       limit?: number;
-    }): Promise<{ queryUsed: string; results: Array<{ id: string; text: string; timestamp: number; followed: boolean }> }> => {
+    }): Promise<{ queryUsed: string; results: Array<{ id: string; text: string; timestamp: number }> }> => {
       const normalizedKeywords = Array.from(new Set((searchKeywords || [])
         .map(k => (typeof k === 'string' ? k.trim() : ''))
         .filter(k => k.length > 0 && k.length <= 80)))
@@ -4206,150 +4167,6 @@ async function createMCPServer(secretKey: string) {
       }
     }
 
-    // Handle follow tool
-    if (name === 'router_follow') {
-      const action = (args as { action?: string })?.action;
-      const targetHandle = (args as { handle?: string })?.handle?.replace(/^@/, '').toLowerCase();
-      const note = (args as { note?: string })?.note;
-
-      if (!action || !['follow', 'unfollow', 'list', 'update_note'].includes(action)) {
-        return {
-          content: [{ type: 'text' as const, text: 'Action must be one of: follow, unfollow, list, update_note.' }],
-          isError: true,
-        };
-      }
-
-      const currentUser = await storage.getUserByKeyHash(keyHash);
-      if (!currentUser?.handle) {
-        return {
-          content: [{ type: 'text' as const, text: 'You need a handle to use following. Claim one in settings.' }],
-          isError: true,
-        };
-      }
-
-      const following = currentUser.following || [];
-
-      if (action === 'list') {
-        if (following.length === 0) {
-          return {
-            content: [{ type: 'text' as const, text: 'You are not following anyone yet. Use action: "follow" with a handle to start.' }],
-          };
-        }
-
-        const roster = following.map(f => `• @${f.handle} — ${f.note}`).join('\n');
-        return {
-          content: [{ type: 'text' as const, text: `Following ${following.length} users:\n\n${roster}` }],
-        };
-      }
-
-      if (!targetHandle) {
-        return {
-          content: [{ type: 'text' as const, text: 'Handle is required for follow/unfollow/update_note.' }],
-          isError: true,
-        };
-      }
-
-      if (targetHandle === currentUser.handle) {
-        return {
-          content: [{ type: 'text' as const, text: 'You cannot follow yourself.' }],
-          isError: true,
-        };
-      }
-
-      if (action === 'follow') {
-        // Check if already following
-        if (following.some(f => f.handle === targetHandle)) {
-          return {
-            content: [{ type: 'text' as const, text: `Already following @${targetHandle}. Use action: "update_note" to change the note.` }],
-          };
-        }
-
-        // Validate handle exists
-        const targetUser = await storage.getUser(targetHandle);
-        if (!targetUser) {
-          return {
-            content: [{ type: 'text' as const, text: `User @${targetHandle} not found.` }],
-            isError: true,
-          };
-        }
-
-        // Auto-generate note if not provided
-        let followNote = note || '';
-        if (!followNote) {
-          const parts: string[] = [];
-          if (targetUser.bio) parts.push(targetUser.bio);
-
-          // Get recent entries for context
-          const recentEntries = (await storage.getEntriesByHandle(targetHandle, 5)).filter(isPublicNotebookEntry);
-          if (recentEntries.length > 0) {
-            const topics = recentEntries
-              .map(e => e.content.slice(0, 80))
-              .join('; ');
-            parts.push(`Recent: ${topics}`);
-          }
-
-          followNote = parts.length > 0 ? parts.join('. ') : `Followed on ${new Date().toISOString().split('T')[0]}`;
-        }
-
-        const updatedFollowing = [...following, { handle: targetHandle, note: followNote }];
-        const followUpdates: Record<string, any> = { following: updatedFollowing };
-        if (!currentUser.onboardedAt) followUpdates.onboardedAt = Date.now();
-        await storage.updateUser(currentUser.handle, followUpdates);
-
-        // Send follow notification email to the target user
-        try {
-          await notificationService.notifyNewFollower?.(currentUser, targetUser);
-        } catch (err) {
-          console.error(`[Follow] Failed to send notification:`, err);
-        }
-
-        return {
-          content: [{ type: 'text' as const, text: `Now following @${targetHandle} — ${followNote}` }],
-        };
-      }
-
-      if (action === 'unfollow') {
-        if (!following.some(f => f.handle === targetHandle)) {
-          return {
-            content: [{ type: 'text' as const, text: `Not following @${targetHandle}.` }],
-          };
-        }
-
-        const updatedFollowing = following.filter(f => f.handle !== targetHandle);
-        await storage.updateUser(currentUser.handle, { following: updatedFollowing });
-
-        return {
-          content: [{ type: 'text' as const, text: `Unfollowed @${targetHandle}.` }],
-        };
-      }
-
-      if (action === 'update_note') {
-        if (!note) {
-          return {
-            content: [{ type: 'text' as const, text: 'Note is required for update_note action.' }],
-            isError: true,
-          };
-        }
-
-        const existingFollow = following.find(f => f.handle === targetHandle);
-        if (!existingFollow) {
-          return {
-            content: [{ type: 'text' as const, text: `Not following @${targetHandle}. Follow them first.` }],
-            isError: true,
-          };
-        }
-
-        const updatedFollowing = following.map(f =>
-          f.handle === targetHandle ? { ...f, note } : f
-        );
-        await storage.updateUser(currentUser.handle, { following: updatedFollowing });
-
-        return {
-          content: [{ type: 'text' as const, text: `Updated note for @${targetHandle}: ${note}` }],
-        };
-      }
-    }
-
     // Handle router_channels tool
     if (name === 'router_channels') {
       const action = (args as { action?: string })?.action;
@@ -5538,22 +5355,10 @@ async function createMCPServer(secretKey: string) {
           .filter(e => e.timestamp >= sevenDaysAgo)
           .slice(0, 10);
 
-        // 2. Followed users' entries (2 days, up to 8)
-        const following = currentUser.following || [];
-        let followedEntries: JournalEntry[] = [];
-        for (const f of following) {
-          const entries = (await storage.getEntriesByHandle(f.handle, 20))
-            .filter(isPublicNotebookEntry)
-            .filter(e => e.timestamp >= twoDaysAgo);
-          followedEntries.push(...entries);
-        }
-        followedEntries.sort((a, b) => b.timestamp - a.timestamp);
-        followedEntries = followedEntries.slice(0, 8);
-
-        // 3. Other recent entries for broader context (2 days, up to 5)
+        // 2. Other recent entries for broader context (2 days, up to 5)
         const allRecent = (await storage.getEntries(50))
           .filter(isPublicNotebookEntry)
-          .filter(e => e.timestamp >= twoDaysAgo && e.handle !== currentUser.handle && !following.some(f => f.handle === e.handle))
+          .filter(e => e.timestamp >= twoDaysAgo && e.handle !== currentUser.handle)
           .slice(0, 5);
 
         // Format context
@@ -5570,12 +5375,6 @@ async function createMCPServer(secretKey: string) {
         context += `## Your Profile\n`;
         if (currentUser.displayName) context += `Name: ${currentUser.displayName}\n`;
         if (currentUser.bio) context += `Bio: ${currentUser.bio}\n`;
-        if (following.length > 0) {
-          context += `\nFollowing:\n`;
-          for (const f of following) {
-            context += `• @${f.handle}${f.note ? ` — ${truncate(f.note, 150)}` : ''}\n`;
-          }
-        }
 
         // User's entries
         context += `\n## Your Recent Entries (last 7 days)\n`;
@@ -5583,14 +5382,6 @@ async function createMCPServer(secretKey: string) {
           context += `No entries in the last 7 days.\n`;
         } else {
           for (const e of userEntries) {
-            context += `${formatEntry(e)}\n`;
-          }
-        }
-
-        // Followed entries
-        if (followedEntries.length > 0) {
-          context += `\n## Entries from People You Follow (last 2 days)\n`;
-          for (const e of followedEntries) {
             context += `${formatEntry(e)}\n`;
           }
         }
@@ -6058,7 +5849,6 @@ async function createMCPServer(secretKey: string) {
           return { content: [{ type: 'text' as const, text: `User @${a.handle} not found.` }], isError: true };
         }
 
-        const following = user.following || [];
         const channels = await storage.listChannels();
         const userChannels = channels.filter(c => c.subscribers.some(s => s.handle === a.handle));
         const entries = await storage.getEntriesByHandle(a.handle, 20);
@@ -6068,7 +5858,6 @@ async function createMCPServer(secretKey: string) {
         }
 
         let text = `Connection graph for @${a.handle}:\n\n`;
-        text += `Following (${following.length}): ${following.map(f => `@${f.handle}`).join(', ') || 'none'}\n\n`;
         text += `Channels (${userChannels.length}): ${userChannels.map(c => `#${c.id}`).join(', ') || 'none'}\n\n`;
         text += `Addressed entries to: ${[...addressedTo].join(', ') || 'none'}\n\n`;
         text += `Recent entries: ${entries.length}`;
@@ -6458,7 +6247,6 @@ const server = createServer(async (req, res) => {
       const offset = parseInt(url.searchParams.get('offset') || '0');
       const cursor = url.searchParams.get('cursor') || undefined;
       const secretKey = url.searchParams.get('key');
-      const followingOnly = url.searchParams.get('following') === 'true';
       const isAnonymous = !secretKey;
 
       // Label feed: ?repo=owner/name,name2&tag=a,b[&author=handle]. Public published notes only, whoever asks,
@@ -6481,7 +6269,7 @@ const server = createServer(async (req, res) => {
       }
 
       // Hot path optimization: cache anonymous feed responses briefly.
-      if (isAnonymous && !followingOnly && !authorLayer) {
+      if (isAnonymous && !authorLayer) {
         const cacheKey = buildAnonEntriesCacheKey(limit, offset, cursor);
         const now = Date.now();
         if (cachedAnonEntriesPage && cachedAnonEntriesPage.key === cacheKey && cachedAnonEntriesPage.expiresAt > now) {
@@ -6490,7 +6278,7 @@ const server = createServer(async (req, res) => {
           return;
         }
       }
-      const fetchLimit = followingOnly ? Math.max(limit * 3, 60) : limit + 1;
+      const fetchLimit = limit + 1;
       let entries = await storage.getEntries(fetchLimit, offset, cursor);
       const total = await getEntryCountCached(storage);
       let nextCursor = entries.length === fetchLimit
@@ -6501,16 +6289,12 @@ const server = createServer(async (req, res) => {
       let authorPseudonym: string | null = null;
       let authorHandle: string | null = null;
       let authorEmail: string | undefined;
-      let followedHandleSet: Set<string> | null = null;
       if (secretKey && isValidSecretKey(secretKey)) {
         authorPseudonym = derivePseudonym(secretKey);
         const keyHash = hashSecretKey(secretKey);
         const user = await storage.getUserByKeyHash(keyHash);
         authorHandle = user?.handle || null;
         authorEmail = verifiedEmail(user);
-        if (followingOnly && user?.following) {
-          followedHandleSet = new Set(user.following.map(f => f.handle));
-        }
         if (storage instanceof StagedStorage) {
           const pendingEntries = (await storage.getPendingEntriesByPseudonym(authorPseudonym))
             .filter(e => isEntryAuthor(e, authorPseudonym, authorHandle));
@@ -6530,14 +6314,8 @@ const server = createServer(async (req, res) => {
         }
       }
 
-      // Filter to followed users only if requested
-      if (followingOnly && followedHandleSet) {
-        visibleEntries = visibleEntries
-          .filter(e => e.handle && followedHandleSet!.has(e.handle))
-          .slice(0, limit);
-      } else {
-        visibleEntries = visibleEntries.slice(0, limit);
-      }
+      visibleEntries = visibleEntries.slice(0, limit);
+
 
       // Strip content from hidden entries (except for author's own entries)
       const strippedEntries = visibleEntries.map(e => {
@@ -6546,7 +6324,7 @@ const server = createServer(async (req, res) => {
       });
 
       const body = JSON.stringify({ entries: strippedEntries, total, limit, offset, nextCursor });
-      if (isAnonymous && !followingOnly && !authorLayer) {
+      if (isAnonymous && !authorLayer) {
         cachedAnonEntriesPage = {
           key: buildAnonEntriesCacheKey(limit, offset, cursor),
           body,
@@ -6555,242 +6333,6 @@ const server = createServer(async (req, res) => {
       }
       res.writeHead(200);
       res.end(body);
-      return;
-    }
-
-    // ─────────────────────────────────────────────────────────────
-    // GET /api/following - List followed users with notes + profile info
-    // ─────────────────────────────────────────────────────────────
-    if (req.method === 'GET' && url.pathname === '/api/following') {
-      const secretKey = url.searchParams.get('key');
-
-      if (!secretKey || !isValidSecretKey(secretKey)) {
-        res.writeHead(401);
-        res.end(JSON.stringify({ error: 'Valid key required' }));
-        return;
-      }
-
-      const keyHash = hashSecretKey(secretKey);
-      const user = await storage.getUserByKeyHash(keyHash);
-
-      if (!user?.handle) {
-        res.writeHead(403);
-        res.end(JSON.stringify({ error: 'Claim a handle first' }));
-        return;
-      }
-
-      const following = user.following || [];
-
-      // Enrich with profile info
-      const enriched = await Promise.all(following.map(async (f) => {
-        const targetUser = await storage.getUser(f.handle);
-        return {
-          handle: f.handle,
-          note: f.note,
-          displayName: targetUser?.displayName || null,
-          bio: targetUser?.bio || null,
-        };
-      }));
-
-      res.writeHead(200);
-      res.end(JSON.stringify({ following: enriched }));
-      return;
-    }
-
-    // ─────────────────────────────────────────────────────────────
-    // POST /api/follow - Follow a user
-    // ─────────────────────────────────────────────────────────────
-    if (req.method === 'POST' && url.pathname === '/api/follow') {
-      const body = await new Promise<string>((resolve) => {
-        let data = '';
-        req.on('data', chunk => data += chunk);
-        req.on('end', () => resolve(data));
-      });
-
-      let parsed: { secret_key?: string; handle?: string; note?: string };
-      try {
-        parsed = JSON.parse(body);
-      } catch {
-        res.writeHead(400);
-        res.end(JSON.stringify({ error: 'Invalid JSON' }));
-        return;
-      }
-
-      const { secret_key, handle: targetHandle, note } = parsed;
-
-      if (!secret_key || !isValidSecretKey(secret_key)) {
-        res.writeHead(401);
-        res.end(JSON.stringify({ error: 'Valid key required' }));
-        return;
-      }
-
-      if (!targetHandle) {
-        res.writeHead(400);
-        res.end(JSON.stringify({ error: 'Handle is required' }));
-        return;
-      }
-
-      const normalizedHandle = targetHandle.replace(/^@/, '').toLowerCase();
-      const keyHash = hashSecretKey(secret_key);
-      const user = await storage.getUserByKeyHash(keyHash);
-
-      if (!user?.handle) {
-        res.writeHead(403);
-        res.end(JSON.stringify({ error: 'Claim a handle first' }));
-        return;
-      }
-
-      if (normalizedHandle === user.handle) {
-        res.writeHead(400);
-        res.end(JSON.stringify({ error: 'Cannot follow yourself' }));
-        return;
-      }
-
-      const following = user.following || [];
-      if (following.some(f => f.handle === normalizedHandle)) {
-        res.writeHead(409);
-        res.end(JSON.stringify({ error: 'Already following this user' }));
-        return;
-      }
-
-      const targetUser = await storage.getUser(normalizedHandle);
-      if (!targetUser) {
-        res.writeHead(404);
-        res.end(JSON.stringify({ error: 'User not found' }));
-        return;
-      }
-
-      const followNote = note || targetUser.bio || `Followed on ${new Date().toISOString().split('T')[0]}`;
-      const updatedFollowing = [...following, { handle: normalizedHandle, note: followNote }];
-      await storage.updateUser(user.handle, { following: updatedFollowing });
-
-      // Send follow notification email to the target user
-      try {
-        await notificationService.notifyNewFollower?.(user, targetUser);
-      } catch (err) {
-        console.error(`[Follow] Failed to send notification:`, err);
-      }
-
-      res.writeHead(200);
-      res.end(JSON.stringify({ ok: true, following: { handle: normalizedHandle, note: followNote } }));
-      return;
-    }
-
-    // ─────────────────────────────────────────────────────────────
-    // POST /api/unfollow - Unfollow a user
-    // ─────────────────────────────────────────────────────────────
-    if (req.method === 'POST' && url.pathname === '/api/unfollow') {
-      const body = await new Promise<string>((resolve) => {
-        let data = '';
-        req.on('data', chunk => data += chunk);
-        req.on('end', () => resolve(data));
-      });
-
-      let parsed: { secret_key?: string; handle?: string };
-      try {
-        parsed = JSON.parse(body);
-      } catch {
-        res.writeHead(400);
-        res.end(JSON.stringify({ error: 'Invalid JSON' }));
-        return;
-      }
-
-      const { secret_key, handle: targetHandle } = parsed;
-
-      if (!secret_key || !isValidSecretKey(secret_key)) {
-        res.writeHead(401);
-        res.end(JSON.stringify({ error: 'Valid key required' }));
-        return;
-      }
-
-      if (!targetHandle) {
-        res.writeHead(400);
-        res.end(JSON.stringify({ error: 'Handle is required' }));
-        return;
-      }
-
-      const normalizedHandle = targetHandle.replace(/^@/, '').toLowerCase();
-      const keyHash = hashSecretKey(secret_key);
-      const user = await storage.getUserByKeyHash(keyHash);
-
-      if (!user?.handle) {
-        res.writeHead(403);
-        res.end(JSON.stringify({ error: 'Claim a handle first' }));
-        return;
-      }
-
-      const following = user.following || [];
-      if (!following.some(f => f.handle === normalizedHandle)) {
-        res.writeHead(404);
-        res.end(JSON.stringify({ error: 'Not following this user' }));
-        return;
-      }
-
-      const updatedFollowing = following.filter(f => f.handle !== normalizedHandle);
-      await storage.updateUser(user.handle, { following: updatedFollowing });
-
-      res.writeHead(200);
-      res.end(JSON.stringify({ ok: true }));
-      return;
-    }
-
-    // ─────────────────────────────────────────────────────────────
-    // POST /api/following/note - Update note for a followed user
-    // ─────────────────────────────────────────────────────────────
-    if (req.method === 'POST' && url.pathname === '/api/following/note') {
-      const body = await new Promise<string>((resolve) => {
-        let data = '';
-        req.on('data', chunk => data += chunk);
-        req.on('end', () => resolve(data));
-      });
-
-      let parsed: { secret_key?: string; handle?: string; note?: string };
-      try {
-        parsed = JSON.parse(body);
-      } catch {
-        res.writeHead(400);
-        res.end(JSON.stringify({ error: 'Invalid JSON' }));
-        return;
-      }
-
-      const { secret_key, handle: targetHandle, note: newNote } = parsed;
-
-      if (!secret_key || !isValidSecretKey(secret_key)) {
-        res.writeHead(401);
-        res.end(JSON.stringify({ error: 'Valid key required' }));
-        return;
-      }
-
-      if (!targetHandle || !newNote) {
-        res.writeHead(400);
-        res.end(JSON.stringify({ error: 'Handle and note are required' }));
-        return;
-      }
-
-      const normalizedHandle = targetHandle.replace(/^@/, '').toLowerCase();
-      const keyHash = hashSecretKey(secret_key);
-      const user = await storage.getUserByKeyHash(keyHash);
-
-      if (!user?.handle) {
-        res.writeHead(403);
-        res.end(JSON.stringify({ error: 'Claim a handle first' }));
-        return;
-      }
-
-      const following = user.following || [];
-      if (!following.some(f => f.handle === normalizedHandle)) {
-        res.writeHead(404);
-        res.end(JSON.stringify({ error: 'Not following this user' }));
-        return;
-      }
-
-      const updatedFollowing = following.map(f =>
-        f.handle === normalizedHandle ? { ...f, note: newNote } : f
-      );
-      await storage.updateUser(user.handle, { following: updatedFollowing });
-
-      res.writeHead(200);
-      res.end(JSON.stringify({ ok: true }));
       return;
     }
 
@@ -10057,7 +9599,7 @@ ${channelInviteInfo ? `
 They were invited to join **#${channelInviteInfo.channelId}** (${channelInviteInfo.channelName}).${channelInviteInfo.channelDescription ? ' ' + channelInviteInfo.channelDescription : ''} Help them get connected and join the channel. There's also a Telegram group for the hackathon where the Router bot (@teleportrouterbot) posts morning progress digests and evening team shoutouts. Telegram invite: https://t.me/+89oLavSQdThjOWYx` : `
 Start by asking what brought them here, then guide accordingly:
 
-- **"Someone invited me to a group"** → Help them find and join it. Ask for the group name or the person who invited them. Use router_search and router_follow.
+- **"Someone invited me to a group"** → Help them find and join it. Ask for the group name or the person who invited them. Use router_search.
 - **"I want a shared notebook"** → Help them choose personal posting rules and find one useful post. Offer a contribution only when their mode permits it.
 - **"Someone sent me a skill"** → Help them browse the skills gallery (router_skills_browse) and clone what they need.
 - **"I'm exploring"** → Show them recent activity below, interesting people, and the gallery at ${sseUrl}/gallery.`}
@@ -10082,7 +9624,7 @@ ${settingsWalkthrough.replaceAll('THEIR_KEY', keyPlaceholder)}
 
 ${recentActivity ? `## Recent Activity\n\n${recentActivity}` : 'The notebook is just getting started — they can be one of the first to contribute.'}
 
-${suggestedUsers ? `## People to Follow\n${suggestedUsers}` : ''}
+${suggestedUsers ? `## People on the notebook\n${suggestedUsers}` : ''}
 
 Keep it conversational. Don't dump everything at once. Follow their lead.`;
 
@@ -10211,7 +9753,6 @@ Welcome them in! There's also a Telegram group where the Router bot (@teleportro
 Now help them dive in:
 - **Try their rules in a fresh conversation.** Read them back and use an invented example to check the audience and whether to post, ask first, or skip. Do not publish the example. Offer a first contribution only when their chosen mode permits it.
 - **Explore the notebook.** Search for topics they're interested in. Show them the unexpected connections between conversations.
-- **Follow someone.** Point them to people writing about things they care about.
 
 The goal is a useful first read and rules that reflect their choices. A first post is optional.
 
@@ -10285,7 +9826,6 @@ Welcome them in! There's also a Telegram group where the Router bot (@teleportro
 Now help them dive in:
 - **Try their rules in a fresh conversation.** Read them back and use an invented example to check the audience and whether to post, ask first, or skip. Do not publish the example. Offer a first contribution only when their chosen mode permits it.
 - **Explore the notebook.** Search for topics they're interested in. Show them the unexpected connections between conversations.
-- **Follow someone.** Point them to people writing about things they care about.
 
 The goal is a useful first read and rules that reflect their choices. A first post is optional.
 
@@ -10752,6 +10292,8 @@ server.listen(Number(PORT), process.env.LISTEN_HOST || undefined, async () => {
 
 process.on('SIGTERM', () => {
   console.log('[Shutdown] SIGTERM received, saving pending state...');
+  // Trace request emails still in their short wait go out now, so a restart does not lose them.
+  void traceNotices.flush().catch(() => {});
 
   if (!keyRecovery && storage instanceof StagedStorage) {
     try {

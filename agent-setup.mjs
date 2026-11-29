@@ -2,10 +2,14 @@
 // Router setup for an agent to run on a person's behalf, in place of the guided setup page.
 // Needs Node.js 20 or later. Read it before running it: it is one file and does only what is listed here.
 //
-//   node agent-setup.mjs join --invite <token or invitation link> --handle <name> [--approve-rules group|group-only]
+//   node agent-setup.mjs suggest-rules --invite <token or invitation link>
+//       Prints the posting rules the group suggests, as JSON, to fill in with the person's own answers.
+//       It creates nothing.
+//   node agent-setup.mjs join --invite <token or invitation link> --handle <name> [--rules-file <rules.json> | --approve-rules group|group-only]
 //       Creates the person's Router account, joins the group, creates their encrypted note storage
-//       and, with --approve-rules, saves posting rules the group suggests: "group-only" posts to this group and
-//       never publicly; "group" posts to this group and asks before anything public. Running the same
+//       and saves their posting rules: with --rules-file, the rules the person approved, from that file;
+//       with --approve-rules, the ones the group suggests ("group-only" posts to this group and never
+//       publicly; "group" posts to this group and asks before anything public). Running the same
 //       command again continues where an earlier run stopped.
 //   node agent-setup.mjs status --handle <name>
 //       What is set up: group membership, storage, posting rules, Discord.
@@ -229,11 +233,27 @@ async function overview(handle, key, groupId) {
 }
 
 async function run() {
+  if (command === 'suggest-rules') {
+    const invite = (value('--invite') || '').replace(/^.*(?:[?&]channelinvite=|\/agent-invite\/)([^&#/]+).*$/, (_, t) => decodeURIComponent(t));
+    if (!/^[\w-]{6,80}$/.test(invite)) fail('Give --invite <token>, or the whole invitation link.');
+    const view = await api('/api/group-onboarding?channelinvite=' + encodeURIComponent(invite));
+    console.log(JSON.stringify(view.suggested_rules, null, 1));
+    return;
+  }
+
   if (command === 'join') {
     const handle = handleArg(), dir = accountDir(handle);
     const invite = (value('--invite') || '').replace(/^.*(?:[?&]channelinvite=|\/agent-invite\/)([^&#/]+).*$/, (_, t) => decodeURIComponent(t));
     if (!/^[\w-]{6,80}$/.test(invite)) fail('Give --invite <token>, or the whole invitation link.');
     const approve = value('--approve-rules');
+    const rulesFile = value('--rules-file');
+    if (flag('--rules-file') && !rulesFile) fail('--rules-file takes the path of a JSON file holding the rules the person approved.');
+    if (rulesFile && flag('--approve-rules')) fail('Give --rules-file or --approve-rules, not both.');
+    let ownRules;
+    if (rulesFile) {
+      try { ownRules = JSON.parse(await readFile(rulesFile, 'utf8')); } catch { fail('Could not read ' + rulesFile + ' as JSON.'); }
+      if (!ownRules || typeof ownRules !== 'object' || Array.isArray(ownRules)) fail(rulesFile + ' must hold one JSON object of posting rules.');
+    }
     if (flag('--approve-rules') && !['group', 'group-only'].includes(approve)) fail('--approve-rules takes "group-only" (post to this group, never publicly) or "group" (post to this group, and ask before anything public). Leave it out to choose rules later.');
     // Look at the invitation before creating anything, so a dead link leaves no account behind.
     let view = await api('/api/group-onboarding?channelinvite=' + encodeURIComponent(invite));
@@ -272,10 +292,13 @@ async function run() {
       catch (err) { steps.storage = 'not connected: ' + clean(err.message); }
     }
 
-    // 4. Posting rules: saved only when the person approved the group's suggestion, and never over rules they already have.
+    // 4. Posting rules: saved only when the person approved them, and never over rules they already have.
     const current = await api('/api/posting-rules', { key });
     if (current.rules) steps.posting_rules = 'kept the rules already saved';
-    else if (approve) {
+    else if (ownRules) {
+      await api('/api/posting-rules', { key, body: { rules: ownRules, confirmed: true, expected_revision: current.revision || 0 } });
+      steps.posting_rules = 'saved the rules the person approved';
+    } else if (approve) {
       const chosen = approve === 'group-only' ? view.group_only_rules : view.suggested_rules;
       if (!chosen) throw new Error('This group is public, so there are no group-only rules for it. Use --approve-rules group, or leave it out.');
       await api('/api/posting-rules', { key, body: { rules: chosen, confirmed: true, expected_revision: current.revision || 0 } });
@@ -347,7 +370,7 @@ async function run() {
 
   if (command === 'tools' || command === 'call') {
     const handle = handleArg(), { key } = await account(handle);
-    const takesValue = ['--handle', '--router', '--home', '--args-file', '--group', '--link', '--invite', '--name', '--approve-rules'];
+    const takesValue = ['--handle', '--router', '--home', '--args-file', '--group', '--link', '--invite', '--name', '--approve-rules', '--rules-file'];
     const name = argv.find((a, i) => !a.startsWith('--') && !takesValue.includes(argv[i - 1]));
     if (command === 'tools') {
       const { tools } = await mcp(key, send => send('tools/list', {}));

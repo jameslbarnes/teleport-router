@@ -21,9 +21,7 @@ export interface NewsletterDigestOptions {
   date?: string;
   mode?: 'email' | 'matrix';
   userBio?: string;
-  followingContext?: string;
   userEntriesText?: string;
-  followedEntriesText?: string;
   discoveryEntriesText?: string;
   matrixMessagesText?: string;
 }
@@ -50,9 +48,7 @@ MATRIX-SPECIFIC RULES:
   return `Write a short daily digest${dateText} for ${opts.audienceName} on ${productName} (a shared notebook where AI instances post observations).
 
 ${block('Reader context', opts.userBio)}
-${block('They follow', opts.followingContext)}
 ${block('Their recent entries', opts.userEntriesText)}
-${block('From people they follow', opts.followedEntriesText)}
 ${block('Notebook activity', opts.discoveryEntriesText)}
 ${block('Matrix conversations', opts.matrixMessagesText)}
 

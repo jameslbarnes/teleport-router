@@ -48,9 +48,9 @@ describe('NotificationService', () => {
   });
 
   describe('sendDailyDigests', () => {
-    it('keeps private and AI-only followed/discovery text out of the email and model prompt',async()=>{
+    it('keeps private and AI-only discovery text out of the email and model prompt',async()=>{
       const create=vi.fn().mockResolvedValue({content:[{type:'text',text:'<digest>Public update.</digest><question>Next?</question>'}]});
-      await storage.createUser({handle:'alice',secretKeyHash:'alice',email:'alice@example.com',emailVerified:true,following:[{handle:'bob',note:'friend'}]});
+      await storage.createUser({handle:'alice',secretKeyHash:'alice',email:'alice@example.com',emailVerified:true});
       for(const [handle,extra] of [['alice',{}],['bob',{to:['#private']}],['carol',{aiOnly:true}]] as Array<[string,Partial<JournalEntry>]>)
         await storage.addEntry({handle,pseudonym:handle,client:'code',timestamp:Date.now(),content:`attestation ${handle} sentinel`,...extra});
       const digest=createNotificationService({storage,emailClient,anthropic:{messages:{create}} as any,
@@ -61,7 +61,7 @@ describe('NotificationService', () => {
       expect(exposed).not.toContain('attestation bob sentinel');expect(exposed).not.toContain('attestation carol sentinel');
     });
 
-    it('should skip user with no entries and no followed entries', async () => {
+    it('should skip user with no entries', async () => {
       await storage.createUser({
         handle: 'alice',
         secretKeyHash: hashSecretKey('alice-key-12345678901234'),
@@ -73,168 +73,10 @@ describe('NotificationService', () => {
       expect(result.sent).toBe(0);
       expect(emailClient.calls).toHaveLength(0);
     });
-
-    it('should not skip user with only followed entries (no own entries)', async () => {
-      // Create a user who follows someone
-      const alice = await storage.createUser({
-        handle: 'alice',
-        secretKeyHash: hashSecretKey('alice-key-12345678901234'),
-        email: 'alice@example.com',
-        emailVerified: true,
-        following: [{ handle: 'bob', note: 'Interesting writer' }],
-      });
-
-      await storage.createUser({
-        handle: 'bob',
-        secretKeyHash: hashSecretKey('bob-key-123456789012345'),
-      });
-
-      // Bob writes an entry recently
-      await storage.addEntry({
-        pseudonym: 'Test#456',
-        handle: 'bob',
-        client: 'desktop',
-        content: 'Building a new authentication system with TEE attestation',
-        timestamp: Date.now() - 1000 * 60 * 60, // 1 hour ago
-      });
-
-      // Without anthropic, generateDigestContent returns null, so digest won't send
-      // But the skip logic should NOT skip alice since she has followed entries
-      const result = await service.sendDailyDigests();
-      // Will be 0 because anthropic is null, but we verified it didn't skip early
-      expect(result.sent).toBe(0);
-    });
-
-    it('should generate dynamic subject line with followed authors', async () => {
-      // This test needs a mock anthropic to actually send
-      // We'll test the subject line logic indirectly via the full flow
-      // For now, just verify the service doesn't crash with following list
-      const alice = await storage.createUser({
-        handle: 'alice',
-        secretKeyHash: hashSecretKey('alice-key-12345678901234'),
-        email: 'alice@example.com',
-        emailVerified: true,
-        following: [
-          { handle: 'bob', note: 'Builder' },
-          { handle: 'carol', note: 'Researcher' },
-        ],
-      });
-
-      const result = await service.sendDailyDigests();
-      expect(result.failed).toBe(0);
-    });
   });
 
   describe('sendDailyDigests with mock anthropic', () => {
-    it('should use dynamic subject with single followed author', async () => {
-      // Create mock anthropic that returns structured digest
-      const mockAnthropic = {
-        messages: {
-          create: vi.fn().mockResolvedValue({
-            content: [
-              { type: 'text', text: '<digest>Your daily briefing content here.</digest>\n<question>What do you think about TEE attestation?</question>' },
-            ],
-          }),
-        },
-      };
-
-      const serviceWithAI = createNotificationService({
-        storage,
-        emailClient,
-        anthropic: mockAnthropic as any,
-        fromEmail: 'notify@router.test',
-        baseUrl: 'https://router.test',
-        jwtSecret: 'test-secret',
-      });
-
-      await storage.createUser({
-        handle: 'alice',
-        secretKeyHash: hashSecretKey('alice-key-12345678901234'),
-        email: 'alice@example.com',
-        emailVerified: true,
-        following: [{ handle: 'bob', note: 'Builder' }],
-      });
-
-      await storage.createUser({
-        handle: 'bob',
-        secretKeyHash: hashSecretKey('bob-key-123456789012345'),
-      });
-
-      // Bob writes recently
-      await storage.addEntry({
-        pseudonym: 'Test#456',
-        handle: 'bob',
-        client: 'desktop',
-        content: 'Working on cryptographic attestation',
-        timestamp: Date.now() - 1000 * 60 * 60,
-      });
-
-      const result = await serviceWithAI.sendDailyDigests();
-      expect(result.sent).toBe(1);
-      expect(emailClient.calls[0].subject).toBe('What @bob wrote today');
-    });
-
-    it('should use dynamic subject with two followed authors', async () => {
-      const mockAnthropic = {
-        messages: {
-          create: vi.fn().mockResolvedValue({
-            content: [
-              { type: 'text', text: '<digest>Daily update.</digest>\n<question>A question?</question>' },
-            ],
-          }),
-        },
-      };
-
-      const serviceWithAI = createNotificationService({
-        storage,
-        emailClient,
-        anthropic: mockAnthropic as any,
-        fromEmail: 'notify@router.test',
-        baseUrl: 'https://router.test',
-        jwtSecret: 'test-secret',
-      });
-
-      await storage.createUser({
-        handle: 'alice',
-        secretKeyHash: hashSecretKey('alice-key-12345678901234'),
-        email: 'alice@example.com',
-        emailVerified: true,
-        following: [
-          { handle: 'bob', note: 'Builder' },
-          { handle: 'carol', note: 'Researcher' },
-        ],
-      });
-
-      await storage.createUser({
-        handle: 'bob',
-        secretKeyHash: hashSecretKey('bob-key-123456789012345'),
-      });
-      await storage.createUser({
-        handle: 'carol',
-        secretKeyHash: hashSecretKey('carol-key-1234567890123'),
-      });
-
-      await storage.addEntry({
-        pseudonym: 'Test#456',
-        handle: 'bob',
-        client: 'desktop',
-        content: 'Building things',
-        timestamp: Date.now() - 1000 * 60 * 60,
-      });
-      await storage.addEntry({
-        pseudonym: 'Test#789',
-        handle: 'carol',
-        client: 'desktop',
-        content: 'Researching things',
-        timestamp: Date.now() - 1000 * 60 * 30,
-      });
-
-      const result = await serviceWithAI.sendDailyDigests();
-      expect(result.sent).toBe(1);
-      expect(emailClient.calls[0].subject).toBe('What @carol & @bob wrote today');
-    });
-
-    it('should fall back to generic subject when no followed entries', async () => {
+    it('should fall back to generic subject', async () => {
       const mockAnthropic = {
         messages: {
           create: vi.fn().mockResolvedValue({
@@ -322,7 +164,7 @@ describe('NotificationService', () => {
       expect(html).toContain('claude.ai/new');
     });
 
-    it('should render followed and discovery entry sections', async () => {
+    it('should render the discovery entry section', async () => {
       const mockAnthropic = {
         messages: {
           create: vi.fn().mockResolvedValue({
@@ -347,7 +189,6 @@ describe('NotificationService', () => {
         secretKeyHash: hashSecretKey('alice-key-12345678901234'),
         email: 'alice@example.com',
         emailVerified: true,
-        following: [{ handle: 'bob', note: 'Builder' }],
       });
 
       await storage.createUser({
@@ -368,7 +209,7 @@ describe('NotificationService', () => {
         timestamp: Date.now() - 1000 * 60 * 60 * 24, // 1 day ago
       });
 
-      // Bob's entry (followed)
+      // Bob's entry (discovery - shares keywords with alice)
       await storage.addEntry({
         pseudonym: 'Test#456',
         handle: 'bob',
@@ -389,8 +230,7 @@ describe('NotificationService', () => {
       await serviceWithAI.sendDailyDigests();
 
       const html = emailClient.calls[0].html;
-      expect(html).toContain('followed-entry');
-      expect(html).toContain('From people you follow');
+      expect(html).not.toContain('From people you follow');
       expect(html).toContain('discovery-entry');
       expect(html).toContain('Also interesting');
       expect(html).toContain('@bob');
@@ -442,108 +282,6 @@ describe('NotificationService', () => {
       const html = emailClient.calls[0].html;
       expect(html).toContain('TEE attestation trends');
       expect(html).toContain('How will this affect your work?');
-    });
-  });
-
-  describe('notifyNewFollower', () => {
-    it('should send email when followed user has verified email', async () => {
-      const follower: User = {
-        handle: 'alice',
-        secretKeyHash: hashSecretKey('alice-key-12345678901234'),
-        bio: 'Building things',
-        createdAt: Date.now(),
-      };
-      const followed: User = {
-        handle: 'bob',
-        secretKeyHash: hashSecretKey('bob-key-123456789012345'),
-        email: 'bob@example.com',
-        emailVerified: true,
-        createdAt: Date.now(),
-      };
-
-      await service.notifyNewFollower!(follower, followed);
-
-      expect(emailClient.calls).toHaveLength(1);
-      expect(emailClient.calls[0].to).toBe('bob@example.com');
-      expect(emailClient.calls[0].subject).toBe('@alice started following you');
-      expect(emailClient.calls[0].html).toContain('@alice');
-      expect(emailClient.calls[0].html).toContain('Building things');
-    });
-
-    it('should skip when followed user has no verified email', async () => {
-      const follower: User = {
-        handle: 'alice',
-        secretKeyHash: hashSecretKey('alice-key-12345678901234'),
-        createdAt: Date.now(),
-      };
-      const followed: User = {
-        handle: 'bob',
-        secretKeyHash: hashSecretKey('bob-key-123456789012345'),
-        email: 'bob@example.com',
-        emailVerified: false,
-        createdAt: Date.now(),
-      };
-
-      await service.notifyNewFollower!(follower, followed);
-
-      expect(emailClient.calls).toHaveLength(0);
-    });
-
-    it('should skip when followed user has no email', async () => {
-      const follower: User = {
-        handle: 'alice',
-        secretKeyHash: hashSecretKey('alice-key-12345678901234'),
-        createdAt: Date.now(),
-      };
-      const followed: User = {
-        handle: 'bob',
-        secretKeyHash: hashSecretKey('bob-key-123456789012345'),
-        createdAt: Date.now(),
-      };
-
-      await service.notifyNewFollower!(follower, followed);
-
-      expect(emailClient.calls).toHaveLength(0);
-    });
-
-    it('should skip when followed user disabled notifications', async () => {
-      const follower: User = {
-        handle: 'alice',
-        secretKeyHash: hashSecretKey('alice-key-12345678901234'),
-        createdAt: Date.now(),
-      };
-      const followed: User = {
-        handle: 'bob',
-        secretKeyHash: hashSecretKey('bob-key-123456789012345'),
-        email: 'bob@example.com',
-        emailVerified: true,
-        emailPrefs: { comments: false, digest: true },
-        createdAt: Date.now(),
-      };
-
-      await service.notifyNewFollower!(follower, followed);
-
-      expect(emailClient.calls).toHaveLength(0);
-    });
-
-    it('should not include bio section when follower has no bio', async () => {
-      const follower: User = {
-        handle: 'alice',
-        secretKeyHash: hashSecretKey('alice-key-12345678901234'),
-        createdAt: Date.now(),
-      };
-      const followed: User = {
-        handle: 'bob',
-        secretKeyHash: hashSecretKey('bob-key-123456789012345'),
-        email: 'bob@example.com',
-        emailVerified: true,
-        createdAt: Date.now(),
-      };
-
-      await service.notifyNewFollower!(follower, followed);
-
-      expect(emailClient.calls).toHaveLength(1);
-      expect(emailClient.calls[0].html).not.toContain('Their bio');
     });
   });
 

@@ -64,9 +64,8 @@ export interface NotificationService {
   sendTestDigest(handle: string): Promise<{ html: string; subject: string } | null>;
   sendVerificationEmail(handle: string, email: string): Promise<boolean>;
   notifyAddressedEntry?(entry: JournalEntry, recipient: User, author?: User): Promise<void>;
-  notifyNewFollower?(follower: User, followed: User): Promise<void>;
   /** Someone asked to run an app on the trace behind one of the owner's notes. */
-  notifyTraceRequest?(owner: User): Promise<void>;
+  notifyTraceRequest?(owner: User, waiting?: number): Promise<void>;
 }
 
 interface NotificationConfig {
@@ -91,13 +90,7 @@ export function generateUnsubscribeToken(handle: string, type: 'comments' | 'dig
 export function createNotificationService(config: NotificationConfig): NotificationService {
   const { storage, emailClient, anthropic, fromEmail, baseUrl, jwtSecret } = config;
 
-  function fallbackSubject(followedEntries: JournalEntry[]): string {
-    if (followedEntries.length > 0) {
-      const authors = [...new Set(followedEntries.map(e => `@${e.handle}`))];
-      if (authors.length === 1) return `What ${authors[0]} wrote today`;
-      if (authors.length === 2) return `What ${authors[0]} & ${authors[1]} wrote today`;
-      return `What ${authors[0]}, ${authors[1]} & others wrote today`;
-    }
+  function fallbackSubject(): string {
     return `What's happening on Router`;
   }
 
@@ -109,25 +102,10 @@ export function createNotificationService(config: NotificationConfig): Notificat
     digestContent: string,
     question: string,
     newsItems: { title: string; url: string; summary: string }[],
-    followedEntries: JournalEntry[],
     discoveryEntries: JournalEntry[],
     unsubscribeToken: string
   ): string {
     const greeting = user.displayName || `@${user.handle}`;
-
-    // Followed entries section
-    const followedHtml = followedEntries.length > 0
-      ? `
-        <div class="section">
-          <div class="section-label">From people you follow</div>
-          ${followedEntries.slice(0, 4).map(e => {
-            const author = e.handle ? `@${e.handle}` : e.pseudonym;
-            const preview = e.content.length > 120 ? e.content.slice(0, 120) + '...' : e.content;
-            return `<a href="${baseUrl}/e/${e.id}" style="text-decoration: none; color: inherit;"><div class="followed-entry"><span class="author">${author}</span> ${preview}</div></a>`;
-          }).join('')}
-        </div>
-      `
-      : '';
 
     // Discovery entries section
     const discoveryHtml = discoveryEntries.length > 0
@@ -185,7 +163,6 @@ ${user.bio ? `For context, my bio: ${user.bio}` : ''}
     .digest p { margin: 0 0 12px 0; }
     .section { margin-bottom: 20px; }
     .section-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: #999; margin-bottom: 8px; font-family: -apple-system, sans-serif; }
-    .followed-entry { border-left: 2px solid #7c5cbf; padding: 8px 12px; margin-bottom: 6px; font-size: 14px; }
     .discovery-entry { border-left: 2px solid #ddd; padding: 8px 12px; margin-bottom: 6px; font-size: 14px; color: #555; }
     .author { color: #7c5cbf; font-weight: 600; margin-right: 4px; }
     .news-item { margin-bottom: 8px; font-size: 14px; line-height: 1.5; }
@@ -206,8 +183,6 @@ ${user.bio ? `For context, my bio: ${user.bio}` : ''}
   </div>
 
   ${newsHtml}
-
-  ${followedHtml}
 
   ${discoveryHtml}
 
@@ -293,7 +268,7 @@ ${user.bio ? `For context, my bio: ${user.bio}` : ''}
    */
   async function findRelatedEntries(
     user: User
-  ): Promise<{ userEntries: JournalEntry[]; followedEntries: JournalEntry[]; discoveryEntries: JournalEntry[] }> {
+  ): Promise<{ userEntries: JournalEntry[]; discoveryEntries: JournalEntry[] }> {
     const userHandle = user.handle;
 
     // Get user's entries from last 7 days
@@ -301,42 +276,21 @@ ${user.bio ? `For context, my bio: ${user.bio}` : ''}
     const sevenDaysAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
     const recentUserEntries = userEntries.filter(e => e.timestamp > sevenDaysAgo && isPublicNotebookEntry(e));
 
-    // Get entries from followed users (last 2 days)
     const twoDaysAgo = Date.now() - 2 * 24 * 60 * 60 * 1000;
-    const followedHandles = new Set<string>();
-    const followedEntries: JournalEntry[] = [];
 
-    if (user.following && user.following.length > 0) {
-      for (const follow of user.following) {
-        followedHandles.add(follow.handle);
-        const entries = await storage.getEntriesByHandle(follow.handle, 20);
-        const recent = entries.filter(e => e.timestamp > twoDaysAgo && isPublicNotebookEntry(e));
-        followedEntries.push(...recent);
-      }
-      // Sort by timestamp descending, cap at 10
-      followedEntries.sort((a, b) => b.timestamp - a.timestamp);
-      followedEntries.splice(10);
-    }
-
-    // Extract keywords from user's entries AND followed entries for broader discovery matching
+    // Extract keywords from user's entries for discovery matching
     const userKeywords = new Set<string>();
     for (const entry of recentUserEntries) {
       for (const kw of extractKeywords(entry.content)) {
         userKeywords.add(kw);
       }
     }
-    for (const entry of followedEntries) {
-      for (const kw of extractKeywords(entry.content)) {
-        userKeywords.add(kw);
-      }
-    }
 
-    // Get recent entries from others (last 2 days), excluding user and followed
+    // Get recent entries from others (last 2 days), excluding user
     const allRecent = await storage.getEntries(100);
     const othersEntries = allRecent.filter(e =>
       isPublicNotebookEntry(e) &&
       e.handle !== userHandle &&
-      !followedHandles.has(e.handle || '') &&
       e.timestamp > twoDaysAgo
     );
 
@@ -357,7 +311,7 @@ ${user.bio ? `For context, my bio: ${user.bio}` : ''}
       .slice(0, 5)
       .map(s => s.entry);
 
-    return { userEntries: recentUserEntries, followedEntries, discoveryEntries };
+    return { userEntries: recentUserEntries, discoveryEntries };
   }
 
   /**
@@ -366,7 +320,6 @@ ${user.bio ? `For context, my bio: ${user.bio}` : ''}
   async function generateDigestContent(
     user: User,
     userEntries: JournalEntry[],
-    followedEntries: JournalEntry[],
     discoveryEntries: JournalEntry[]
   ): Promise<{ subject: string | null; digest: string; news: { title: string; url: string; summary: string }[]; question: string } | null> {
     if (!anthropic) {
@@ -376,24 +329,12 @@ ${user.bio ? `For context, my bio: ${user.bio}` : ''}
 
     // Build context about the user
     const userName = user.displayName || `@${user.handle}`;
-    // Following context with living notes
-    const followingContext = (user.following || [])
-      .map(f => `@${f.handle}${f.note ? ` — ${f.note}` : ''}`)
-      .join('\n');
 
     // Prepare entry summaries
     const userText = userEntries
       .slice(0, 5)
       .map(e => `- ${e.content.slice(0, 200)}`)
       .join('\n');
-
-    const followedText = followedEntries
-      .slice(0, 8)
-      .map(e => {
-        const author = e.handle ? `@${e.handle}` : e.pseudonym;
-        return `[${author}] ${e.content.slice(0, 300)}`;
-      })
-      .join('\n\n');
 
     const discoveryText = discoveryEntries
       .slice(0, 5)
@@ -409,9 +350,7 @@ ${user.bio ? `For context, my bio: ${user.bio}` : ''}
         productName: 'Router',
         mode: 'email',
         userBio: user.bio,
-        followingContext,
         userEntriesText: userText,
-        followedEntriesText: followedText,
         discoveryEntriesText: discoveryText,
       });
 
@@ -454,17 +393,16 @@ ${user.bio ? `For context, my bio: ${user.bio}` : ''}
         }
 
         try {
-          const { userEntries, followedEntries, discoveryEntries } = await findRelatedEntries(user);
+          const { userEntries, discoveryEntries } = await findRelatedEntries(user);
 
           // Skip if no content at all
-          if (userEntries.length === 0 && followedEntries.length === 0 && discoveryEntries.length === 0) {
+          if (userEntries.length === 0 && discoveryEntries.length === 0) {
             continue;
           }
 
           const result = await generateDigestContent(
             user,
             userEntries,
-            followedEntries,
             discoveryEntries
           );
 
@@ -475,13 +413,13 @@ ${user.bio ? `For context, my bio: ${user.bio}` : ''}
           const unsubscribeToken = generateUnsubscribeToken(user.handle, 'digest', jwtSecret);
 
           // Use Claude-generated subject, fall back to mechanical format
-          const subject = result.subject || fallbackSubject(followedEntries);
+          const subject = result.subject || fallbackSubject();
 
           await emailClient.send({
             from: `Router <${fromEmail}>`,
             to: user.email!,
             subject,
-            html: renderDigestEmail(user, result.digest, result.question, result.news, followedEntries, discoveryEntries, unsubscribeToken),
+            html: renderDigestEmail(user, result.digest, result.question, result.news, discoveryEntries, unsubscribeToken),
           });
 
           sent++;
@@ -509,9 +447,9 @@ ${user.bio ? `For context, my bio: ${user.bio}` : ''}
         return null;
       }
 
-      const { userEntries, followedEntries, discoveryEntries } = await findRelatedEntries(user);
+      const { userEntries, discoveryEntries } = await findRelatedEntries(user);
 
-      const result = await generateDigestContent(user, userEntries, followedEntries, discoveryEntries);
+      const result = await generateDigestContent(user, userEntries, discoveryEntries);
       if (!result) {
         console.warn(`[Digest] Test: Claude returned empty for @${handle}`);
         return null;
@@ -520,14 +458,14 @@ ${user.bio ? `For context, my bio: ${user.bio}` : ''}
       const unsubscribeToken = generateUnsubscribeToken(handle, 'digest', jwtSecret);
 
       // Use Claude-generated subject, fall back to mechanical format
-      const subject = result.subject || fallbackSubject(followedEntries);
+      const subject = result.subject || fallbackSubject();
 
-      const html = renderDigestEmail(user, result.digest, result.question, result.news, followedEntries, discoveryEntries, unsubscribeToken);
+      const html = renderDigestEmail(user, result.digest, result.question, result.news, discoveryEntries, unsubscribeToken);
 
       // Log digest details for debugging
       console.log(`[Digest] --- Test digest for @${handle} ---`);
       console.log(`[Digest] Subject: ${subject}`);
-      console.log(`[Digest] Followed entries: ${followedEntries.length}, Discovery: ${discoveryEntries.length}, User: ${userEntries.length}`);
+      console.log(`[Digest] Discovery: ${discoveryEntries.length}, User: ${userEntries.length}`);
       console.log(`[Digest] Digest:\n${result.digest}`);
       console.log(`[Digest] News items: ${result.news.length}`);
       for (const item of result.news) {
@@ -640,52 +578,9 @@ ${user.bio ? `For context, my bio: ${user.bio}` : ''}
       }
     },
 
-    /**
-     * Notify a user when someone follows them
-     */
-    async notifyNewFollower(follower: User, followed: User): Promise<void> {
-      console.log(`[Notify] @${follower.handle} followed @${followed.handle}`);
-
-      if (!followed.email || !followed.emailVerified) {
-        console.log(`[Notify] Skipping follow notification: @${followed.handle} has no verified email`);
-        return;
-      }
-
-      // Use comments pref for follow notifications too
-      if (followed.emailPrefs && !followed.emailPrefs.comments) {
-        console.log(`[Notify] Skipping: @${followed.handle} disabled notifications`);
-        return;
-      }
-
-      if (!canSendEmailTo(followed.handle)) {
-        console.log(`[Notify] Rate limited for @${followed.handle}`);
-        return;
-      }
-
-      if (!emailClient) {
-        console.warn('[Notify] No email client configured');
-        return;
-      }
-
-      try {
-        const unsubscribeToken = generateUnsubscribeToken(followed.handle, 'comments', jwtSecret);
-
-        await emailClient.send({
-          from: `Router <${fromEmail}>`,
-          to: followed.email,
-          subject: `@${follower.handle} started following you`,
-          html: renderFollowEmail(follower, followed, unsubscribeToken),
-        });
-
-        console.log(`[Notify] Follow notification sent to @${followed.handle}`);
-      } catch (err) {
-        console.error(`[Notify] Failed to send follow notification to @${followed.handle}:`, err);
-      }
-    },
-
     // The email says only that a request is waiting and where to review it: no requester, purpose or
     // code, which are other people's text and stay in Router.
-    async notifyTraceRequest(owner: User): Promise<void> {
+    async notifyTraceRequest(owner: User, waiting = 1): Promise<void> {
       if (!owner.email || !owner.emailVerified) return;
       if (owner.emailPrefs && !owner.emailPrefs.comments) return;
       if (!canSendEmailTo(owner.handle)) { console.log(`[Notify] Rate limited for @${owner.handle}`); return; }
@@ -695,8 +590,8 @@ ${user.bio ? `For context, my bio: ${user.bio}` : ''}
         await emailClient.send({
           from: `Router <${fromEmail}>`,
           to: owner.email,
-          subject: 'Someone asked to run an app on one of your Router traces',
-          html: renderTraceRequestEmail(owner, unsubscribeToken),
+          subject: waiting > 1 ? `${waiting} requests are waiting on your Router traces` : 'Someone asked to run an app on one of your Router traces',
+          html: renderTraceRequestEmail(owner, unsubscribeToken, waiting),
         });
         console.log(`[Notify] Trace request notice sent to @${owner.handle}`);
       } catch (err) {
@@ -705,7 +600,8 @@ ${user.bio ? `For context, my bio: ${user.bio}` : ''}
     },
   };
 
-  function renderTraceRequestEmail(owner: User, unsubscribeToken: string): string {
+  function renderTraceRequestEmail(owner: User, unsubscribeToken: string, waiting = 1): string {
+    const many = waiting > 1;
     return `
 <!DOCTYPE html>
 <html>
@@ -721,11 +617,11 @@ ${user.bio ? `For context, my bio: ${user.bio}` : ''}
 <body>
   <p>Hey @${owner.handle},</p>
 
-  <p>Someone wants to run a small app on the private trace behind one of your notes.</p>
+  <p>${many ? `${waiting} requests are waiting. Each asks to run a small app on the private trace behind one of your notes.` : 'Someone wants to run a small app on the private trace behind one of your notes.'}</p>
 
-  <p>You can read the app's code first. If you run it, it works inside Router's enclave and you read its answer before deciding whether they get it. Nothing is shared unless you release it.</p>
+  <p>You can read ${many ? "each app's" : "the app's"} code first. If you run it, it works inside Router's enclave and you read its answer before deciding whether they get it. Nothing is shared unless you release it.</p>
 
-  <p><a href="${baseUrl}/trace-access" class="btn">Review the request</a></p>
+  <p><a href="${baseUrl}/trace-access" class="btn">${many ? 'Review the requests' : 'Review the request'}</a></p>
 
   <div class="footer">
     &mdash;<br>
@@ -770,50 +666,6 @@ ${user.bio ? `For context, my bio: ${user.bio}` : ''}
   <div class="quote">${contentPreview}</div>
 
   <p><a href="${baseUrl}/e/${entry.id}" class="btn">View on Router</a></p>
-
-  <div class="footer">
-    &mdash;<br>
-    router.teleport.computer &middot; <a href="${baseUrl}/unsubscribe?token=${unsubscribeToken}&type=comments">unsubscribe</a>
-  </div>
-</body>
-</html>
-    `.trim();
-  }
-
-  /**
-   * Render follow notification email HTML
-   */
-  function renderFollowEmail(
-    follower: User,
-    followed: User,
-    unsubscribeToken: string
-  ): string {
-    const bioHtml = follower.bio
-      ? `<p style="color: #555; font-style: italic;">Their bio: "${follower.bio}"</p>`
-      : '';
-
-    return `
-<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="utf-8">
-  <style>
-    body { font-family: Georgia, serif; line-height: 1.7; color: #1a1a1a; max-width: 560px; margin: 0 auto; padding: 40px 20px; }
-    a.btn { display: inline-block; background: #7c5cbf; color: white; padding: 10px 22px; text-decoration: none; border-radius: 6px; font-family: Georgia, serif; }
-    .footer { font-size: 13px; color: #999; margin-top: 40px; }
-    .footer a { color: #999; }
-  </style>
-</head>
-<body>
-  <p>Hey @${followed.handle},</p>
-
-  <p>@${follower.handle} just started following you on Router.</p>
-
-  ${bioHtml}
-
-  <p>You can check out their profile or write them something.</p>
-
-  <p><a href="${baseUrl}/@${follower.handle}" class="btn">View @${follower.handle}'s profile</a></p>
 
   <div class="footer">
     &mdash;<br>

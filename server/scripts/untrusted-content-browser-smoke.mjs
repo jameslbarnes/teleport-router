@@ -45,7 +45,6 @@ try {
     assert.equal((await call('/api/identity/update', { secret_key: attacker, links })).status, 400, 'hostile or malformed profile links are refused');
   }
   await ok('/api/identity/update', { secret_key: attacker, links: ['https://ok.example/page'], displayName: `<img src=x onerror="${run}">`, bio: `</textarea><img src=x onerror="${run}">` });
-  await ok('/api/follow', { secret_key: victim, handle: 'mallory' });
 
   // Hostile long note (rendered as markdown) and short note (dashboard preview), both public.
   const posted = await ok('/api/entries', { secret_key: attacker, content: longNote });
@@ -84,7 +83,7 @@ try {
   const inspect = async label => {
     await page.waitForTimeout(700);
     const state = await page.evaluate(() => ({ ran: window.__xss || 0,
-      handlers: [...document.querySelectorAll('.entry-content *, .reply-content *, .profile-links *, #following-list *, .user-preview *, .conversation *')]
+      handlers: [...document.querySelectorAll('.entry-content *, .reply-content *, .profile-links *, .user-preview *, .conversation *')]
         // The pages' own buttons carry handlers; only an attribute holding the hostile payload counts.
         .filter(el => [...el.attributes].some(a => a.value.includes('__xss') || /^\s*javascript:/i.test(a.value))).map(el => el.outerHTML.slice(0, 120)),
       forbidden: document.querySelectorAll('.entry-content script, .entry-content iframe, .entry-content form, .entry-content style, .entry-content svg[onload], .profile-links a:not([href^="http"])').length,
@@ -111,11 +110,6 @@ try {
   assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('.profile-links a')].map(a => a.getAttribute('href'))), ['https://ok.example/page']);
   await page.mouse.move(300, 300); await page.mouse.move(600, 500);
   await inspect('profile page');
-
-  await page.goto(base + '/settings', { waitUntil: 'networkidle' });
-  await page.waitForFunction(() => document.body.innerText.includes('@mallory'), null, { timeout: 20000 });
-  assert.ok(await page.evaluate(() => document.body.innerText.includes('<img src=x')), 'a hostile display name is shown as text');
-  await inspect('settings following list');
 
   await page.goto(base + '/dashboard', { waitUntil: 'networkidle' });
   await page.waitForFunction(() => document.body.innerText.includes('mallory'), null, { timeout: 20000 });
@@ -198,7 +192,7 @@ try {
   assert.equal(await nextPath('/?view=channel&id=reading-club'), '/?view=channel&id=reading-club');
 
   assert.deepEqual(outside, [], 'pages requested scripts from another origin');
-  console.log('PASS: hostile notes, profile fields and links do not execute on the feed, profile, settings or dashboard pages; markdown still renders; no third-party scripts; account-key replacement asks first; digest triggers need sign-in.');
+  console.log('PASS: hostile notes, profile fields and links do not execute on the feed, profile or dashboard pages; markdown still renders; no third-party scripts; account-key replacement asks first; digest triggers need sign-in.');
 } finally {
   await browser?.close();
   child.kill();
