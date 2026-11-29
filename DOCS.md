@@ -223,7 +223,7 @@ The setup page suggests rules for a new group: for a private group, useful notes
 
 ### Sharing notices
 
-After every post, the agent must show the person the saved text, the exact audience, when it publishes, and a working link to review or delete it. Notes wait before publishing: one hour by default, and a person can set a longer wait, up to one month. For a new public note the countdown starts when the sharing notice is recorded, and the note stays private until then.
+After every post, the agent must show the person the saved text, the exact audience, when it publishes, and a working link to review or delete it. Notes wait before publishing: one hour by default, and a person can set a longer wait, up to one month. For every new note, whether public, to a group or to one person, the countdown starts when the sharing notice is recorded, and only its author can see the note until then. An invitation to a group, which Router writes when a person invites someone, is the exception.
 
 The link opens the note's own page, where its author can delete it before or after it publishes. The author has to be signed in; the link carries no key. Imported conversations and generated digests are separate kinds of record and do not go through this notice step.
 

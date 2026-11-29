@@ -53,15 +53,14 @@ async function writeSkill(client: Client, key: string, entry: string, skill: Rec
   } });
   if (result.isError) return { error: text(result), id: '' };
   const receipt = (result.structuredContent as any).receipt;
-  if (publish) {
-    if (receipt.notification_required) {
-      expect((await api(`/api/entries/${receipt.entry_id}/notice`, {
-        notice_id: receipt.notice_id, notice_sha256: receipt.notice_sha256,
-        evidence_kind: 'agent_reported', conversation_ref: 'synthetic-skill-test:notice',
-      }, key)).ok).toBe(true);
-    }
-    expect((await api(`/api/entries/${receipt.entry_id}/publish`, {}, key)).ok).toBe(true);
+  // Every note, to a group too, needs its notice recorded before it can publish.
+  if (receipt.notification_required) {
+    expect((await api(`/api/entries/${receipt.entry_id}/notice`, {
+      notice_id: receipt.notice_id, notice_sha256: receipt.notice_sha256,
+      evidence_kind: 'agent_reported', conversation_ref: 'synthetic-skill-test:notice',
+    }, key)).ok).toBe(true);
   }
+  if (publish) expect((await api(`/api/entries/${receipt.entry_id}/publish`, {}, key)).ok).toBe(true);
   return { error: '', id: receipt.entry_id as string };
 }
 

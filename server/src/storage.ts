@@ -10,7 +10,7 @@ import { getFirestore, Firestore } from 'firebase-admin/firestore';
 import { tracePointer } from './trace-pointer.js';
 import type { AuthorBinding } from './author-store.js';
 import { nextPostingRules, type PostingRules, type PostingRulesDraft } from './posting-rules.js';
-import { prepareNotice, noticeDestinations, noticeRecorded, recordNotice, SharingNoticeError, type SharingNotice } from './sharing-notice.js';
+import { prepareNotice, noticeRecorded, recordNotice, SharingNoticeError, type SharingNotice } from './sharing-notice.js';
 
 // Visibility levels for entries
 export type EntryVisibility = 'public' | 'private' | 'ai-only';
@@ -1947,7 +1947,7 @@ export class StagedStorage implements Storage {
     if (failed) console.error(`[Storage] ${failed} publications failed; waiting records retained`);
   }
 
-  async addEntry(entry: Omit<JournalEntry, 'id'>, stagingDelayMs?: number): Promise<JournalEntry> {
+  async addEntry(entry: Omit<JournalEntry, 'id'>, stagingDelayMs?: number, options?: { notice?: boolean }): Promise<JournalEntry> {
     const id = generateEntryId();
     const delay = stagingDelayMs ?? this.publishDelayMs;
     const newEntry: JournalEntry = {
@@ -1956,9 +1956,11 @@ export class StagedStorage implements Storage {
       trace_url: tracePointer(id),
       publishAt: Date.now() + delay,
     };
-    // All public entry writers using this server share the same publication gate.
-    // Existing recovered entries retain their prior schedule; private groups are unchanged.
-    if (this.noticeBaseUrl && noticeDestinations(newEntry).length === 0) {
+    // Every note waits for its sharing notice, whoever it is addressed to: public,
+    // a group or one person. Recovered entries keep their prior schedule. Only a
+    // message Router itself writes for an action the person just took (an
+    // invitation) passes notice: false.
+    if (this.noticeBaseUrl && options?.notice !== false) {
       newEntry.sharingNotice = prepareNotice(newEntry, this.noticeBaseUrl, delay);
     }
     this.pending.set(id, newEntry);

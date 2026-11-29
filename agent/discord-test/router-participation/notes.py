@@ -383,10 +383,35 @@ class NoteTaker:
                 note.shown = await self.ui.announce(note)
             except Exception:
                 note.shown = None
-            asyncio.ensure_future(self._settle(note))
         else:
             await self._quietly(self.ui.update_announcement(note, None))
+        if not await self._record_shown(note):
+            self.own.pop(note.id, None)
+            return None
+        if replacing is None:
+            asyncio.ensure_future(self._settle(note))
         return note
+
+    async def _record_shown(self, note: OwnNote) -> bool:
+        """Router keeps a note from the group until its announcement has been shown here and recorded. If the
+        announcement could not be shown or recorded, the note is withdrawn: the group gets no note it wasn't told of."""
+        if not note.entry.get("notice"):
+            return True
+        try:
+            if note.shown is None:
+                raise RuntimeError("not announced")
+            await self._router().record_own_notice(note.entry, f"discord:{note.channel_id}:{getattr(note.shown, 'id', '')}")
+        except Exception as exc:
+            log.warning("The bot's own note was not announced or recorded (%s); withdrawing it.", type(exc).__name__)
+            try:
+                await self._router().delete_own(note.entry["id"])
+            except Exception:
+                pass
+            await self._quietly(self.ui.update_announcement(note, "withdrawn"))
+            return False
+        note.until = self.now() + self.s["notes_delay_seconds"]
+        await self._quietly(self.ui.update_announcement(note, None))
+        return True
 
     async def _settle(self, note: OwnNote) -> None:
         """Once the group can see the note, the messages behind it are no longer kept."""

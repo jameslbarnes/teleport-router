@@ -60,8 +60,7 @@ describe('Matrix reply writeback with notice gating', () => {
       expect(pending).toHaveLength(1);
       expect(pending[0].to).toEqual(mode === 'private-group' ? ['#lab'] : []);
       expect(platform.sendMessage).toHaveBeenCalledWith('!room', expect.stringContaining('Exact reply text'), { replyTo: '$reply' });
-      if (mode === 'public') expect(pending[0].sharingNotice?.evidence?.kind).toBe('agent_reported');
-      else expect(pending[0].sharingNotice).toBeUndefined();
+      expect(pending[0].sharingNotice?.evidence?.kind).toBe('agent_reported'); // a group reply is gated like a public one
     } finally { storage.stop(); }
   });
 });

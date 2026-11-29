@@ -42,12 +42,24 @@ describe('Public notice publication gate', () => {
     expect(await s.getEntry(other.id)).toBeNull();
     expect(() => ack(s, other)).toThrow('no longer pending');
   });
-  it('keeps private groups and previously queued posts on their existing schedule', async () => {
-    const s = make(); const group = await s.addEntry({ ...post(), to: ['#private'] });
-    expect(sharingReceipt(group, 'https://router.test', true).notification_required).toBe(false);
-    expect((await s.publishEntry(group.id))?.id).toBe(group.id);
+  it('gates notes to a group or a person like public ones, and leaves previously queued posts alone', async () => {
+    const s = make();
+    for (const to of [['#private'], ['@someone']]) {
+      const addressed = await s.addEntry({ ...post(), to });
+      expect(sharingReceipt(addressed, 'https://router.test', true)).toMatchObject({ notification_required: true, state: 'awaiting_notice', publish_at: null });
+      await expect(s.publishEntry(addressed.id)).rejects.toThrow('sharing notice');
+      ack(s, addressed);
+      expect(sharingReceipt(addressed, 'https://router.test', true)).toMatchObject({ notification_required: false, state: 'pending' });
+      expect((await s.publishEntry(addressed.id))?.id).toBe(addressed.id);
+    }
     s.restorePendingState({ entries: [{ ...post(), id: 'legacy', publishAt: Date.now() - 1 }], conversations: [] });
     expect((await s.publishEntry('legacy'))?.id).toBe('legacy');
+  });
+  it('lets a message Router writes itself, such as an invitation, skip the notice', async () => {
+    const s = make(); const invite = await s.addEntry({ ...post(), to: ['@invited'], visibility: 'private' }, 1000, { notice: false });
+    expect(invite.sharingNotice).toBeUndefined();
+    expect(sharingReceipt(invite, 'https://router.test', true).notification_required).toBe(false);
+    expect((await s.publishEntry(invite.id))?.id).toBe(invite.id);
   });
 
   it('persists the reported record in the Firestore document as well as returning it', async () => {

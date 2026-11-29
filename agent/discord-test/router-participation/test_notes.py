@@ -51,7 +51,15 @@ class Router:
 
     async def own_note(self, text):
         self.own.append(text)
-        return {"id": f"own-{len(self.own)}"}
+        own = {"id": f"own-{len(self.own)}"}
+        if getattr(self, "notices", False):
+            own["notice"] = {"notice_id": "n", "notice_sha256": "h"}
+        return own
+
+    async def record_own_notice(self, entry, shown_ref):
+        if getattr(self, "fail_record", False):
+            raise PrivateError("Router could not confirm the request.")
+        self.recorded = getattr(self, "recorded", []) + [(entry["id"], shown_ref)]
 
     async def delete_own(self, entry_id):
         self.own_deleted.append(entry_id)
@@ -257,6 +265,21 @@ class NotesTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.router.own_deleted, ["own-1", "own-2"])
         self.assertEqual(self.ui.states[-1][0], "withdrawn")
         self.assertEqual((taker.own, note.messages), ({}, []))
+
+    async def test_the_bots_note_waits_for_its_announcement_to_be_recorded_or_is_withdrawn(self):
+        answer = {"personal": [], "discussion": {"worth_noting": True, "text": "By all.", "people": [1, 2, 3]}}
+        burst = [msg(1, ADA, "a"), msg(2, BEN, "b"), msg(3, CY, "c"), msg(4, ADA, "d"), msg(5, CY, "e")]
+        taker = self.taker(answer, notes_delay_seconds=30)
+        self.router.notices = True
+        await taker.read_burst(CHANNEL, burst)
+        self.assertEqual([r[0] for r in self.router.recorded], ["own-1"])
+        self.assertTrue(self.router.recorded[0][1].startswith(f"discord:{CHANNEL}:"))
+        self.assertEqual(len(taker.own), 1)
+        taker = self.taker(answer, notes_delay_seconds=30)
+        self.router.notices, self.router.fail_record = True, True
+        await taker.read_burst(CHANNEL, burst)
+        self.assertEqual((self.router.own_deleted, taker.own), (["own-1"], {}))
+        self.assertEqual(self.ui.states[-1][0], "withdrawn")
 
     async def test_one_persons_monologue_gets_no_discussion_note_and_bursts_wait_for_a_pause(self):
         taker = self.taker({"personal": [], "discussion": {"worth_noting": True, "text": "Just Cy.", "people": [1]}},
