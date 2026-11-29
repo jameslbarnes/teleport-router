@@ -334,67 +334,146 @@ test('owner pins: a tool whose template does not name its own pair accepts nothi
   assert.throws(() => verifyAcceptedRunBundle(bundle, expected, { current: CURRENT, next: { ...NEXT, sandboxSpec: { ...NEXT_SANDBOX, extra: 1 } } }), /unknown field/);
 });
 
-test('next pins come from the repository at build time; malformed ones stop the build and never reach the enclave', () => {
+// A copy of this checkout's subhost files and compose template, to try next images against.
+function checkoutCopy() {
   const root = mkdtempSync(join(tmpdir(), 'subhost-next-'));
+  mkdirSync(join(root, 'subhost'));
+  for (const f of ['host.mjs', 'probe.mjs', 'probe.base.json', 'runner.mjs', 'sandbox.mjs', 'runner.base.json', 'sandbox.base.json']) cpSync(join(ROOT, 'subhost', f), join(root, 'subhost', f));
+  cpSync(join(ROOT, 'docker-compose.template.yml'), join(root, 'docker-compose.template.yml'));
   const file = name => join(root, 'subhost', `${name}.json`);
-  const base = name => JSON.parse(readFileSync(join(ROOT, 'subhost', `${name}.base.json`), 'utf8'));
-  const nextPin = name => ({ ...base(name), image: image2 });
-  const drop = () => { for (const name of ['runner.next', 'sandbox.next']) rmSync(file(name), { force: true }); };
+  return {
+    root, file,
+    template: readFileSync(join(root, 'docker-compose.template.yml'), 'utf8').replace(/\r\n/g, '\n'),
+    base: name => JSON.parse(readFileSync(file(`${name}.base`), 'utf8')),
+    setNext: text => writeFileSync(file('next-image'), text),
+    dropNext: () => rmSync(file('next-image'), { force: true }),
+    remove: () => rmSync(root, { recursive: true, force: true }),
+  };
+}
+
+test('the next pair is today\'s runner and sandbox on one new image; anything else stops the build', () => {
+  const c = checkoutCopy();
   try {
-    mkdirSync(join(root, 'subhost'));
-    for (const f of ['host.mjs', 'probe.mjs', 'probe.base.json', 'runner.mjs', 'sandbox.mjs', 'runner.base.json', 'sandbox.base.json']) cpSync(join(ROOT, 'subhost', f), join(root, 'subhost', f));
-    cpSync(join(ROOT, 'docker-compose.template.yml'), join(root, 'docker-compose.template.yml'));
-    const template = readFileSync(join(root, 'docker-compose.template.yml'), 'utf8').replace(/\r\n/g, '\n');
-    const block = subhostBlock(root);
-    assert.equal(nextRunners(root), null, 'no next files, no next pair');
+    const block = subhostBlock(c.root);
+    assert.equal(nextRunners(c.root), null, 'no file, no next pair');
 
-    const bad = (write, pattern, why) => { drop(); write(); assert.throws(() => nextRunners(root), pattern, why); };
-    bad(() => writeFileSync(file('runner.next'), JSON.stringify(nextPin('runner'))), /must both exist/, 'only the runner');
-    bad(() => writeFileSync(file('sandbox.next'), JSON.stringify(nextPin('sandbox'))), /must both exist/, 'only the sandbox');
-    const both = (runner, sandbox = JSON.stringify(nextPin('sandbox'))) => () => { writeFileSync(file('runner.next'), runner); writeFileSync(file('sandbox.next'), sandbox); };
-    bad(both('{ not json'), SyntaxError, 'not JSON');
-    bad(both(''), SyntaxError, 'empty file');
-    bad(both(JSON.stringify({ ...nextPin('runner'), image: 'PENDING' })), /pinned by its sha256 digest/, 'no digest');
-    bad(both(JSON.stringify({ ...nextPin('runner'), image: 'docker.io/x/router:latest' })), /pinned by its sha256 digest/, 'a tag, not a digest');
-    bad(both(JSON.stringify({ ...nextPin('runner'), privileged: true })), /unknown field/, 'unknown field');
-    bad(both(JSON.stringify({ ...nextPin('runner'), user: 'root' })), /non-root/, 'root');
-    bad(both(JSON.stringify(base('runner')), JSON.stringify(base('sandbox'))), /repeat the current pins/, 'left behind after the move');
+    const bad = (text, pattern, why) => { c.setNext(text); assert.throws(() => nextRunners(c.root), pattern, why); };
+    bad('{ not json', SyntaxError, 'not JSON');
+    bad('', SyntaxError, 'empty file');
+    bad('null', /one field, "image"/, 'not an object');
+    bad(JSON.stringify([image2]), /one field, "image"/, 'a list');
+    bad(JSON.stringify({}), /one field, "image"/, 'no image');
+    // A next pair cannot carry its own settings: not another environment, command or user, nor an image per container.
+    bad(JSON.stringify({ image: image2, env: { REDPILL_RELEASES: 'ab'.repeat(32) } }), /one field, "image"/, 'an environment of its own');
+    bad(JSON.stringify({ image: image2, user: 'root' }), /one field, "image"/, 'a user of its own');
+    bad(JSON.stringify({ image: image2, sandbox_image: `docker.io/x/router@sha256:${'c'.repeat(64)}` }), /one field, "image"/, 'a second image');
+    bad(JSON.stringify({ image: 'PENDING' }), /pinned by its sha256 digest/, 'no digest');
+    bad(JSON.stringify({ image: 'docker.io/x/router:latest' }), /pinned by its sha256 digest/, 'a tag, not a digest');
+    bad(JSON.stringify({ image: 7 }), /pinned by its sha256 digest/, 'not a string');
+    bad(JSON.stringify({ image: c.base('runner').image }), /already pinned/, 'the image the enclave already runs');
 
-    drop(); both(JSON.stringify(nextPin('runner')))();
-    const next = nextRunners(root);
-    assert.equal(next.runner.image, image2);
-    assert.equal(next.sandbox.image, image2);
-    assert.deepEqual(next.runner.cmd, runnerSpec(root).cmd);
+    c.setNext(JSON.stringify({ image: image2 }));
+    const next = nextRunners(c.root);
+    // Image only: every other field of each next spec is the current one's, the environment included.
+    assert.deepEqual(next.runner, { ...runnerSpec(c.root), image: image2 });
+    assert.deepEqual(next.sandbox, { ...sandboxSpec(c.root), image: image2 });
+    assert.ok(next.runner.env.REDPILL_RELEASES, 'the runner keeps its accepted RedPill releases');
     // The enclave's side does not move: same block, same template.
-    assert.equal(subhostBlock(root), block);
-    assert.equal(withBlock(template, subhostBlock(root)), template);
+    assert.equal(subhostBlock(c.root), block);
+    assert.equal(withBlock(c.template, subhostBlock(c.root)), c.template);
     // The next template is the current one with the two spec lines changed and nothing else.
-    const a = template.split('\n'), b = next.template.split('\n');
+    const a = c.template.split('\n'), b = next.template.split('\n');
     assert.equal(a.length, b.length);
     assert.deepEqual(a.flatMap((line, i) => line === b[i] ? [] : [line.trim().split('=')[0]]), ['- SUBHOST_RUNNER_SPEC', '- SUBHOST_SANDBOX_SPEC']);
 
-    // A tool built now accepts the enclave before the move as current and after it as next...
+    // A change to the runner's settings is not something a next pair can carry: the next pair follows the
+    // base file, so the current pair changes too and tools built before the change refuse both.
+    const changed = c.base('runner');
+    changed.env = { ...changed.env, REDPILL_RELEASES: 'ab'.repeat(32) };
+    writeFileSync(c.file('runner.base'), JSON.stringify(changed));
+    const after = nextRunners(c.root);
+    assert.equal(after.runner.env.REDPILL_RELEASES, 'ab'.repeat(32));
+    assert.notEqual(runnersCodeHash(after.runner, after.sandbox), runnersCodeHash(next.runner, next.sandbox));
+    assert.notEqual(runnersCodeHash(runnerSpec(c.root), sandboxSpec(c.root)), runnersCodeHash(RUNNER_NOW, SANDBOX_NOW));
+
+    // While the current image is still PENDING there is nothing to move from.
+    for (const name of ['runner', 'sandbox']) writeFileSync(c.file(`${name}.base`), JSON.stringify({ ...c.base(name), image: 'PENDING' }));
+    assert.throws(() => nextRunners(c.root), /needs a current runner and sandbox/);
+  } finally { c.remove(); }
+});
+const RUNNER_NOW = runnerSpec(ROOT), SANDBOX_NOW = sandboxSpec(ROOT);
+
+test('a runner move: the tool built at step 2 accepts the enclave before and after, and step 3 writes the template it expected', () => {
+  const c = checkoutCopy();
+  try {
+    c.setNext(JSON.stringify({ image: image2 }));
+    const next = nextRunners(c.root);
     const pins = {
-      current: { runnerSpec: runnerSpec(root), sandboxSpec: sandboxSpec(root), template },
+      current: { runnerSpec: runnerSpec(c.root), sandboxSpec: sandboxSpec(c.root), template: c.template },
       next: { runnerSpec: next.runner, sandboxSpec: next.sandbox, template: next.template },
     };
     const nonce = randomBytes(32).toString('hex');
-    const before = syntheticRunBundle({ nonce, runner: runnerSpec(root), sandbox: sandboxSpec(root), template });
+    const before = syntheticRunBundle({ nonce, runner: runnerSpec(c.root), sandbox: sandboxSpec(c.root), template: c.template });
     const moved = syntheticRunBundle({ nonce, runner: next.runner, sandbox: next.sandbox, template: next.template });
     const expected = { nonce, runHash: RUN, publicKey: KEY, approved: moved.expected.approved };
     assert.equal(verifyAcceptedRunBundle(before.bundle, expected, pins).pins, 'current');
     assert.equal(verifyAcceptedRunBundle(moved.bundle, expected, pins).pins, 'next');
 
-    // ...and the release that makes the next pins current writes exactly the template that tool expected.
-    for (const name of ['runner', 'sandbox']) cpSync(file(`${name}.next`), file(`${name}.base`));
-    assert.throws(() => nextRunners(root), /repeat the current pins/);
-    drop();
-    assert.equal(nextRunners(root), null);
-    assert.equal(withBlock(template, subhostBlock(root)), next.template);
-    assert.deepEqual(runnerSpec(root), next.runner);
-    // A tool built from that release refuses the image the enclave left, so it refuses a rollback.
-    const after = { current: { runnerSpec: runnerSpec(root), sandboxSpec: sandboxSpec(root), template: next.template } };
+    // Step 3: the image moves into both base files and the next file goes. The promotion check is this equality.
+    const promote = () => { for (const name of ['runner', 'sandbox']) writeFileSync(c.file(`${name}.base`), JSON.stringify({ ...c.base(name), image: image2 })); };
+    promote();
+    assert.throws(() => nextRunners(c.root), /already pinned/, 'the next file left behind');
+    c.dropNext();
+    assert.equal(nextRunners(c.root), null);
+    assert.equal(withBlock(c.template, subhostBlock(c.root)), next.template);
+    assert.deepEqual(runnerSpec(c.root), next.runner);
+    // A tool built from step 3 refuses the image the enclave left, so it refuses a rollback.
+    const after = { current: { runnerSpec: runnerSpec(c.root), sandboxSpec: sandboxSpec(c.root), template: next.template } };
     assert.equal(verifyAcceptedRunBundle(moved.bundle, expected, after).pins, 'current');
     assert.throws(() => verifyAcceptedRunBundle(before.bundle, expected, after), /different spec than the approved one/);
-  } finally { rmSync(root, { recursive: true, force: true }); }
+    // The step-2 tool has no expiry: it still accepts an enclave on the old pair after the move.
+    assert.equal(verifyAcceptedRunBundle(before.bundle, expected, pins).pins, 'current');
+
+    // Any other edit that reaches the template between steps 2 and 3 breaks the equality, and the step-2 tool refuses.
+    for (const f of ['host.mjs', 'runner.mjs', 'sandbox.mjs', 'probe.mjs']) {
+      const original = readFileSync(join(c.root, 'subhost', f), 'utf8');
+      writeFileSync(join(c.root, 'subhost', f), `${original}\n// edited between the steps\n`);
+      const candidate = withBlock(c.template, subhostBlock(c.root));
+      assert.notEqual(candidate, next.template, `${f} changed`);
+      const drifted = syntheticRunBundle({ nonce, runner: runnerSpec(c.root), sandbox: sandboxSpec(c.root), template: candidate });
+      assert.throws(() => verifyAcceptedRunBundle(drifted.bundle, expected, pins), undefined, `${f} changed`);
+      writeFileSync(join(c.root, 'subhost', f), original);
+    }
+    assert.equal(withBlock(c.template, subhostBlock(c.root)), next.template);
+    const outside = c.template.replace('services:\n', 'services:\n  # a comment added between the steps\n');
+    assert.notEqual(outside, c.template);
+    assert.notEqual(withBlock(outside, subhostBlock(c.root)), next.template, 'compose text outside the block changed');
+  } finally { c.remove(); }
+});
+
+test('the compose file hands the host each run spec exactly once, in the subhost service\'s environment', () => {
+  // verifyAcceptedRunBundle reads each pair's specs back out of its template by these lines.
+  const c = checkoutCopy();
+  try {
+    c.setNext(JSON.stringify({ image: image2 }));
+    const real = readFileSync(join(ROOT, 'docker-compose.template.yml'), 'utf8').replace(/\r\n/g, '\n');
+    for (const [what, text] of [['this checkout\'s template', real], ['the generated block', `services:\n${subhostBlock(ROOT)}\n`], ['the next template', nextRunners(c.root).template]]) {
+      const lines = text.split('\n');
+      // Top-level services, and the keys of the subhost service.
+      const service = lines.findIndex(l => l === '  subhost:');
+      assert.ok(service > 0 && lines.filter(l => l === '  subhost:').length === 1, `${what}: one subhost service`);
+      const serviceEnd = lines.findIndex((l, i) => i > service && /^ {0,2}[^ #]/.test(l));
+      const body = lines.slice(service + 1, serviceEnd === -1 ? lines.length : serviceEnd);
+      const env = body.indexOf('    environment:');
+      assert.ok(env >= 0 && body.filter(l => l === '    environment:').length === 1, `${what}: one environment list`);
+      const envEnd = body.findIndex((l, i) => i > env && !l.startsWith('      - '));
+      const entries = body.slice(env + 1, envEnd === -1 ? body.length : envEnd);
+      for (const name of ['SUBHOST_RUNNER_SPEC', 'SUBHOST_SANDBOX_SPEC']) {
+        const everywhere = lines.filter(l => l.includes(`${name}=`));
+        assert.equal(everywhere.length, 1, `${what}: ${name} is assigned once in the whole file`);
+        assert.match(everywhere[0], new RegExp(`^      - ${name}=[A-Za-z0-9+/=]+$`), `${what}: ${name} is one plain list entry`);
+        assert.equal(entries.filter(l => l.startsWith(`      - ${name}=`)).length, 1, `${what}: ${name} is in the subhost service's environment`);
+      }
+    }
+  } finally { c.remove(); }
 });

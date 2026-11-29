@@ -8,7 +8,7 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { canonicalJson, codeHash, validateSpec } from './host.mjs';
+import { canonicalJson, codeHash, sha256Hex, validateSpec } from './host.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 export const NODE_IMAGE = 'docker.io/library/node:22-alpine@sha256:0e1754758c2df4cfa3e68d59e2e1b7374bb7fd9ea6328eaaacf15cc934af8202';
@@ -26,9 +26,9 @@ export function probeSpec(root = ROOT) {
 
 /** A trace-run container's spec: its base settings plus its script as the command. Null while its
  *  image is still PENDING, that is, until a Router image carrying the trace app code exists to pin. */
-function runSpec(root, name, pins = 'base') {
-  const base = JSON.parse(readText(root, `subhost/${name}.${pins}.json`));
-  if (pins === 'base' && String(base.image).startsWith('PENDING')) return null;
+function runSpec(root, name) {
+  const base = JSON.parse(readText(root, `subhost/${name}.base.json`));
+  if (String(base.image).startsWith('PENDING')) return null;
   return validateSpec({ ...base, cmd: ['node', '--input-type=module', '-e', readText(root, `subhost/${name}.mjs`)] });
 }
 export const runnerSpec = (root = ROOT) => runSpec(root, 'runner');
@@ -36,22 +36,26 @@ export const sandboxSpec = (root = ROOT) => runSpec(root, 'sandbox');
 
 /**
  * The runner and sandbox the enclave is about to move to, which owners' tools accept beside the
- * current ones (subhost/README.md, "Moving the runner to a newer image"): runner.next.json and
- * sandbox.next.json, with the compose template as it will read once they are current. Null when
- * neither file exists. The enclave never runs these: only the base files reach the compose file.
- * Anything wrong with the files throws, so it stops the build (and `embed.mjs --check` in CI),
+ * current ones (subhost/README.md, "Moving the runner to a newer image"). subhost/next-image.json
+ * names one image, {"image": "<name>@sha256:<digest>"}; the next runner and sandbox are today's with
+ * that image and nothing else changed, so a move can carry a new image and never a new setting.
+ * Returned with the compose template as it will read once they are current. Null when the file
+ * does not exist. The enclave never runs these: only the base files reach the compose file.
+ * Anything wrong with the file throws, so it stops the build (and `embed.mjs --check` in CI),
  * never an owner's run.
  */
 export function nextRunners(root = ROOT) {
-  const has = name => existsSync(join(root, `subhost/${name}.next.json`));
-  if (!has('runner') && !has('sandbox')) return null;
-  if (!has('runner') || !has('sandbox')) throw new Error('subhost/runner.next.json and subhost/sandbox.next.json must both exist, or neither');
-  const current = { runner: runnerSpec(root), sandbox: sandboxSpec(root) };
-  if (!current.runner || !current.sandbox) throw new Error('next pins need a current runner and sandbox: remove subhost/*.next.json');
-  const next = { runner: runSpec(root, 'runner', 'next'), sandbox: runSpec(root, 'sandbox', 'next') };
-  if (canonicalJson(next) === canonicalJson(current)) throw new Error('subhost/*.next.json repeat the current pins: remove them once the move is done');
+  if (!existsSync(join(root, NEXT_IMAGE))) return null;
+  const pin = JSON.parse(readText(root, NEXT_IMAGE));
+  if (!pin || typeof pin !== 'object' || Array.isArray(pin) || Object.keys(pin).join() !== 'image')
+    throw new Error(`${NEXT_IMAGE} must hold one field, "image", and nothing else`);
+  const runner = runnerSpec(root), sandbox = sandboxSpec(root);
+  if (!runner || !sandbox) throw new Error(`a next image needs a current runner and sandbox: remove ${NEXT_IMAGE}`);
+  if (pin.image === runner.image || pin.image === sandbox.image) throw new Error(`${NEXT_IMAGE} names the image already pinned: remove it once the move is done`);
+  const next = { runner: validateSpec({ ...runner, image: pin.image }), sandbox: validateSpec({ ...sandbox, image: pin.image }) };
   return { ...next, template: withBlock(readText(root, 'docker-compose.template.yml'), subhostBlock(root, next)) };
 }
+const NEXT_IMAGE = 'subhost/next-image.json';
 
 /** The service as the compose file carries it. `runs` is for nextRunners: the template itself always gets the base pins. */
 export function subhostBlock(root = ROOT, runs = { runner: runnerSpec(root), sandbox: sandboxSpec(root) }) {
@@ -115,7 +119,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const file = join(ROOT, 'docker-compose.template.yml');
   const current = readFileSync(file, 'utf8');
   const updated = withBlock(current, subhostBlock());
-  nextRunners(); // Malformed next pins fail here. They never change the template.
+  const next = nextRunners(); // A malformed next image fails here. It never changes the template.
+  // Step 3 of a runner move must write exactly the next template that step 2 printed here.
+  const hashes = `compose template sha256 ${sha256Hex(lf(updated))}${next ? `; next compose template sha256 ${sha256Hex(next.template)}` : ''}`;
   if (process.argv.includes('--check')) {
     if (lf(updated) !== lf(current)) { console.error('docker-compose.template.yml is out of date: run node subhost/embed.mjs'); process.exit(1); }
     console.log(`subhost block is current; container code hash ${codeHash(probeSpec())}`);
@@ -123,4 +129,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     writeFileSync(file, updated);
     console.log(`updated docker-compose.template.yml; container code hash ${codeHash(probeSpec())}`);
   }
+  console.log(hashes);
 }
