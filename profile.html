@@ -576,15 +576,6 @@ Use router_search with handle "${handle}" to explore their recent notes. Then, b
             return `https://claude.ai/new?q=${encodeURIComponent(prompt)}`;
         }
 
-        // Generate "Follow with Claude" URL
-        function generateFollowUrl(handle) {
-            const prompt = `I want to follow @${handle} on Router.
-
-Look up their profile and recent notes using router_search with handle "${handle}", then use router_follow with action "follow" and handle "${handle}". Write a note that captures who they are and what they write about.`;
-
-            return `https://claude.ai/new?q=${encodeURIComponent(prompt)}`;
-        }
-
         // The avatar is the handle's first letter. Its colours come from the shared stylesheet.
         function renderAvatar(handle, large = false) {
             const initial = String(handle || '?').charAt(0).toUpperCase();
@@ -944,18 +935,13 @@ Use router_get_entry to fetch each one, then let's talk about what's interesting
                 // Ask Claude about this person
                 profileHtml += `<a href="${escapeHtml(generateAskAboutUrl(profile.handle))}" target="_blank" rel="noopener" class="r-btn ask-btn">Ask Claude about @${escapeHtml(profile.handle)}</a>`;
 
-                // Follow with Claude (only for other people's profiles)
-                if (!isOwnProfile) {
-                    profileHtml += `<a href="${escapeHtml(generateFollowUrl(profile.handle))}" target="_blank" rel="noopener" class="r-btn ask-btn">Follow with Claude</a>`;
-                }
-
                 // Add edit button if this is the user's own profile
                 if (isOwnProfile) {
                     profileHtml += `<button type="button" class="r-btn edit-btn" id="edit-profile-btn" onclick="openEditModal()">Edit profile</button>`;
                 }
 
                 profileHtml += '</div>';
-                profileHtml += '<p class="r-hint">The Claude buttons open claude.ai in a new tab with a request already written. They need Router connected to Claude there.</p>';
+                profileHtml += '<p class="r-hint">The Claude button opens claude.ai in a new tab with a request already written. It needs Router connected to Claude there.</p>';
 
                 profileHeader.innerHTML = profileHtml;
 

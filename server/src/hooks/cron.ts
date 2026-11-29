@@ -17,15 +17,14 @@ export const PERSONALIZED_DIGEST_MODEL = 'claude-opus-4-7';
 
 const PERSONALIZED_DIGEST_PROMPT = `You are the Router, writing a personalized daily digest for a specific person.
 
-Use the person's actual notebook corpus and follow graph as context. Do not rely on a precomputed profile or abstract labels.
+Use the person's actual notebook corpus as context. Do not rely on a precomputed profile or abstract labels.
 
-Write their digest with THEM in mind. Lead with what matters to THEM — entries from people they follow, work that overlaps with theirs, problems they could help solve (or that could help them).
+Write their digest with THEM in mind. Lead with what matters to THEM — work that overlaps with theirs, problems they could help solve (or that could help them).
 
 Some context may come from Matrix room discussion snippets. Public room snippets are community context; private DM snippets are only included when the recipient is in that DM.
 
 Structure:
 - "For you" section: entries directly relevant to their current work or interests
-- "From your network" section: what people they follow wrote about
 - "You might want to meet" section: if someone new wrote about something they care about, suggest the connection with a specific reason
 
 Voice: you're a thoughtful friend who reads everything and knows what this person cares about. Not a news aggregator.
@@ -259,7 +258,7 @@ export async function generateDailyDigest(
 
 /**
  * Send personalized digests to individual users via Matrix DM.
- * Each user gets a digest curated from their notebook corpus, follow graph,
+ * Each user gets a digest curated from their notebook corpus
  * and the prior day's public notebook activity.
  */
 function normalizeHandle(handle: string): string {
@@ -342,8 +341,6 @@ export async function sendPersonalizedDigests(
   for (const { user, matrixUserId } of recipients) {
     const handle = user.handle;
     try {
-      const following = user.following || [];
-      const followingHandles = new Set(following.map(f => normalizeHandle(f.handle)));
       const recentUserEntries = await storage.getEntriesByHandle(handle, 50);
       const addressedEntries = await storage.getEntriesAddressedTo(handle, user.email, 20)
         .catch(() => [] as JournalEntry[]);
@@ -366,11 +363,8 @@ export async function sendPersonalizedDigests(
         ...recipientDmMessages,
       ].sort((a, b) => b.timestamp - a.timestamp).slice(0, 100);
 
-      const followedEntries = yesterdayEntries.filter(e =>
-        e.handle && e.handle !== handle && followingHandles.has(normalizeHandle(e.handle))
-      );
       const discoveryEntries = yesterdayEntries.filter(e =>
-        e.handle && e.handle !== handle && !followingHandles.has(normalizeHandle(e.handle))
+        e.handle && e.handle !== handle
       );
       const ownYesterdayEntries = yesterdayEntries.filter(e => e.handle === handle);
 
@@ -378,7 +372,6 @@ export async function sendPersonalizedDigests(
         recentUserEntries.length > 0
         || addressedEntries.length > 0
         || ownYesterdayEntries.length > 0
-        || followedEntries.length > 0
         || discoveryEntries.length > 0
         || matrixMessages.length > 0;
 
@@ -391,9 +384,6 @@ export async function sendPersonalizedDigests(
       const personContext = [
         `Recipient: @${handle}${user.displayName ? ` (${user.displayName})` : ''}`,
         user.bio ? `Bio: ${user.bio}` : '',
-        following.length > 0
-          ? `Follows:\n${following.map(f => `@${f.handle}${f.note ? ` - ${f.note}` : ''}`).join('\n')}`
-          : 'Follows: nobody yet',
       ].filter(Boolean).join('\n\n');
 
       const entrySummaries = [
@@ -405,9 +395,6 @@ export async function sendPersonalizedDigests(
           : '',
         addressedEntries.length > 0
           ? `Entries addressed to recipient:\n${addressedEntries.slice(0, 8).map(e => formatEntryForPrompt(e, 260)).join('\n\n')}`
-          : '',
-        followedEntries.length > 0
-          ? `From people they follow yesterday:\n${followedEntries.slice(0, 8).map(e => formatEntryForPrompt(e, 300)).join('\n\n')}`
           : '',
         discoveryEntries.length > 0
           ? `Other public notebook activity yesterday:\n${discoveryEntries.slice(0, 8).map(e => formatEntryForPrompt(e, 260)).join('\n\n')}`

@@ -103,7 +103,6 @@ Key column: **H** header (or `?key=`), **B** JSON body `secret_key`, **H-only** 
 | `POST /api/identity/update` | B | Change display name, bio, waiting period, display settings |
 | `GET /api/identity/check/:handle` | – | Whether a handle is free |
 | `GET /api/users/search`, `GET /api/users/:handle`, `GET /api/users/:handle/entries` | – | Public profiles and their public notes, a page at a time (`cursor`, `nextCursor`) |
-| `GET /api/following`, `POST /api/follow`, `POST /api/unfollow`, `POST /api/following/note` | H / B | Who you follow |
 | `GET /api/posting-rules`, `POST /api/posting-rules` | H-only | Read or save your posting rules, with `expected_revision` |
 | `GET /api/posting-rules-guide` | – | The rule-writing guide and the block to install in an agent's instructions |
 

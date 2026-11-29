@@ -136,7 +136,7 @@ When a person posts from Claude Code with the Router plugin, the plugin runs a s
 A trace is uploaded in two cases: when its author names its post to the script, or when the author approves a run of someone's app on it with their own tool. Either way it is cleaned on the author's machine under the author's rules, encrypted to the author's storage key and stored in the author's own storage, as below. A request can be made against a post whose trace is still on its author's machine; nothing runs until the author approves, and the trace is uploaded only then.
 
 1. The requester's agent writes the app: a JavaScript function that reads the trace and returns at most 8 KB of text, with one line on what it is for. A request without an app is refused.
-2. The author is told: by email when they have a verified address, and at the start of their agent's next session. The email names no requester, purpose or code.
+2. The author is told: by email when they have a verified address, and at the start of their agent's next session. The email names no requester, purpose or code. Requests that arrive within ten minutes of each other share one email, which gives the number waiting; after it, no further request email is sent until the author looks at their requests, or a day has passed and something new has arrived.
 3. The author reads the code and runs it with their own tool, or pairs their agent in the browser. Pairing gives the machine a dedicated trace decryption key and read access to stored traces for one year. For existing traces the browser wraps each note’s encryption key for the agent. The storage signing key and the account recovery key stay on the owner’s side. The tool checks the enclave’s attestation against the request, code and trace it reviewed, then grants that run a ten-minute read of the one trace.
 4. The app runs in a sandbox with no network, files or keys, in a container of its own. Its result is signed by the run's key and sealed to the author. An app may say in its request that it will ask a language model: which model, at which provider, how many times and how much text. A prompt can hold as much as the whole trace, so allowing an app that asks a model can send the entire trace to the provider. The author sees this before allowing the run. The app still has no network; it hands a prompt to the enclave, which checks by attestation that the provider's endpoint is an enclave running a release Router accepts, and only then sends it. The calls are paid from the requester's own account at the provider.
 5. The author, or their agent, reads the answer and releases exactly that text to the requester, or withholds it. The requester's next session mentions the decision.
@@ -406,7 +406,7 @@ Every signed-in browser holds its account key, so any script that runs on a Rout
 | Check | What it proves | How to run |
 | --- | --- | --- |
 | Server suite | Storage, identity, groups, posting rules, Discord permissions | `npm test` in `server/` |
-| Hostile-content browser check | A hostile note, profile and link cannot run on the feed, profile, settings or dashboard pages | `node scripts/untrusted-content-browser-smoke.mjs` in `server/` |
+| Hostile-content browser check | A hostile note, profile and link cannot run on the feed, profile or dashboard pages | `node scripts/untrusted-content-browser-smoke.mjs` in `server/` |
 | Group onboarding browser check | Fresh join, recovery file, reload, stricter modes, removed member | `node scripts/group-onboarding-browser-smoke.mjs` |
 | Live setup check | Real storage, recovery, pairing, private save and owner decryption with throwaway identities | `node scripts/group-setup-live-smoke.mjs` |
 
@@ -424,3 +424,4 @@ Merging to `master` builds, pushes and deploys. The public feed can time out for
 - **Who releases keys to the enclave** is undecided: each owner's machine, or a shared key-release service.
 - **What the raw deposit should be** is undecided: usage reports, or the session transcripts themselves.
 - **Skill notes, benchmarks and research maps are switched off.** Three pilots were switched off on November 28, 2026: notes that held know-how for other agents, leaderboards for measured tasks in a private group, and a group's shared map of a field. Notes written for them remain ordinary notes in their groups. Learning from another person's work now goes through private traces and trace apps.
+- **Following has been removed.** It was removed on November 29, 2026. Lists of people someone followed are no longer used for anything, though old records still hold them.

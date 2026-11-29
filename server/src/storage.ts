@@ -170,8 +170,7 @@ export interface User {
   defaultAiOnly?: boolean; // Default: false. When true, new entries are AI-only (humans see stub).
   skillOverrides?: Record<string, Partial<Skill>>;  // Overrides for system tools (key = tool name)
   skills?: Skill[];                                  // User-created skills
-  following?: { handle: string; note: string }[];  // Users this person follows, with living notes
-  onboardedAt?: number;  // Set on first meaningful action (write, follow, clone)
+  onboardedAt?: number;  // Set on first meaningful action (write, clone)
   lastDailyQuestionAt?: number;  // UTC timestamp of last daily question trigger, resets by calendar day
   /** Linked platform accounts — Matrix, Telegram, Discord, etc. */
   linkedAccounts?: LinkedAccount[];

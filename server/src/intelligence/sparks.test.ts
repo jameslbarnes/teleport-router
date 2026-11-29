@@ -214,16 +214,16 @@ describe('getConnectionInfo', () => {
     await expect(storage.getSparkPairRoom('bob', 'alice')).resolves.toBe('!pair-room:example.test');
   });
 
-  it('detects connection via mutual follows', async () => {
+  it('ignores a following list kept on an old user record', async () => {
     await storage.createUser({
       handle: 'alice',
       secretKeyHash: 'hash-a',
       following: [{ handle: 'bob', note: 'works on TEE' }],
-    });
+    } as any);
     await storage.createUser({ handle: 'bob', secretKeyHash: 'hash-b' });
 
     const info = await getConnectionInfo('alice', 'bob', [], storage);
-    expect(info.isConnected).toBe(true);
+    expect(info.isConnected).toBe(false);
   });
 
   it('detects connection via addressed entries', async () => {
