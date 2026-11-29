@@ -88,6 +88,10 @@ try {
     const wrote=await client.callTool({name:'router_write_entry',arguments:{client:'code',entry:`Synthetic ownership test ${index}.`,to:[`#${group}`],
       sensitivity_check:'Synthetic test data only; no real people, credentials or private events. I certify this check is completed before writing.'}});
     const pending=(wrote.content?.[0]?.text||'').match(/Entry ID: (\S+)/)?.[1];assert(pending,'Entry staged');
+    // A note to a group waits for its sharing notice like any other, so record it before publishing.
+    const receipt=wrote.structuredContent?.receipt;
+    if(receipt?.notification_required) await client.callTool({name:'router_record_sharing_notice',arguments:{entry_id:pending,
+      notice_id:receipt.notice_id,notice_sha256:receipt.notice_sha256,conversation_ref:'authors-e2e:notice'}});
     const published=await request(base,`/api/entries/${pending}/publish?key=${a.secretKey}`,{});
     assert.equal(published.entry.id,pending);ids.push(pending);
     const own=await a.owner.kv.get(`router/posts/${pending}`);assert(own.ok);
