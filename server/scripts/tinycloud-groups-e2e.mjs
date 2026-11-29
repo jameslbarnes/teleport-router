@@ -101,6 +101,10 @@ await mcp.connect(new SSEClientTransport(new URL(`${BASE}/mcp/sse?key=${ownerKey
 const wrote = await mcp.callTool({ name: 'router_write_entry', arguments: { sensitivity_check: 'Test data only. I, Claude, certify I am completing this check before writing my entry.', client: 'code', entry: card, to: [`#${GROUP}`], search_keywords: ['demo'] } });
 const entryId = (wrote.content?.[0]?.text || '').match(/Entry ID: (\S+)/)?.[1];
 check('card staged (waiting, visible only to its author)', !!entryId);
+// A note to a group waits for its sharing notice like any other, so record it before publishing.
+const receipt = wrote.structuredContent?.receipt;
+if (receipt?.notification_required) await mcp.callTool({ name: 'router_record_sharing_notice', arguments: {
+  entry_id: entryId, notice_id: receipt.notice_id, notice_sha256: receipt.notice_sha256, conversation_ref: 'groups-e2e:notice' } });
 const published = await json(await post(`/api/entries/${entryId}/publish?key=${ownerKey}`, {}));
 const postId = published?.entry?.id;
 check('card published into the group', !!postId, postId);

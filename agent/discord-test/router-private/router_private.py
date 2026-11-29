@@ -136,7 +136,24 @@ class PrivateRouter:
         entry = result.get("entry") if isinstance(result, dict) else None
         if not isinstance(entry, dict) or not re.fullmatch(r"[\w-]{1,160}", str(entry.get("id", ""))) or entry.get("to") != ["#" + group]:
             raise PrivateError("Router did not confirm the bot's own note.")
-        return {"id": entry["id"], "publishAt": entry.get("publishAt")}
+        own = {"id": entry["id"], "publishAt": entry.get("publishAt")}
+        # Router holds every note until its notice has been shown and recorded. An older Router sends no notice
+        # for a group note, and then there is nothing to record.
+        receipt = result.get("receipt")
+        if isinstance(receipt, dict) and receipt.get("notification_required") and receipt.get("notice_id"):
+            own["notice"] = {"notice_id": receipt["notice_id"], "notice_sha256": receipt.get("notice_sha256")}
+        return own
+
+    async def record_own_notice(self, entry, shown_ref):
+        """Tell Router the note was announced in the channel, which starts its waiting period. This is the bot's
+        own report of where it posted the announcement, not proof that anyone read it."""
+        notice = entry.get("notice")
+        if not notice:
+            return
+        if not re.fullmatch(r"[\w-]{1,160}", str(entry.get("id", ""))):
+            raise PrivateError("Invalid source reference.")
+        await self.notebook("POST", "/api/entries/" + entry["id"] + "/notice",
+            {**notice, "evidence_kind": "client_reported", "conversation_ref": str(shown_ref)[:2000]})
 
     async def delete_own(self, entry_id):
         if not re.fullmatch(r"[\w-]{1,160}", str(entry_id)):

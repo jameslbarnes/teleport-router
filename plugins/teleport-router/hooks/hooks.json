@@ -27,6 +27,11 @@
         "hooks": [
           {
             "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/show-notice.mjs\" 2>/dev/null || true",
+            "timeout": 15
+          },
+          {
+            "type": "command",
             "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/register-pointers.mjs\" post 2>/dev/null || true",
             "async": true,
             "timeout": 150

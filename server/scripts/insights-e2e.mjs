@@ -84,7 +84,7 @@ try {
   for(const p of Object.values(people)) {
     const wrote=await post('/api/entries',{secret_key:p.secretKey,content:`Synthetic note from a day of agent work (${p.handle}).`,to:[`#${group}`],posting_intent:'user-requested'});
     const r=wrote.receipt||wrote; p.entryId=r.entry_id; assert(p.entryId,'Entry staged');
-    if(r.notification_required) await post(`/api/entries/${p.entryId}/notice?key=${p.secretKey}`,{notice_id:r.notice_id,notice_sha256:r.notice_sha256,evidence_kind:'agent_reported',conversation_ref:'synthetic:insights-e2e'});
+    if(r.notification_required) await post(`/api/entries/${p.entryId}/notice`,{secret_key:p.secretKey,notice_id:r.notice_id,notice_sha256:r.notice_sha256,evidence_kind:'agent_reported',conversation_ref:'synthetic:insights-e2e'});
     await post(`/api/entries/${p.entryId}/publish?key=${p.secretKey}`,{});
   }
   console.log('PASS each person has one published note in the open group');
