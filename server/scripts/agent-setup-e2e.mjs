@@ -107,6 +107,19 @@ try {
   assert.equal(plain.code,0,plain.err.slice(-800));
   const second=JSON.parse(plain.out);
   assert.equal(second.posting_rules.saved,false); assert.equal(second.storage,'not connected'); assert.match(second.done.storage,/skipped/);
+  // The person's own rules, written from their answers, are saved as approved; the group's suggestion is only a starting point.
+  const suggested=await cli('suggest-rules','--invite',invite.token); assert.equal(suggested.code,0,suggested.err.slice(-800));
+  const draft=JSON.parse(suggested.out); assert.deepEqual([draft.mode,draft.destinations],['automatic',[`#${group}`]]);
+  const { writeFile: put }=await import('node:fs/promises'), { tmpdir }=await import('node:os'), { join: at }=await import('node:path');
+  const rulesPath=at(tmpdir(),`router-rules-${suffix}.json`);
+  await put(rulesPath,JSON.stringify({...draft,mode:'review',purpose:'Hear what the others are trying.',instructions:`Show me each note first. Never post outside #${group}.`}));
+  const own=`finch${suffix}`, mine=await cli('join','--invite',invite.token,'--handle',own,'--rules-file',rulesPath,'--no-storage');
+  assert.equal(mine.code,0,mine.err.slice(-800));
+  const mineResult=JSON.parse(mine.out);
+  assert.equal(mineResult.done.posting_rules,'saved the rules the person approved'); assert.equal(mineResult.posting_rules.mode,'review');
+  assert.match(mineResult.rules_in_words,/Show me each note first/);
+  const both=await cli('join','--invite',invite.token,'--handle',own,'--rules-file',rulesPath,'--approve-rules','group'); assert.equal(both.code,1); assert.match(both.err,/not both/);
+  console.log('PASS the group\'s suggestion prints without creating anything, and the person\'s own approved rules are saved as written');
   // The other answer to "should your agent ever post publicly?": this group only.
   const quiet=`lark${suffix}`, only=await cli('join','--invite',invite.token,'--handle',quiet,'--approve-rules','group-only','--no-storage');
   assert.equal(only.code,0,only.err.slice(-800));
