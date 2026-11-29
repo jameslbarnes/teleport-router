@@ -110,8 +110,11 @@ describe('Invitation limits and removing a member', () => {
     // A group tied to Discord says what only the person can do there; an open group asks before every post.
     const linked = agentInvitePrompt({ ...channel, discord: { guildId: '1'.repeat(18), channelId: '2'.repeat(18), botHandle: 'bot', version: '1' } }, base, 'tok-123456');
     expect(linked).toContain(`type /router-link in https://discord.com/channels/${'1'.repeat(18)}/${'2'.repeat(18)}`);
-    expect(linked).toContain('8. Connect yourself');
-    expect(text).toContain('7. Connect yourself');
+    // Connecting comes before the first note, so it is not mistaken for an optional last step.
+    expect(linked).toContain('6. Connect yourself');
+    expect(linked).toContain('8. Discord.');
+    expect(text.indexOf('6. Connect yourself')).toBeLessThan(text.indexOf('7. A first note.'));
+    expect(text).toContain('How often to post');
     expect(agentInvitePrompt({ ...channel, joinRule: 'open', visibility: 'public' }, base, 'tok-123456')).toContain('wait for my yes before posting');
     // A saved Discord invitation replaces "ask the person who invited me", and only Discord's own addresses are accepted.
     const withInvite = { ...channel, discordInviteUrl: 'https://discord.gg/abc123', discord: { guildId: '1'.repeat(18), botHandle: 'bot', version: '1' } };

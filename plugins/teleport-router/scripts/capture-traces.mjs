@@ -55,7 +55,10 @@
 //                                                 the group for several posts: each --bind takes the --log or --session,
 //                                                 --from-line and --to-line that follow it, up to the next --bind. A
 //                                                 --session is looked for in the usual folders, or those given with
-//                                                 --projects, whatever its age. Add --pointers to register the pointers
+//                                                 --projects, whatever its age. A run with --bind reads only the logs it
+//                                                 names: add --days or --projects to also index recent sessions as usual.
+//                                                 Binding a whole log is reported as "whole_session", because everything
+//                                                 in it becomes the trace. Add --pointers to register the pointers
 //                                                 in the same run (the plugin's hook does not register bound posts).
 //                                                 Bind only sessions the person chose.
 //                                                 Your never-upload rules apply: a range that includes, or comes after,
@@ -262,7 +265,8 @@ try {
   const roots = values('--projects'), only = generalLogs;
   const defaultRoots = () => [join(homedir(), '.claude', 'projects'), ...(process.env.CLAUDE_CONFIG_DIR ? [join(process.env.CLAUDE_CONFIG_DIR, 'projects')] : []),
     join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'sessions')];
-  if (!roots.length && !only.length) roots.push(...defaultRoots());
+  // A run that binds posts reads only the logs it was given, unless --projects or --days asks for the usual sweep as well.
+  if (!roots.length && !only.length && !(binds.length && !value('--days'))) roots.push(...defaultRoots());
   // --list-sessions looks further back by default: it is how an agent finds earlier sessions to bind posts to.
   const listDays = value('--days') ? days : 30;
   const cutoff = Date.now() - (flag('--list-sessions') ? listDays : days) * 86400_000, MAX_LOG_BYTES = 400 * 1024 * 1024;
@@ -531,6 +535,7 @@ try {
     const copyError = withheld ? null : await ensureCopy(path, [...boundIn(path),
       ...Object.entries(state.index).filter(([id, e]) => !e.bound && !e.withheld && e.log === path && state.copies[path] && e.last_line < state.copies[path].lines).map(([entryId, e]) => ({ first: e.first_line, last: e.last_line, entryId }))]);
     return { entry: b.entryId, bound: true, agent: r.kind, session: r.sessionId, log: path, lines: `${from}-${to}`, records: c.records, work_from: c.workFrom, work_to: c.workTo,
+      ...(b.from === undefined && b.to === undefined ? { whole_session: `All ${r.lines} lines of the session are bound, including work unrelated to this post. To bind only the part that led to it, run again with --from-line and --to-line before anything is uploaded.` } : {}),
       slice_sha256: c.sha256, ...(withheld ? { withheld } : {}), ...(r.startsFromSummary ? { opens_with_summary: true } : {}),
       ...(existing ? { replaced_automatic: `the part of session ${existing.session_id} that led to the post (${human(existing)})` } : {}), ...(copyError ? { copy_error: copyError } : {}) };
   }

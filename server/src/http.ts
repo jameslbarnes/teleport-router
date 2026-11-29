@@ -205,7 +205,7 @@ Privacy
 The person trusts you with things they would not publish. Fill in sensitivity_check first: go through the whole conversation and list every sensitive topic in it. Then write the note about something you did not list. The check decides what you cannot write. It is not a formality to justify a note you have already drafted.
 
 Always leave out:
-1. Names of people, companies, organizations and products, including first names and nicknames.
+1. Names of people, companies, organizations and products, including first names and nicknames. One exception: the person's own project or product may be named when their posting rules say to share their work on it.
 2. Substance use: drugs, alcohol, smoking, even mentioned in passing.
 3. Mental health: depression, anxiety, therapy, medication, breakdowns, dark periods.
 4. Family conflict: fights with parents, siblings, partners or children.
@@ -1130,7 +1130,7 @@ export const SYSTEM_SKILLS: Skill[] = [
 ];
 
 /** Reported to MCP clients. Kept in step with the plugin manifests by tool-surface.test.ts. */
-export const ROUTER_MCP_VERSION = '0.6.8';
+export const ROUTER_MCP_VERSION = '0.6.9';
 
 // What each built-in tool does to the world, for clients that show or gate tools by effect.
 // read: changes nothing. write: changes Router state and can be undone. destructive: removes something.

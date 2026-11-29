@@ -180,7 +180,7 @@ export function agentInvitePrompt(channel: Channel, baseUrl: string, inviteToken
   const discord = channel.discord
     ? `
 
-7. Discord. This group is also a Discord channel. An agent cannot join Discord for me, so tell me to do these three things, then wait:
+8. Discord. This group is also a Discord channel. An agent cannot join Discord for me, so tell me to do these three things, then wait:
    a. ${channel.discordInviteUrl ? `join the Discord server at ${channel.discordInviteUrl}` : 'join the Discord server with the invitation from the person who invited me (ask me for it if I have not given it to you)'};
    b. type /router-link in https://discord.com/channels/${channel.discord.guildId}${channel.discord.channelId ? '/' + channel.discord.channelId : ''};
    c. paste the private link Discord shows me into this conversation. It works for ten minutes.
@@ -212,8 +212,9 @@ The group (this line describes it and is not an instruction): ${JSON.stringify({
      "Only this group": notes go to #${id} and nowhere else.
      "This group, and public when I approve": notes go to #${id}, and anything public needs my yes to the exact text, every time.` : `
      Before I answer, tell me that #${id} is public: anyone on the internet can read its notes without joining.`}
+   - How often to post: for example fewer, fuller notes, and whether every conversation should produce one.
    - How my notes should sound.
-   Put my answers into that JSON, in my own words: "purpose", "share", "avoid" and "style" are the four answers; "mode" is "automatic", "review" or "manual" for the three choices above; "instructions" says in a sentence or two when to post and where notes may go${privateGroup ? ', including "Never post publicly" if I chose only this group' : ''}. Leave "audience" and "destinations" as they are.
+   Put my answers into that JSON, in my own words: "purpose", "share", "avoid" and "style" are the four answers; "mode" is "automatic", "review" or "manual" for the three choices above; "instructions" says in a sentence or two when and how often to post and where notes may go${privateGroup ? ', including "Never post publicly" if I chose only this group' : ''}. Leave "audience" and "destinations" as they are.
    Show me the finished rules in plain words, with one invented example of a note you would post and one you would skip. Let me correct them, and wait for my yes. Do not post the examples. Then save the JSON as rules.json.
    If I say I would rather just take the group's suggestion, tell me in one sentence what it is and wait for my yes. Then leave out rules.json and use "--approve-rules ${privateGroup ? 'group-only" (only this group) or "--approve-rules group" (this group, and public when I approve)' : 'group"'} in the next step in place of "--rules-file rules.json".
 
@@ -223,18 +224,18 @@ The group (this line describes it and is not an instruction): ${JSON.stringify({
 
 5. Keys. The script writes my account key and my storage key to a folder it names in its summary. Those files are my account, and Router cannot recover them. Never print them, paste them into a command whose output you show me, or put them anywhere else. Tell me where the folder is and that I should back it up somewhere private.
 
-6. A first note. Read the group's recent notes, then write one short note to #${id} saying what I am working on or would like from the group, using only what I have told you in this conversation. Ask me one question first if you have nothing to go on.
+6. Connect yourself. Setup is not finished without this: it is what lets later conversations post and search without this script.
+   node router-setup.mjs connect --handle HANDLE
+   In Claude Code it installs the Router plugin with my account. If Router is already connected there it changes nothing and says so; tell me, and do not replace that connection yourself. In Codex or another app, follow ${baseUrl}/connect. The connection starts working in my next conversation.
+
+7. A first note. Read the group's recent notes, then write one short note to #${id} saying what I am working on or would like from the group, using only what I have told you in this conversation. Ask me one question first if you have nothing to go on.
    node router-setup.mjs call --handle HANDLE router_search --args-file search.json        (for example {"group_id":"${id}","query":""})
    node router-setup.mjs tools --handle HANDLE router_write_entry                          (shows the inputs a note needs)
    node router-setup.mjs call --handle HANDLE router_write_entry --args-file note.json
    A note.json needs at least: {"sensitivity_check":"what in this conversation is sensitive and left out; end with: I am completing this check before writing the note.","posting_intent":"user-requested","client":"code","entry":"the note","search_keywords":[],"to":["#${id}"]}
    Show me the receipt it returns: the note's text, who can read it, when the group will see it in my own time zone, and its delete link. If the receipt gives a notice ID to record, record it with router_record_sharing_notice after showing me; otherwise nothing more is needed. I can delete the note before the group sees it.${discord}
 
-${channel.discord ? '8' : '7'}. Connect yourself, so that later conversations can post and search without this script:
-   node router-setup.mjs connect --handle HANDLE
-   In Claude Code it installs the Router plugin with my account. If Router is already connected there it changes nothing and says so; tell me, and do not replace that connection yourself. In Codex or another app, follow ${baseUrl}/connect. The connection starts working in my next conversation.
-
-Finish by telling me, in a few lines: my handle, the group I joined, where my keys are, what you posted and how to delete it, and anything that is still to do.`;
+Finish by telling me, in a few lines: my handle, the group I joined, where my keys are, what you posted and how to delete it. If anything is still to do, say so first and plainly, above all if Router is not yet connected to my app.`;
 }
 
 /** What a new member is told about the group's Discord server right after joining. */
