@@ -279,7 +279,10 @@ async function show() {
   }
   if (!key) { status('Sign in to see requests for your traces.'); return; }
   const { requests, groups = [] } = await access({ action: 'inbox' });
-  const list = requests.filter(r => !id || r.entry_id === id);
+  // A set's email links here with ?set=<its ID>: show that set alone while it has requests waiting.
+  const setId = new URLSearchParams(location.search).get('set');
+  const inSet = setId ? requests.filter(r => r.group_id === setId) : [];
+  const list = inSet.length ? inSet : requests.filter(r => !id || r.entry_id === id);
   if (!list.length) { status('No pending requests.'); return; }
   // A set of requests is shown once, with its objective, above its requests; the author still decides on each.
   const listed = new Set();

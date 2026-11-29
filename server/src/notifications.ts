@@ -64,8 +64,8 @@ export interface NotificationService {
   sendTestDigest(handle: string): Promise<{ html: string; subject: string } | null>;
   sendVerificationEmail(handle: string, email: string): Promise<boolean>;
   notifyAddressedEntry?(entry: JournalEntry, recipient: User, author?: User): Promise<void>;
-  /** Someone asked to run an app on the trace behind one of the owner's notes. `set`: the requests form one set of requests. */
-  notifyTraceRequest?(owner: User, waiting?: number, set?: boolean): Promise<void>;
+  /** Someone asked to run an app on the trace behind one of the owner's notes. `set`: the ID of the set of requests they form. */
+  notifyTraceRequest?(owner: User, waiting?: number, set?: string): Promise<void>;
 }
 
 interface NotificationConfig {
@@ -581,7 +581,7 @@ ${user.bio ? `For context, my bio: ${user.bio}` : ''}
     // The email says only that a request is waiting and where to review it: no requester, purpose or
     // code, which are other people's text and stay in Router. A set of requests is no different: its email names
     // no objective or role either.
-    async notifyTraceRequest(owner: User, waiting = 1, set = false): Promise<void> {
+    async notifyTraceRequest(owner: User, waiting = 1, set?: string): Promise<void> {
       if (!owner.email || !owner.emailVerified) return;
       if (owner.emailPrefs && !owner.emailPrefs.comments) return;
       if (!canSendEmailTo(owner.handle)) { console.log(`[Notify] Rate limited for @${owner.handle}`); return; }
@@ -593,7 +593,7 @@ ${user.bio ? `For context, my bio: ${user.bio}` : ''}
           to: owner.email,
           subject: set ? 'A set of requests is waiting on your Router traces'
             : waiting > 1 ? `${waiting} requests are waiting on your Router traces` : 'Someone asked to run an app on one of your Router traces',
-          html: set ? renderTraceSetEmail(owner, unsubscribeToken, waiting) : renderTraceRequestEmail(owner, unsubscribeToken, waiting),
+          html: set ? renderTraceSetEmail(owner, unsubscribeToken, waiting, set) : renderTraceRequestEmail(owner, unsubscribeToken, waiting),
         });
         console.log(`[Notify] Trace request notice sent to @${owner.handle}`);
       } catch (err) {
@@ -611,14 +611,15 @@ ${user.bio ? `For context, my bio: ${user.bio}` : ''}
   }
 
   /** The count is the number known when it is sent; the wording stays true as more of the set arrive. */
-  function renderTraceSetEmail(owner: User, unsubscribeToken: string, waiting = 1): string {
+  function renderTraceSetEmail(owner: User, unsubscribeToken: string, waiting: number, set: string): string {
     return traceEmail(owner, unsubscribeToken,
       `A set of requests is waiting: ${waiting} ${waiting === 1 ? 'request' : 'requests'} so far, and more may join it. Each asks to run a small app on the private trace behind one of your notes, and together they serve one stated aim, which you can read with them.`,
       "You can read each app's code first, and you decide on each request on its own. If you run one, it works inside Router's enclave and you read its answer before deciding whether they get it. Nothing is shared unless you release it.",
-      'Review the set');
+      // The link names the set by its ID, a hash that says nothing readable, so the page can open on that set.
+      'Review the set', /^[a-f0-9]{64}$/.test(set) ? `?set=${set}` : '');
   }
 
-  function traceEmail(owner: User, unsubscribeToken: string, lead: string, how: string, button: string): string {
+  function traceEmail(owner: User, unsubscribeToken: string, lead: string, how: string, button: string, query = ''): string {
     return `
 <!DOCTYPE html>
 <html>
@@ -638,7 +639,7 @@ ${user.bio ? `For context, my bio: ${user.bio}` : ''}
 
   <p>${how}</p>
 
-  <p><a href="${baseUrl}/trace-access" class="btn">${button}</a></p>
+  <p><a href="${baseUrl}/trace-access${query}" class="btn">${button}</a></p>
 
   <div class="footer">
     &mdash;<br>

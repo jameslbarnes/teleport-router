@@ -35,7 +35,7 @@ function fixture({ posts = 5, onRequest }: { posts?: number; onRequest?: (n: any
     call(who, { action: 'request', entry_id: entry, app: APP, ...extra });
   const inSet = (entry: string, role = `Shows how ${entry} was split`, objective = OBJECTIVE, extra: Record<string, unknown> = {}, who: any = asker) =>
     ask(entry, { objective, role, ...extra }, who);
-  return { store, call, ask, inSet };
+  return { store, call, ask, inSet, entries };
 }
 
 describe('the objective and role of a set of requests', () => {
@@ -232,7 +232,7 @@ describe('email for a set of requests', () => {
     let store: ReturnType<typeof traceRequestStore>;
     const notices = traceNoticeBatcher({ delayMs: 600_000, quietMs: 86_400_000,
       count: async (o, group) => (await store.pending(o)).filter(r => !group || requestGroupOf(r) === group).length,
-      send: async (_o, waiting, group) => service.notifyTraceRequest!(owner, waiting, !!group) });
+      send: async (_o, waiting, group) => service.notifyTraceRequest!(owner, waiting, group) });
     const f = fixture({ posts: 30, onRequest: n => notices.requested(n.owner, n.groupId) });
     store = f.store;
     const role = (i: number) => `Shows step ${i} of the hand-off`;
@@ -245,7 +245,8 @@ describe('email for a set of requests', () => {
     const [email] = emails;
     expect(email.subject).toBe('A set of requests is waiting on your Router traces');
     expect(email.html).toContain('A set of requests is waiting: 3 requests so far, and more may join it.');
-    expect(email.html).toContain('https://router.test/trace-access');
+    // The link opens that set: it carries the set's ID, a hash, and nothing else.
+    expect(email.html).toContain(`https://router.test/trace-access?set=${requestGroupId(asker.keyHash, '@author', OBJECTIVE)}"`);
     const text = email.subject + email.html;
     for (const secret of [OBJECTIVE, role(0), role(1), role(2), APP.purpose, COUNT, 'asker', asker.pseudonym]) expect(text).not.toContain(secret);
     // A request outside the set still gets the ungrouped email, ten minutes later.
@@ -304,6 +305,34 @@ describe('email for a set of requests', () => {
     batcher.requested('@other', 'a');
     await vi.advanceTimersByTimeAsync(600_000);
     expect(sent.at(-1)).toEqual(['@other', 9, 'a']);
+  });
+
+  it('holds follow-up emails to the same limit after the author has looked', async () => {
+    vi.useFakeTimers();
+    const sent: Array<[string, number, string | undefined]> = [];
+    const batcher = traceNoticeBatcher({ count: async () => 9, send: async (o, n, g) => { sent.push([o, n, g]); }, delayMs: 600_000, quietMs: 86_400_000, maxUnreadSets: 2 });
+    batcher.requested('@owner', 'a'); batcher.requested('@owner', 'b');
+    await vi.advanceTimersByTimeAsync(600_000);
+    batcher.looked('@owner');
+    await vi.advanceTimersByTimeAsync(600_000);
+    batcher.requested('@owner', 'c'); batcher.requested('@owner', 'd');
+    await vi.advanceTimersByTimeAsync(600_000);
+    batcher.looked('@owner');
+    expect(sent.map(s => s[2])).toEqual(['a', 'b', 'c', 'd']);
+    // New requests join all four sets: two set emails, and one ordinary email for the others.
+    await vi.advanceTimersByTimeAsync(2 * 86_400_000);
+    for (const set of ['a', 'b', 'c', 'd']) batcher.requested('@owner', set);
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(sent.slice(4).map(s => s[2]).sort()).toEqual(['a', 'b', undefined].sort());
+  });
+
+  it('leaves out of sent a request whose note no longer belongs to the author it was made to', async () => {
+    const f = fixture();
+    await f.inSet('note-0'); await f.inSet('note-1');
+    f.entries.set('note-1', { id: 'note-1', handle: 'otherauthor', pseudonym: otherAuthor.pseudonym } as JournalEntry);
+    const sent = await f.call(asker, { action: 'sent' });
+    expect(sent.requests.map((r: any) => r.entry_id)).toEqual(['note-0']);
+    expect(sent.groups[0].count).toBe(1);
   });
 
   it('sends nothing for a set the author already looked at before its email went', async () => {

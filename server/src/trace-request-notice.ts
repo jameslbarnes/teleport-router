@@ -28,11 +28,14 @@ export function traceNoticeBatcher({ count, send, delayMs = 10 * 60_000, quietMs
   const sentAt = new Map<string, number>();
   /** Per set: when its last email went, and whether the owner has looked since. */
   const sets = new Map<string, { owner: string; sentAt?: number; looked: boolean }>();
-  const keyOf = (owner: string, group?: string) => group ? `${owner}\n${group}` : owner;
+  /** Set emails being counted and sent right now, by key, with their owner. */
+  const firing = new Map<string, string>();
+  const keyOf =(owner: string, group?: string) => group ? `${owner}\n${group}` : owner;
 
   async function fire(owner: string, group?: string) {
     const key = keyOf(owner, group);
     timers.delete(key);
+    if (group) firing.set(key, owner);
     try {
       const waiting = await count(owner, group);
       if (waiting < 1) return; // withdrawn or already handled during the wait
@@ -41,6 +44,8 @@ export function traceNoticeBatcher({ count, send, delayMs = 10 * 60_000, quietMs
       await send(owner, waiting, group);
     } catch (err) {
       console.warn('[TraceAccess] request notice failed:', (err as Error)?.message);
+    } finally {
+      firing.delete(key);
     }
   }
   const schedule = (owner: string, wait: number, group?: string) => {
@@ -52,19 +57,21 @@ export function traceNoticeBatcher({ count, send, delayMs = 10 * 60_000, quietMs
   return {
     /** A new request reached this owner, as part of the set `group` when given. */
     requested(owner: string, group?: string) {
-      // A requester chooses the objective, so they choose how many sets there are. An owner with a few set emails
-      // still unread gets no more of them: a further new set is announced like a request without a set.
-      if (group && !sets.has(keyOf(owner, group)) && !timers.has(keyOf(owner, group))) {
-        const unread = [...sets.values()].filter(s => s.owner === owner && !s.looked && s.sentAt !== undefined && now() - s.sentAt < quietMs).length
-          + [...timers.values()].filter(p => p.owner === owner && p.group).length;
-        if (unread >= maxUnreadSets) group = undefined;
+      const wait = (last?: number) => last !== undefined && now() - last < quietMs ? last + quietMs - now() : delayMs;
+      if (group) {
+        const key = keyOf(owner, group), set = sets.get(key);
+        if (timers.has(key) || firing.has(key)) return;
+        // A set already emailed stays quiet until the owner has looked.
+        if (set?.sentAt !== undefined && !set.looked) return;
+        // A requester chooses the objective, so they choose how many sets there are. An owner's other sets that have
+        // an unread email, or one on its way, are counted; past a few, this one is announced like a request without a set.
+        const others = [...sets].filter(([k, s]) => k !== key && s.owner === owner && !s.looked && s.sentAt !== undefined && now() - s.sentAt < quietMs).length
+          + [...timers.values()].filter(p => p.owner === owner && p.group).length
+          + [...firing.values()].filter(o => o === owner).length;
+        if (others < maxUnreadSets) { schedule(owner, wait(set?.sentAt), group); return; }
       }
-      const key = keyOf(owner, group);
-      if (timers.has(key)) return;
-      const last = group ? sets.get(key)?.sentAt : sentAt.get(owner);
-      // A set already emailed stays quiet until the owner has looked.
-      if (group && last !== undefined && !sets.get(key)!.looked) return;
-      schedule(owner, last !== undefined && now() - last < quietMs ? last + quietMs - now() : delayMs, group);
+      if (timers.has(owner)) return;
+      schedule(owner, wait(sentAt.get(owner)));
     },
     /** The owner, or their agent, read their requests: the next new one, in a set or not, may email again. */
     looked(owner: string) {

@@ -213,6 +213,9 @@ export function traceAccess({ store, visible, getUser, host, runner, traceInfo, 
   const isOwner = (r: Request, actor: Actor, entry?: Pick<JournalEntry, 'handle' | 'pseudonym'> | null) =>
     (r.owner.startsWith('@') ? !!actor.user && r.owner === '@' + actor.user.handle : r.owner === actor.pseudonym)
     && (!entry || isNoteAuthor(entry, { pseudonym: actor.pseudonym, handle: actor.user?.handle }));
+  /** The note still belongs to the owner the request was made to. */
+  const ownedAsRecorded = (r: Request, entry: Pick<JournalEntry, 'handle' | 'pseudonym'>) =>
+    (entry.handle ? '@' + entry.handle : entry.pseudonym) === r.owner || entry.pseudonym === r.owner;
   /** What the requester sees before release: no timing or failure detail. */
   const requesterState = (r: Request): string => {
     if (r.state === 'answered') return 'pending';
@@ -462,17 +465,17 @@ export function traceAccess({ store, visible, getUser, host, runner, traceInfo, 
       // The requester's own requests, set together as the author sees them. Decisions listed here count as seen, as with status.
       // As with status, a request about a post the requester can no longer read is left out.
       const all = await store.byRequester(actor.keyHash);
-      const seen = await Promise.all(all.map(async r => await visible(r.entryId, actor) ? r : null));
+      const seen = await Promise.all(all.map(async r => { const entry = await visible(r.entryId, actor); return entry && ownedAsRecorded(r, entry) ? r : null; }));
       const mine = seen.filter((r): r is Request => r !== null).sort((a, b) => a.created - b.created);
       await Promise.all(mine.filter(r => r.app && (r.state === 'released' || r.state === 'declined' || r.state === 'withheld') && !r.collected)
-        .map(r => store.change(r.id, current => current && !current.collected ? { ...current, collected: true } : current!).catch(() => {})));
+        .map(r => store.change(r.id, current => current && current.revision === r.revision && current.state === r.state && !current.collected ?{ ...current, collected: true } : current!).catch(() => {})));
       return { requests: mine.map(r => view(r, 'requester')), groups: groupsOf(mine, requesterState) };
     }
     if (typeof input.request_id !== 'string' || !/^[a-f0-9]{64}$/.test(input.request_id)) throw missing();
     const r = await store.get(input.request_id);
     if (!r || !isOwner(r, actor) && actor.keyHash !== r.requester) throw missing();
     const entry = await visible(r.entryId, actor);
-    if (!entry || (entry.handle ? '@' + entry.handle : entry.pseudonym) !== r.owner && entry.pseudonym !== r.owner) throw missing();
+    if (!entry || !ownedAsRecorded(r, entry)) throw missing();
     const owner = isOwner(r, actor, entry);
     if (!owner && actor.keyHash !== r.requester) throw missing();
     if (input.action === 'status') {

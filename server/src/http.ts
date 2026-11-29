@@ -1301,7 +1301,7 @@ const traceNotices = traceNoticeBatcher({
   count: async (owner, group) => (await traceRequests.pending(owner)).filter(r => !group || requestGroupOf(r) === group).length,
   send: async (ownerName, waiting, group) => {
     const owner = await storage.getUser(ownerName.slice(1));
-    if (owner) await notificationService.notifyTraceRequest?.(owner, waiting, !!group);
+    if (owner) await notificationService.notifyTraceRequest?.(owner, waiting, group);
   },
 });
 const handleTraceAccess = traceAccess({
