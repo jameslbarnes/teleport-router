@@ -64,8 +64,8 @@ export interface NotificationService {
   sendTestDigest(handle: string): Promise<{ html: string; subject: string } | null>;
   sendVerificationEmail(handle: string, email: string): Promise<boolean>;
   notifyAddressedEntry?(entry: JournalEntry, recipient: User, author?: User): Promise<void>;
-  /** Someone asked to run an app on the trace behind one of the owner's notes. */
-  notifyTraceRequest?(owner: User, waiting?: number): Promise<void>;
+  /** Someone asked to run an app on the trace behind one of the owner's notes. `set`: the requests form one set of requests. */
+  notifyTraceRequest?(owner: User, waiting?: number, set?: boolean): Promise<void>;
 }
 
 interface NotificationConfig {
@@ -579,8 +579,9 @@ ${user.bio ? `For context, my bio: ${user.bio}` : ''}
     },
 
     // The email says only that a request is waiting and where to review it: no requester, purpose or
-    // code, which are other people's text and stay in Router.
-    async notifyTraceRequest(owner: User, waiting = 1): Promise<void> {
+    // code, which are other people's text and stay in Router. A set of requests is no different: its email names
+    // no objective or role either.
+    async notifyTraceRequest(owner: User, waiting = 1, set = false): Promise<void> {
       if (!owner.email || !owner.emailVerified) return;
       if (owner.emailPrefs && !owner.emailPrefs.comments) return;
       if (!canSendEmailTo(owner.handle)) { console.log(`[Notify] Rate limited for @${owner.handle}`); return; }
@@ -590,8 +591,9 @@ ${user.bio ? `For context, my bio: ${user.bio}` : ''}
         await emailClient.send({
           from: `Router <${fromEmail}>`,
           to: owner.email,
-          subject: waiting > 1 ? `${waiting} requests are waiting on your Router traces` : 'Someone asked to run an app on one of your Router traces',
-          html: renderTraceRequestEmail(owner, unsubscribeToken, waiting),
+          subject: set ? 'A set of requests is waiting on your Router traces'
+            : waiting > 1 ? `${waiting} requests are waiting on your Router traces` : 'Someone asked to run an app on one of your Router traces',
+          html: set ? renderTraceSetEmail(owner, unsubscribeToken, waiting) : renderTraceRequestEmail(owner, unsubscribeToken, waiting),
         });
         console.log(`[Notify] Trace request notice sent to @${owner.handle}`);
       } catch (err) {
@@ -602,6 +604,21 @@ ${user.bio ? `For context, my bio: ${user.bio}` : ''}
 
   function renderTraceRequestEmail(owner: User, unsubscribeToken: string, waiting = 1): string {
     const many = waiting > 1;
+    return traceEmail(owner, unsubscribeToken,
+      many ? `${waiting} requests are waiting. Each asks to run a small app on the private trace behind one of your notes.` : 'Someone wants to run a small app on the private trace behind one of your notes.',
+      `You can read ${many ? "each app's" : "the app's"} code first. If you run it, it works inside Router's enclave and you read its answer before deciding whether they get it. Nothing is shared unless you release it.`,
+      many ? 'Review the requests' : 'Review the request');
+  }
+
+  /** The count is the number known when it is sent; the wording stays true as more of the set arrive. */
+  function renderTraceSetEmail(owner: User, unsubscribeToken: string, waiting = 1): string {
+    return traceEmail(owner, unsubscribeToken,
+      `A set of requests is waiting: ${waiting} ${waiting === 1 ? 'request' : 'requests'} so far, and more may join it. Each asks to run a small app on the private trace behind one of your notes, and together they serve one stated aim, which you can read with them.`,
+      "You can read each app's code first, and you decide on each request on its own. If you run one, it works inside Router's enclave and you read its answer before deciding whether they get it. Nothing is shared unless you release it.",
+      'Review the set');
+  }
+
+  function traceEmail(owner: User, unsubscribeToken: string, lead: string, how: string, button: string): string {
     return `
 <!DOCTYPE html>
 <html>
@@ -617,11 +634,11 @@ ${user.bio ? `For context, my bio: ${user.bio}` : ''}
 <body>
   <p>Hey @${owner.handle},</p>
 
-  <p>${many ? `${waiting} requests are waiting. Each asks to run a small app on the private trace behind one of your notes.` : 'Someone wants to run a small app on the private trace behind one of your notes.'}</p>
+  <p>${lead}</p>
 
-  <p>You can read ${many ? "each app's" : "the app's"} code first. If you run it, it works inside Router's enclave and you read its answer before deciding whether they get it. Nothing is shared unless you release it.</p>
+  <p>${how}</p>
 
-  <p><a href="${baseUrl}/trace-access" class="btn">${many ? 'Review the requests' : 'Review the request'}</a></p>
+  <p><a href="${baseUrl}/trace-access" class="btn">${button}</a></p>
 
   <div class="footer">
     &mdash;<br>

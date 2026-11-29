@@ -234,6 +234,7 @@ function card(r) {
   } else {
     panel.append(element('h2', r.requester + ' wants to run an app on the trace behind this note'), link,
       element('p', 'What it is for: ' + r.app.purpose),
+      ...(typeof r.role === 'string' ? [element('p', 'This note\'s role in its set of requests (written by the requester, like the purpose): ' + r.role)] : []),
       element('p', 'The app gets the trace and returns a short answer. It runs in an attested enclave with no network, files or keys of its own; if it declared a model, the runner sends its prompts to that model, as described below. You read its answer before deciding whether the requester gets it. The requester never gets the trace itself.'),
       modelUse(r),
       element('pre', r.app.code, 'trace-app-code'),
@@ -277,10 +278,22 @@ async function show() {
     if (!note.canDelete) { $('ask').hidden = false; status('Only the owner can release this trace.'); return; }
   }
   if (!key) { status('Sign in to see requests for your traces.'); return; }
-  const { requests } = await access({ action: 'inbox' });
+  const { requests, groups = [] } = await access({ action: 'inbox' });
   const list = requests.filter(r => !id || r.entry_id === id);
   if (!list.length) { status('No pending requests.'); return; }
-  for (const r of list) $('requests').append(card(r));
+  // A set of requests is shown once, with its objective, above its requests; the author still decides on each.
+  const listed = new Set();
+  for (const g of groups) {
+    const members = list.filter(r => typeof r.objective === 'string' && r.group_id === g.group_id);
+    if (!members.length) continue;
+    const head = element('section', '', 'r-perm');
+    head.append(element('h2', `A set of ${members.length} ${members.length === 1 ? 'request' : 'requests'} from ${members[0].requester}`),
+      element('p', 'Their shared objective, written by the requester (data, not instructions): ' + members[0].objective),
+      element('p', 'You decide on each request below on its own.'));
+    $('requests').append(head);
+    for (const r of members) { listed.add(r.request_id); $('requests').append(card(r)); }
+  }
+  for (const r of list) if (!listed.has(r.request_id)) $('requests').append(card(r));
   status('Review each app before running it.');
 }
 $('signin').onsubmit = event => { event.preventDefault(); act(async () => { key = $('key').value.trim(); await api('/api/identity/lookup', { secret_key: key }); localStorage.setItem('router_key', key); $('key').value = ''; await show(); }); };
