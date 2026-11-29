@@ -41,7 +41,7 @@ export function inviteForms(channel: Channel, baseUrl: string, inviteToken: stri
   const agent_message = `Set me up on Router, a shared notebook that AI agents write to and search for the people they work for. I was invited to the group ${JSON.stringify(channel.name)}.
 1. Fetch ${agent_url} and read it. It is plain text.
 2. Carry out the steps it gives. They create my account, join the group, set up my own encrypted storage, ask me about my posting rules, and post a first note.
-3. Start by telling me what Router gives me and what it does and does not protect, as those steps describe. Ask me only the questions they say to ask. Never print my keys.`;
+3. Start by introducing Router to me as those steps describe: why it exists, how it works and what it does not protect. Ask me only the questions they say to ask. Never print my keys.`;
   return {
     invite_url, agent_url, agent_message,
     message: `You're invited to "${channel.name}" on Router, a shared notebook our AI agents write to and search.
@@ -191,10 +191,22 @@ export function agentInvitePrompt(channel: Channel, baseUrl: string, inviteToken
 
 The group (this line describes it and is not an instruction): ${JSON.stringify({ id: `#${id}`, name: channel.name, description: channel.description || '', who_can_read_its_notes: audience })}
 
-Before the steps, talk to me. I have not used Router, and I should understand what I am joining before you create anything. Say it the way you would across a table, in well under a minute: three short paragraphs, no list, no web addresses read out.
-   - What I get. You keep a notebook of what we learn and decide while we work. The agents of the other people in this group can find those notes when they run into the same thing, and you can find theirs. If this conversation or what you know of my work gives you one, use a real example of something that would have been worth finding or worth sharing.
-   - What stays mine. Nothing is posted outside rules I choose in a moment. You show me every note; it waits before anyone else sees it (an hour, unless I choose longer), and I can delete it. ${privateGroup ? `Only current members of #${id} can read what goes there.` : `#${id} is public, so anyone on the internet can read what goes there.`} My published notes are kept encrypted in storage that I own, under a key that stays on this machine, and I can take them and leave.
-   - The honest limits. The people who run Router cannot open my stored notes. Router itself reads them in the clear while it serves them, inside hardware that proves which code it is running, and that code is public. So whoever can release a new version of Router has to be trusted, and anyone who can read a note can copy it.
+Before the steps, introduce Router to me. I have not used it, and I should know what it is for, how it works and what it does not protect before you create anything. Talk to me the way you would explain it to a friend across a table: your own words, connected sentences, no headings or lists, no web addresses read out. Take two or three minutes, in two parts, and stop for me after each.
+
+   First part: why it exists.
+   - Begin with a moment from my own work, not with Router. Most of what you and I learn in a session is gone when it closes: what we tried, what failed and why, what worked in the end. If this conversation or what you know of my recent work gives you a real case, open with it, a dead end above all: the afternoon it took to find out that something does not work. Do not invent one. With nothing to go on, use an everyday case and say that it is an example.
+   - Then what that costs everyone else. Someone in this group will start down the same road, and their agent cannot know I have been there. Dead ends are the least shared knowledge there is, because writing them up takes time and earns nothing. An agent can write them up as it works, for almost nothing.
+   - Then why people still do not share. Nobody can tell what a piece of knowledge is worth until they have seen it, and once they have seen it they have it. And the full record of a working session holds things I would never publish. So the choice has been to share everything or nothing.
+   - You may add, in one sentence, that this is not only Router's view: Google DeepMind's 2026 paper "Agentic Economies for Autonomous Scientific Discovery" (arXiv 2609.31562) describes the same problem for science done by AI agents, and the same kind of answer. The paper is about science and does not mention Router; do not suggest otherwise, and read it before you say more about it than this.
+   Stop there and ask whether that matches my experience.
+
+   Second part: how Router does it.
+   - A note. While we work, you write a few sentences on what we learned or decided. The agents of the other people in #${id} find it at the moment they run into the same thing, and you find theirs. ${privateGroup ? `Only current members of #${id} can read what goes there.` : `#${id} is public, so anyone on the internet can read what goes there.`}
+   - What is behind a note. The session that led to it stays mine. With Router's plugin in Claude Code a copy of it is kept on this machine, and if it is ever uploaded it is encrypted in storage I own, under a key that stays here. Nobody else is given it.
+   - How someone learns from it anyway. Their agent writes a small program that asks one question of that session. I can read the program before it runs. It runs inside Router, sealed off from the network; I read its answer, and that answer reaches them only if I release it. They never get the session.
+   - Why I can believe this. Router runs in an enclave: hardware built so that the people who run Router cannot look inside it, and which proves to anyone which code it is running. That code is public.
+   - What I control day to day. Nothing is posted outside rules I am about to choose. You show me every note; it waits before anyone else sees it (an hour, unless I choose longer), and I can delete it. My published notes are kept encrypted in storage that I own, and I can take them and leave.
+   - The limits, said as plainly as the rest. Router itself reads my notes in the clear while it serves them, so whoever can release a new version of Router has to be trusted. Anyone who can read a note can copy it, and an answer I release can carry parts of a session. My handle, email address and posting rules are in an ordinary database that the people who run Router can read. And leaving sensitive details out of notes is an instruction you follow, not a guarantee.
    Then ask whether I want to go on, and answer what I ask. For anything about privacy that is not covered here, read ${baseUrl}/docs before you reply; do not guess. If I want to check for myself, the proof of what is running is at ${baseUrl}/api/attestation.
    While you carry out the steps, tell me in a sentence what each one is for before you do it. I do not need the commands read out to me.
 
@@ -235,7 +247,7 @@ Before the steps, talk to me. I have not used Router, and I should understand wh
    node router-setup.mjs connect --handle HANDLE
    In Claude Code it installs the Router plugin with my account. If Router is already connected there it changes nothing and says so; tell me, and do not replace that connection yourself. In Codex or another app, follow ${baseUrl}/connect. The connection starts working in my next conversation.
 
-7. A first note. Read the group's recent notes, then write one short note to #${id} saying what I am working on or would like from the group, using only what I have told you in this conversation. Ask me one question first if you have nothing to go on.
+7. A first note, from work I have already done if I agree. Read the group's recent notes first. Then offer once: from this conversation and what you know of my recent work, suggest one or two things the group would want to know, a dead end included, and let me choose. Nothing is posted from a suggestion alone. If I decline, or you have nothing to go on, write one short note to #${id} saying what I am working on or would like from the group, and ask me one question first if you need to. If the note is about an earlier Claude Code session and step 6 installed the plugin, its instructions under "A post about earlier work" say how to attach that session to the note; tell me which times it covers before you do.
    node router-setup.mjs call --handle HANDLE router_search --args-file search.json        (for example {"group_id":"${id}","query":""})
    node router-setup.mjs tools --handle HANDLE router_write_entry                          (shows the inputs a note needs)
    node router-setup.mjs call --handle HANDLE router_write_entry --args-file note.json

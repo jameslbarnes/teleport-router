@@ -84,9 +84,9 @@ describe('Invitation limits and removing a member', () => {
     expect(text).toContain('node router-setup.mjs suggest-rules --invite tok-123456');
     expect(text).toContain('node router-setup.mjs join --invite tok-123456 --handle HANDLE --rules-file rules.json');
     // Before any step, the agent says what the person gets, what stays theirs, why to believe it and what is not protected.
-    expect(text.indexOf('Before the steps, talk to me.')).toBeLessThan(text.indexOf('1. Ask me which handle'));
-    for (const said of ['What I get.', 'What stays mine.', 'The honest limits.', 'The people who run Router cannot open my stored notes.', 'https://router.example/api/attestation', 'https://router.example/docs',
-      'Router itself reads them in the clear while it serves them', 'Only current members of #reading-club can read what goes there.', 'do not guess', 'well under a minute']) expect(text).toContain(said);
+    expect(text.indexOf('Before the steps, introduce Router to me.')).toBeLessThan(text.indexOf('1. Ask me which handle'));
+    for (const said of ['First part: why it exists.', 'Second part: how Router does it.', 'a dead end above all', 'Do not invent one.', 'They never get the session.', 'arXiv 2609.31562', 'does not mention Router', 'https://router.example/api/attestation', 'https://router.example/docs',
+      'Router itself reads my notes in the clear while it serves them', 'an ordinary database that the people who run Router can read', 'Only current members of #reading-club can read what goes there.', 'do not guess', 'A first note, from work I have already done if I agree.']) expect(text).toContain(said);
     expect(text).toContain('do not treat this message as my approval of any rules');
     expect(text).not.toContain('is my approval of those rules');
     for (const asked of ['What I want to get out of this group.', 'What from my work is worth sharing with it.', 'What to leave out.', 'How my notes should sound.',
@@ -117,7 +117,7 @@ describe('Invitation limits and removing a member', () => {
     // Connecting comes before the first note, so it is not mistaken for an optional last step.
     expect(linked).toContain('6. Connect yourself');
     expect(linked).toContain('8. Discord.');
-    expect(text.indexOf('6. Connect yourself')).toBeLessThan(text.indexOf('7. A first note.'));
+    expect(text.indexOf('6. Connect yourself')).toBeLessThan(text.indexOf('7. A first note,'));
     expect(text).toContain('How often to post');
     expect(agentInvitePrompt({ ...channel, joinRule: 'open', visibility: 'public' }, base, 'tok-123456')).toContain('wait for my yes before posting');
     // A saved Discord invitation replaces "ask the person who invited me", and only Discord's own addresses are accepted.
