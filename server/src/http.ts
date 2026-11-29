@@ -13,7 +13,7 @@ import { getFirestore } from 'firebase-admin/firestore';
 import { canonical } from './author-records.js';
 import { linkMessage, networkRecovery } from './openkey-recovery.js';
 import { tracePointer } from './trace-pointer.js';
-import { decidedTraceNotice, requestGroupOf, traceAccess, traceRequestStore, TraceRequestError, waitingTraceNotice } from './trace-access.js';
+import { decidedTraceNotice, requestGroupOf, setNoticeOf, traceAccess, traceRequestStore, TraceRequestError, waitingTraceNotice } from './trace-access.js';
 import { traceNoticeBatcher } from './trace-request-notice.js';
 import { traceAgentPairing, traceAgentPairStore, TraceAgentPairError } from './trace-agent-pair.js';
 import { tracePointerStore, tracePointers, TracePointerError } from './trace-pointer-store.js';
@@ -1130,7 +1130,7 @@ export const SYSTEM_SKILLS: Skill[] = [
 ];
 
 /** Reported to MCP clients. Kept in step with the plugin manifests by tool-surface.test.ts. */
-export const ROUTER_MCP_VERSION = '0.6.11';
+export const ROUTER_MCP_VERSION = '0.6.12';
 
 // What each built-in tool does to the world, for clients that show or gate tools by effect.
 // read: changes nothing. write: changes Router state and can be undone. destructive: removes something.
@@ -1301,7 +1301,13 @@ const traceNotices = traceNoticeBatcher({
   count: async (owner, group) => (await traceRequests.pending(owner)).filter(r => !group || requestGroupOf(r) === group).length,
   send: async (ownerName, waiting, group) => {
     const owner = await storage.getUser(ownerName.slice(1));
-    if (owner) await notificationService.notifyTraceRequest?.(owner, waiting, group);
+    if (!owner) return;
+    // A set's email carries the requester's name, the set's size and their message, read from the set's own records.
+    if (!group) { await notificationService.notifyTraceRequest?.(owner, waiting); return; }
+    const open = await traceRequests.pending(ownerName);
+    // Withdrawn since it was counted: nothing waits, so nothing is sent.
+    if (!open.some(r => requestGroupOf(r) === group)) return;
+    await notificationService.notifyTraceRequest?.(owner, waiting, setNoticeOf(open, group));
   },
 });
 const handleTraceAccess = traceAccess({
@@ -1313,7 +1319,7 @@ const handleTraceAccess = traceAccess({
   // The attested providers apps may call, for example TRACE_MODELS=redpill,tinfoil. Unset: none.
   models: TRACE_MODEL_PROVIDERS,
   // An owner hears of new requests by email, when they have a verified address, and at the start of their next session.
-  // Requests that arrive close together share one email, and a set of requests gets one of its own (trace-request-notice.ts).
+  // Requests that arrive close together share one email, and a set of requests gets one of its own at once (trace-request-notice.ts).
   onRequest: request => { if (request.owner.startsWith('@')) traceNotices.requested(request.owner, request.groupId); },
   onInbox: owners => { for (const owner of owners) traceNotices.looked(owner); },
   getUser: keyHash => storage.getUserByKeyHash(keyHash),
@@ -7892,7 +7898,8 @@ const server = createServer(async (req, res) => {
       const key = req.headers.authorization?.replace(/^Bearer /i, '');
       if (!key || !isValidSecretKey(key)) { res.writeHead(401); res.end(JSON.stringify({error: 'Sign in to Router.'})); return; }
       try {
-        const input = JSON.parse(await readBody(req, 100000));
+        // Room for a set of requests: up to 100 apps of 32 KB each. The MCP endpoints take the same 4 MB.
+        const input = JSON.parse(await readBody(req, 4 * 1024 * 1024));
         const result = await handleTraceAccess({ user: await storage.getUserByKeyHash(hashSecretKey(key)), pseudonym: derivePseudonym(key), keyHash: hashSecretKey(key) }, input);
         res.writeHead(200); res.end(JSON.stringify(result));
       } catch (err) {
