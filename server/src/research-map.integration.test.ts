@@ -49,6 +49,12 @@ async function write(client: Client, key: string, entry: string, fields: Record<
   } });
   if (result.isError) return { error: text(result), id: '', text: '', structured: {} as any };
   const receipt = (result.structuredContent as any).receipt;
+  if (receipt.notification_required) {
+    expect((await api(`/api/entries/${receipt.entry_id}/notice`, {
+      notice_id: receipt.notice_id, notice_sha256: receipt.notice_sha256,
+      evidence_kind: 'agent_reported', conversation_ref: 'synthetic-map-test:notice',
+    }, key)).ok).toBe(true);
+  }
   expect((await api(`/api/entries/${receipt.entry_id}/publish`, {}, key)).ok).toBe(true);
   return { error: '', id: receipt.entry_id as string, text: text(result), structured: result.structuredContent as any };
 }

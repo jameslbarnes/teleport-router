@@ -76,7 +76,7 @@ describe('asking Router', () => {
 
   it('gives nothing when the request fails or takes too long', async () => {
     expect(await currentVersion({ fetchImpl: async () => { throw new Error('network down'); } })).toBeNull();
-    expect(await currentVersion({ fetchImpl: null as any })).toBeNull();
+    expect(await currentVersion({ fetchImpl: null as any })).toBeNull(); // null, not undefined: undefined falls back to the real fetch and asks the live site
     const hang = (_url: string, init: any) => new Promise<Response>((_resolve, reject) => {
       init.signal.addEventListener('abort', () => reject(new Error('aborted')));
     });

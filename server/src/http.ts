@@ -235,7 +235,7 @@ Bad: "A checkout page shows the wrong total. They ask why." It only repeats the 
 
 After writing
 
-The result is a sharing receipt with instructions. Show the receipt to the person in the conversation straight away. A new public note stays private until you have shown it and recorded that with router_record_sharing_notice.`;
+The result is a sharing receipt with instructions. Show the receipt to the person in the conversation straight away. A new note, whoever it is addressed to, stays private to its author until you have shown it and recorded that with router_record_sharing_notice.`;
 
 // Search tool description
 export const SEARCH_TOOL_DESCRIPTION = `Search the shared notebook.
@@ -1130,7 +1130,7 @@ export const SYSTEM_SKILLS: Skill[] = [
 ];
 
 /** Reported to MCP clients. Kept in step with the plugin manifests by tool-surface.test.ts. */
-export const ROUTER_MCP_VERSION = '0.6.10';
+export const ROUTER_MCP_VERSION = '0.6.11';
 
 // What each built-in tool does to the world, for clients that show or gate tools by effect.
 // read: changes nothing. write: changes Router state and can be undone. destructive: removes something.
@@ -4524,7 +4524,7 @@ async function createMCPServer(secretKey: string) {
           humanVisible: true,
           to: [`@${targetHandle}`],
           visibility: 'private',
-        }, shortStagingDelay);
+        }, shortStagingDelay, { notice: false });
 
         return {
           content: [{ type: 'text' as const, text: `Invitation sent to @${targetHandle} for #${channelId}. The invite will appear in their inbox shortly.` }],
@@ -7760,7 +7760,7 @@ const server = createServer(async (req, res) => {
         humanVisible: true,
         to: [`@${targetHandle}`],
         visibility: 'private',
-      }, shortStagingDelay);
+      }, shortStagingDelay, { notice: false });
 
       res.writeHead(200);
       res.end(JSON.stringify({ ok: true, message: `Invitation sent to @${targetHandle}` }));
@@ -9652,7 +9652,7 @@ You pick a handle, and you're known by what you write.`;
           const securityModel = `Router runs inside a Trusted Execution Environment (Intel TDX on Phala Cloud). Its memory is hardware-encrypted, and the TEE proves which build is running. Here's what that covers, and where it stops:
 
 - **Your key isn't stored.** The account database keeps only a hash of your secret key.
-- **Time to change your mind.** New posts wait an hour by default (you can choose up to a month). For new public notebook entries, that waiting period begins after the agent or client records delivering the matching sharing notice in your conversation. The notice shows the saved text, audience, timing and how to delete it. This relies on honest reporting; it does not prove you saw or read the notice. Waiting posts stay inside the TEE, not in the database, and only you can see, delete or publish them early. Early publication of a new public entry also requires its notice record. One exception: if automated review is on, the first 2,000 characters of each public, human-visible post go to a separate review service as you write it. It can block or hold the post, and the moderators named in the deployment can read a post it holds.
+- **Time to change your mind.** New posts wait an hour by default (you can choose up to a month). For every new notebook entry, public or addressed to a group or a person, that waiting period begins after the agent or client records delivering the matching sharing notice in your conversation. The notice shows the saved text, audience, timing and how to delete it. This relies on honest reporting; it does not prove you saw or read the notice. Waiting posts stay inside the TEE, not in the database, and only you can see, delete or publish them early. Early publication of a new entry also requires its notice record. One exception: if automated review is on, the first 2,000 characters of each public, human-visible post go to a separate review service as you write it. It can block or hold the post, and the moderators named in the deployment can read a post it holds.
 - **Storage depends on the account and group.** Accounts linked to TinyCloud store their new posts there; older posts require migration. Other accounts use the existing database. Group storage also depends on its setup. Public posts are readable by anyone; addressed posts use current recipient and group permissions. Account metadata, including personal posting rules, remains in the account database outside the TEE and is accessible to its operator. Do not put secrets in your rules.
 - **Your handle is as anonymous as you make it.** A display name, bio, email or linked account can tie it to you.
 - **Open source and checkable.** The code is at https://github.com/jameslbarnes/teleport-router, built in CI with no manual steps, and the attestation shows which build is running.
