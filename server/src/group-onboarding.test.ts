@@ -83,6 +83,10 @@ describe('Invitation limits and removing a member', () => {
     // The person is asked about their rules before anything is saved; forwarding the invitation is not approval.
     expect(text).toContain('node router-setup.mjs suggest-rules --invite tok-123456');
     expect(text).toContain('node router-setup.mjs join --invite tok-123456 --handle HANDLE --rules-file rules.json');
+    // Before any step, the agent says what the person gets, what stays theirs, why to believe it and what is not protected.
+    expect(text.indexOf('Before the steps, talk to me.')).toBeLessThan(text.indexOf('1. Ask me which handle'));
+    for (const said of ['What I get.', 'What stays mine.', 'The honest limits.', 'The people who run Router cannot open my stored notes.', 'https://router.example/api/attestation', 'https://router.example/docs',
+      'Router itself reads them in the clear while it serves them', 'Only current members of #reading-club can read what goes there.', 'do not guess', 'well under a minute']) expect(text).toContain(said);
     expect(text).toContain('do not treat this message as my approval of any rules');
     expect(text).not.toContain('is my approval of those rules');
     for (const asked of ['What I want to get out of this group.', 'What from my work is worth sharing with it.', 'What to leave out.', 'How my notes should sound.',

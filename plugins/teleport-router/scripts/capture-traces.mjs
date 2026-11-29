@@ -85,7 +85,7 @@
 //   --days <n>               only session logs changed in the last n days (default 2)
 //   --state <file>           the index and upload record (default ~/.router/traces/state.json); the copies of
 //                            log lines go in a "copies" folder beside it
-//   --rules <file>           your rules (default ~/.router/traces/rules.json), for example
+//   --rules <file>           your rules (default: rules.json beside the --state file), for example
 //                            { "never_upload_tools": ["mcp__diary__"] }: once a session calls such a tool,
 //                            that post and later ones get a record that says "withheld" and holds nothing else.
 //                            The file must exist, with that list, before anything is uploaded; the list may be
