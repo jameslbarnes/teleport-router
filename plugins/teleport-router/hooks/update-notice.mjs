@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 // Claude Code hook, at session start: when Router is on a newer plugin version than the one installed here, print one
 // short paragraph saying so, which Claude Code adds to the session's context for the agent to pass on.
 //
