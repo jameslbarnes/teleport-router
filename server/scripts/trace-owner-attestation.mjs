@@ -5,7 +5,7 @@
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { runnerSpec, sandboxSpec } from '../../subhost/embed.mjs';
+import { nextRunners, runnerSpec, sandboxSpec } from '../../subhost/embed.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
@@ -13,6 +13,7 @@ export function loadAttestationDefaults(approvedFile) {
   return {
     runner: runnerSpec(ROOT),
     sandbox: sandboxSpec(ROOT),
+    next: nextRunners(ROOT),
     template: readFileSync(join(ROOT, 'docker-compose.template.yml'), 'utf8'),
     approved: JSON.parse(readFileSync(approvedFile || join(ROOT, 'subhost/approved.json'), 'utf8')),
   };

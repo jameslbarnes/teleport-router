@@ -5,10 +5,10 @@
 //
 //   node subhost/embed.mjs           update the template
 //   node subhost/embed.mjs --check   fail if the template is out of date
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { canonicalJson, codeHash, validateSpec } from './host.mjs';
+import { canonicalJson, codeHash, sha256Hex, validateSpec } from './host.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 export const NODE_IMAGE = 'docker.io/library/node:22-alpine@sha256:0e1754758c2df4cfa3e68d59e2e1b7374bb7fd9ea6328eaaacf15cc934af8202';
@@ -34,10 +34,34 @@ function runSpec(root, name) {
 export const runnerSpec = (root = ROOT) => runSpec(root, 'runner');
 export const sandboxSpec = (root = ROOT) => runSpec(root, 'sandbox');
 
-export function subhostBlock(root = ROOT) {
+/**
+ * The runner and sandbox the enclave is about to move to, which owners' tools accept beside the
+ * current ones (subhost/README.md, "Moving the runner to a newer image"). subhost/next-image.json
+ * names one image, {"image": "<name>@sha256:<digest>"}; the next runner and sandbox are today's with
+ * that image and nothing else changed, so a move can carry a new image and never a new setting.
+ * Returned with the compose template as it will read once they are current. Null when the file
+ * does not exist. The enclave never runs these: only the base files reach the compose file.
+ * Anything wrong with the file throws, so it stops the build (and `embed.mjs --check` in CI),
+ * never an owner's run.
+ */
+export function nextRunners(root = ROOT) {
+  if (!existsSync(join(root, NEXT_IMAGE))) return null;
+  const pin = JSON.parse(readText(root, NEXT_IMAGE));
+  if (!pin || typeof pin !== 'object' || Array.isArray(pin) || Object.keys(pin).join() !== 'image')
+    throw new Error(`${NEXT_IMAGE} must hold one field, "image", and nothing else`);
+  const runner = runnerSpec(root), sandbox = sandboxSpec(root);
+  if (!runner || !sandbox) throw new Error(`a next image needs a current runner and sandbox: remove ${NEXT_IMAGE}`);
+  if (pin.image === runner.image || pin.image === sandbox.image) throw new Error(`${NEXT_IMAGE} names the image already pinned: remove it once the move is done`);
+  const next = { runner: validateSpec({ ...runner, image: pin.image }), sandbox: validateSpec({ ...sandbox, image: pin.image }) };
+  return { ...next, template: withBlock(readText(root, 'docker-compose.template.yml'), subhostBlock(root, next)) };
+}
+const NEXT_IMAGE = 'subhost/next-image.json';
+
+/** The service as the compose file carries it. `runs` is for nextRunners: the template itself always gets the base pins. */
+export function subhostBlock(root = ROOT, runs = { runner: runnerSpec(root), sandbox: sandboxSpec(root) }) {
   const hostB64 = Buffer.from(readText(root, 'subhost/host.mjs'), 'utf8').toString('base64');
   const specB64 = Buffer.from(canonicalJson(probeSpec(root)), 'utf8').toString('base64');
-  const runner = runnerSpec(root), sandbox = sandboxSpec(root);
+  const { runner, sandbox } = runs;
   const runEnv = runner && sandbox ? [
     `      - SUBHOST_RUNNER_SPEC=${Buffer.from(canonicalJson(runner), 'utf8').toString('base64')}`,
     `      - SUBHOST_SANDBOX_SPEC=${Buffer.from(canonicalJson(sandbox), 'utf8').toString('base64')}`,
@@ -94,12 +118,16 @@ export function withBlock(templateText, block) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const file = join(ROOT, 'docker-compose.template.yml');
   const current = readFileSync(file, 'utf8');
-  const next = withBlock(current, subhostBlock());
+  const updated = withBlock(current, subhostBlock());
+  const next = nextRunners(); // A malformed next image fails here. It never changes the template.
+  // Step 3 of a runner move must write exactly the next template that step 2 printed here.
+  const hashes = `compose template sha256 ${sha256Hex(lf(updated))}${next ? `; next compose template sha256 ${sha256Hex(next.template)}` : ''}`;
   if (process.argv.includes('--check')) {
-    if (lf(next) !== lf(current)) { console.error('docker-compose.template.yml is out of date: run node subhost/embed.mjs'); process.exit(1); }
+    if (lf(updated) !== lf(current)) { console.error('docker-compose.template.yml is out of date: run node subhost/embed.mjs'); process.exit(1); }
     console.log(`subhost block is current; container code hash ${codeHash(probeSpec())}`);
   } else {
-    writeFileSync(file, next);
+    writeFileSync(file, updated);
     console.log(`updated docker-compose.template.yml; container code hash ${codeHash(probeSpec())}`);
   }
+  console.log(hashes);
 }

@@ -27,7 +27,7 @@ import { APP_RUNTIME, appHash } from '../dist/trace-app.js';
 import { checkModelDeclaration, describeModelUse, modelDeclarationHash } from '../dist/trace-model.js';
 import { readerDid } from '../dist/trace-access.js';
 import { traceRecordState } from './trace-owner-storage.mjs';
-import { verifyRunBundle } from '../../subhost/verify.mjs';
+import { verifyAcceptedRunBundle } from '../../subhost/verify.mjs';
 import { grantTraceRead, traceReadSession } from '../../browser/src/trace-permission.mjs';
 import { loadAttestationDefaults } from './trace-owner-attestation.mjs';
 import {
@@ -461,12 +461,13 @@ async function main() {
       } else {
         const defaults = loadAttestationDefaults(v['approved-file']);
         if (!defaults.runner || !defaults.sandbox) fail('This tool has no pinned runner and sandbox, so it cannot check a real run. Update it.');
-        const facts = verifyRunBundle(prepared.bundle, {
-          nonce, runHash: runHash(prepared.description), publicKey: prepared.public_key,
-          runnerSpec: defaults.runner, sandboxSpec: defaults.sandbox, template: defaults.template, approved: defaults.approved,
+        // Accepted: the pinned runner and sandbox, or the one pair this tool was built to accept next. Never a mix.
+        const facts = verifyAcceptedRunBundle(prepared.bundle, { nonce, runHash: runHash(prepared.description), publicKey: prepared.public_key, approved: defaults.approved }, {
+          current: { runnerSpec: defaults.runner, sandboxSpec: defaults.sandbox, template: defaults.template },
+          next: defaults.next && { runnerSpec: defaults.next.runner, sandboxSpec: defaults.next.sandbox, template: defaults.next.template },
         });
         say(`  ok  app ${facts.appId}; OS, compose file (Router ${facts.routerVersions.GIT_SHA}) and deploy manifest approved`);
-        say(`  ok  runner and sandbox match pinned specs (code hash ${facts.codeHash.slice(0, 16)}...)`);
+        say(`  ok  runner and sandbox match this tool's ${facts.pins} pinned specs (code hash ${facts.codeHash.slice(0, 16)}...)`);
         const res = await fetch('https://cloud-api.phala.network/api/v1/attestations/verify', { method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ hex: prepared.bundle.quote }), signal: AbortSignal.timeout(60_000) });
         const verdict = await res.json().catch(() => ({}));

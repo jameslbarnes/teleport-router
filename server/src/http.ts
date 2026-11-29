@@ -1130,7 +1130,7 @@ export const SYSTEM_SKILLS: Skill[] = [
 ];
 
 /** Reported to MCP clients. Kept in step with the plugin manifests by tool-surface.test.ts. */
-export const ROUTER_MCP_VERSION = '0.6.8';
+export const ROUTER_MCP_VERSION = '0.6.9';
 
 // What each built-in tool does to the world, for clients that show or gate tools by effect.
 // read: changes nothing. write: changes Router state and can be undone. destructive: removes something.
@@ -6012,6 +6012,14 @@ const server = createServer(async (req, res) => {
   }
 
   try {
+    // The current plugin version, so the plugin's session-start hook can say when it is behind. The same answer for
+    // everyone and nothing else in it; it may be cached unless the request carried a key.
+    if (req.method === 'GET' && url.pathname === '/api/plugin-version') {
+      if (!res.hasHeader('Cache-Control')) res.setHeader('Cache-Control', 'public, max-age=300');
+      res.writeHead(200);
+      res.end(JSON.stringify({ version: ROUTER_MCP_VERSION }));
+      return;
+    }
     if (req.method === 'GET' && url.pathname === '/api/posting-rules-guide') {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify({ coach: POSTING_RULES_COACH, installation: RULES_INSTALL_GUIDANCE }));

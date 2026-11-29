@@ -5,7 +5,7 @@ export const KEY_RECOVERY_MESSAGE = 'Router is read-only while its storage keys 
 const readPaths = new Set([
   '/', '/index.html', '/docs', '/docs.html', '/entry.html', '/router.css', '/favicon.svg', '/safe-html.js', '/sharing-notice.js',
   '/api/entries', '/api/search', '/api/conversations', '/api/posting-rules', '/api/posting-rules-guide',
-  '/api/channels', '/api/inbox',
+  '/api/channels', '/api/inbox', '/api/plugin-version',
 ]);
 
 export function recoveryAllowsRequest(method: string | undefined, path: string): boolean {
