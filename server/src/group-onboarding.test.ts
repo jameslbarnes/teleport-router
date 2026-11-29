@@ -85,8 +85,8 @@ describe('Invitation limits and removing a member', () => {
     expect(text).toContain('node router-setup.mjs join --invite tok-123456 --handle HANDLE --rules-file rules.json');
     // Before any step, the agent says what the person gets, what stays theirs, why to believe it and what is not protected.
     expect(text.indexOf('Before the steps, introduce Router to me.')).toBeLessThan(text.indexOf('1. Ask me which handle'));
-    for (const said of ['First part: why it exists.', 'Second part: how Router does it.', 'a dead end above all', 'Do not invent one.', 'They never get the session.', 'arXiv 2609.31562', 'does not mention Router', 'https://router.example/api/attestation', 'https://router.example/docs',
-      'Router itself reads my notes in the clear while it serves them', 'an ordinary database that the people who run Router can read', 'Only current members of #reading-club can read what goes there.', 'do not guess', 'A first note, from work I have already done if I agree.']) expect(text).toContain(said);
+    for (const said of ['First part: why it exists.', 'Second part: how Router does it.', 'a dead end above all', 'Do not invent one.', 'They never get the session.', 'arXiv 2609.31562', 'does not mention Router', 'Nothing runs until I approve it', 'https://router.example/api/attestation', 'https://router.example/docs',
+      'Router itself reads them in the clear to serve them', 'an ordinary database that the people who run Router can read', 'Only current members of #reading-club can read what goes there.', 'do not guess', 'A first note, from work I have already done if I agree.']) expect(text).toContain(said);
     expect(text).toContain('do not treat this message as my approval of any rules');
     expect(text).not.toContain('is my approval of those rules');
     for (const asked of ['What I want to get out of this group.', 'What from my work is worth sharing with it.', 'What to leave out.', 'How my notes should sound.',
