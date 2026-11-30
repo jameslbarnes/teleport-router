@@ -387,10 +387,11 @@ async function main() {
       ...(v['capture-state'] ? ['--state', v['capture-state']] : []),
       ...(v.rules ? ['--rules', v.rules] : []),
       ...(v['capture-projects'] || []).flatMap(dir => ['--projects', dir])];
-    const out = spawnSync(process.execPath, args, { encoding: 'utf8', timeout: 30 * 60_000, windowsHide: true, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, ROUTER_KEY: routerKey } });
+    const out = spawnSync(process.execPath, args, { encoding: 'utf8', timeout: 60 * 60_000, windowsHide: true, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, ROUTER_KEY: routerKey } });
     let summary = null;
     try { summary = JSON.parse(out.stdout); } catch { /* reported below */ }
-    const whole = summary ? null : ((out.stderr || '').trim().split('\n').slice(-3).join(' ') || `the capture script exited ${out.status}`);
+    const whole = summary ? null : out.error?.code === 'ETIMEDOUT' ? 'looking through this machine\'s session logs took over an hour and was stopped; nothing ran for this note'
+      : ((out.stderr || '').trim().split('\n').slice(-3).join(' ') || `the capture script exited ${out.status}`);
     return new Map(entryIds.map(id => {
       const item = summary?.traces?.find(t => t.entry === id);
       if (whole) return [id, whole];
@@ -760,6 +761,7 @@ async function main() {
     if (setPin !== v.pin) fail('This set is not the one with the pin given: a request in it changed, left or was decided since. Nothing ran. Show the set again.');
     if (!open.length) fail('No request of this set is open.');
     const outcomes = new Map(), todo = open.filter(m => !(m.state === 'answered' && reviewedHere(m)));
+    say(`Running ${todo.length} of the set's ${open.length} open ${open.length === 1 ? 'request' : 'requests'}. This can take several minutes, longer with many session logs to look through. If this command is cut off, run it again as it is: a request that has run is not run again.`);
     for (const m of open) if (!todo.includes(m)) outcomes.set(m.request_id, 'already run on this machine; its answer is waiting');
     // First, every trace not yet stored: one pass over this machine's session logs, so the notes with no log are known at the start.
     const notStored = [];
