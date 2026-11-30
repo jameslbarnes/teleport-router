@@ -241,8 +241,8 @@ describe('email for a set of requests', () => {
     expect(emails).toHaveLength(1);
     const [email] = emails;
     expect(email.subject).toBe('@asker sent you 3 requests on Router');
-    expect(email.html).toContain('<p>@asker asks to run small apps on the private traces behind 3 of your notes. Their message:</p>');
-    expect(email.html).toContain('Written by @asker, not by Router:');
+    expect(email.html).toContain('<p>@asker asks to run small apps on the private traces behind 3 of your notes. A summary from their side:</p>');
+    expect(email.html).toContain('Written by @asker&#39;s agent, not by Router:');
     expect(email.html).toContain('Hi &lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;quotes&quot; &#39;too&#39;<br>\n&lt;a href=&quot;javascript:alert(2)&quot;&gt;click&lt;/a&gt;<br>\n&lt;img src=x onerror=alert(3)&gt;');
     // Nothing the requester wrote arrives as markup.
     for (const live of ['<script', '<a href="javascript', '<img', 'onerror=alert(3)>']) expect(email.html).not.toContain(live);

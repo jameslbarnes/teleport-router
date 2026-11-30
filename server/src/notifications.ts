@@ -634,12 +634,12 @@ ${user.bio ? `For context, my bio: ${user.bio}` : ''}
     const how = ["You can read each app's code first, and you decide on each request on its own.", ...setChecksText(facts)].map(escapeHtml).join('</p>\n\n  <p>')
       + `</p>\n\n  <p>To hand this to your agent, paste:</p>\n\n  <p style="font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 14px; background: #f4f4f4; padding: 12px 16px; margin: 0 0 20px 0;">${escapeHtml(setAgentPrompt(facts))}`;
     return traceEmail(owner, unsubscribeToken,
-      `${who} asks to run small apps on the private traces behind ${set.size} of your notes. Their message:`,
+      `${who} asks to run small apps on the private traces behind ${set.size} of your notes. A summary from their side:`,
       how,
       // The link names the set by its ID, a hash that says nothing readable, so the page can open on that set.
       'Review the set', /^[a-f0-9]{64}$/.test(set.id) ? `?set=${set.id}` : '',
       // Inline styles, so emails without a set keep their head unchanged. The label sits outside the quoted text.
-      `<p style="font-size: 13px; color: #666; margin-bottom: 4px;">Written by ${who}, not by Router:</p>
+      `<p style="font-size: 13px; color: #666; margin-bottom: 4px;">Written by ${who}&#39;s agent, not by Router:</p>
   <blockquote style="border-left: 3px solid #7c5cbf; padding: 12px 16px; margin: 0 0 20px 0; background: #f9f7ff; white-space: normal;">${message}</blockquote>`);
   }
 
