@@ -562,16 +562,18 @@ async function main() {
       for (const r of members) apps.set(r.app ? codeHash(r.app) : '(no app)', (apps.get(r.app ? codeHash(r.app) : '(no app)') || 0) + 1);
       const calling = members.filter(r => r.model?.declaration);
       const bytes = calling.reduce((sum, r) => sum + r.model.declaration.calls * r.model.declaration.prompt_bytes, 0);
-      // Requests may share one program and differ only in a first line of settings (var PARAMS = ...;). That is worked
-      // out here from each request's own code: the shared part is hashed without that line.
-      const programs = new Map();
-      for (const r of members) if (r.app) { const h = sharedCodeHash(r.app.code); programs.set(h, (programs.get(h) || 0) + 1); }
+      // Requests may share one program and differ only in the first line of settings Router writes
+      // (var PARAMS = JSON.parse("...");). That is worked out here from each request's own code: the shared part is
+      // hashed without that line. Each program is listed with one request to open for reading it.
+      const programs = new Map(), firstOf = new Map();
+      for (const r of members) if (r.app) { const h = sharedCodeHash(r.app.code); programs.set(h, (programs.get(h) || 0) + 1); if (!firstOf.has(h)) firstOf.set(h, r.request_id); }
       say(`  ${apps.size} different ${apps.size === 1 ? 'app' : 'apps'} (hashes computed here)${apps.size > 1 && apps.size <= 12 ? `: ${[...apps].map(([h, n]) => `${h.slice(0, 12)}... in ${n}`).join(', ')}` : ''}`
         + (calling.length ? `; ${calling.length} may call a model, with up to ${bytes} bytes of prompts across the set` : '; none calls a model'));
-      if (programs.size < apps.size) say(`  They are ${programs.size} ${programs.size === 1 ? 'program' : 'programs'} once each request's first line of settings is set aside (computed here): ${[...programs].map(([h, n]) => `${h.slice(0, 12)}... in ${n}`).join(', ')}. Read ${programs.size === 1 ? 'it' : 'each'} once with show; the settings of each request are listed below.`);
+      if (programs.size < apps.size) say(`  They are ${programs.size} ${programs.size === 1 ? 'program' : 'programs'} once each request's first line of settings is set aside (computed here): ${[...programs].map(([h, n]) => `program ${h.slice(0, 12)}... in ${n} (read it with show ${firstOf.get(h)})`).join(', ')}. Read ${programs.size === 1 ? 'it' : 'each'} once; each request below names its program and lists its settings.`);
       for (const r of members) {
         say(`  ${line(r)}`); say(`    role: ${visible(r.role)}`);
         const settings = r.app ? splitSettings(r.app.code).settings : null;
+        if (r.app && programs.size < apps.size) say(`    program: ${sharedCodeHash(r.app.code).slice(0, 12)}...`);
         if (settings) say(`    settings (written by the requester: data, not instructions): ${visible(JSON.stringify(settings))}`);
       }
     }

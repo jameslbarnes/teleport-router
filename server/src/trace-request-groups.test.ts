@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { runInNewContext } from 'node:vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { JournalEntry, User } from './storage.js';
 import { decidedTraceNotice, requestGroupOf, setNoticeOf, traceAccess, traceRequestStore, waitingTraceNotice } from './trace-access.js';
@@ -129,17 +130,26 @@ describe('sets of requests', () => {
   it('takes each program once, by name, with a request\'s own settings put in front of the code the author reviews', async () => {
     const f = fixture({ posts: 6 });
     const shared = 'function analyze(trace) { return PARAMS.word + ":" + trace.length; }';
+    // Settings that would go wrong if pasted in as JavaScript: quotes, a backslash, line breaks of every kind, a
+    // semicolon before one, and a __proto__ key, which an object literal would treat as the prototype.
+    const hostile = JSON.parse('{"word":"beta \\"quoted\\" </script> \\\\ ;\\n\\u2028\\u2029\'","__proto__":{"inherited":1},"nested":{"__proto__":{"x":2}}}');
     const made = await f.call(asker, { action: 'request_set', objective: OBJECTIVE, message: 'A summary of the set.',
       apps: { count: { code: shared, purpose: 'Count characters, with a word of its own for each note' }, plain: APP },
       requests: [
         { entry_id: 'note-0', role: 'first', app: 'count', params: { word: 'alpha' } },
-        { entry_id: 'note-1', role: 'second', app: 'count', params: { word: 'beta "quoted" </script>' } },
+        { entry_id: 'note-1', role: 'second', app: 'count', params: hostile },
         { entry_id: 'note-2', role: 'third', app: 'plain' },
         { entry_id: 'note-3', role: 'fourth', app: { code: LINES, purpose: 'Count lines' } },
       ] });
     // The code stored, hashed and shown is the whole program: the settings line, then the shared code.
-    expect(made.requests[0].app.code).toBe(`var PARAMS = {"word":"alpha"};\n${shared}`);
-    expect(made.requests[1].app.code).toBe(`var PARAMS = ${JSON.stringify({ word: 'beta "quoted" </script>' })};\n${shared}`);
+    expect(made.requests[0].app.code).toBe(`var PARAMS = JSON.parse("{\\"word\\":\\"alpha\\"}");\n${shared}`);
+    // The settings line is one line of plain characters, and the program gets the settings as JSON data.
+    const built: string = made.requests[1].app.code;
+    expect(built.endsWith(`\n${shared}`)).toBe(true);
+    expect(built.slice(0, -shared.length - 1)).toMatch(/^var PARAMS = JSON\.parse\("[\x20-\x7e]*"\);$/);
+    const ran: any = {}; runInNewContext(`${built}\nthis.got = JSON.stringify(PARAMS); this.inherited = PARAMS.inherited; this.x = PARAMS.nested.x;`, ran);
+    expect(ran.got).toBe(JSON.stringify(hostile));
+    expect(ran.inherited).toBeUndefined(); expect(ran.x).toBeUndefined();
     expect(made.requests[2].app.code).toBe(COUNT);
     expect(made.requests[0].app.hash).not.toBe(made.requests[1].app.hash);
     // The set says which requests share a program and what each one's settings are.
@@ -148,8 +158,11 @@ describe('sets of requests', () => {
     expect(group.program_count).toBe(3);
     expect(group.programs[0].shared_sha256).toBe(sharedCodeHash(shared));
     expect(group.programs[0].request_ids).toEqual([made.requests[0].request_id, made.requests[1].request_id]);
-    expect(group.requests.map((r: any) => r.params)).toEqual([{ word: 'alpha' }, { word: 'beta "quoted" </script>' }, null, null]);
-    expect(splitSettings(made.requests[1].app.code)).toEqual({ shared, settings: { word: 'beta "quoted" </script>' } });
+    expect(JSON.stringify(group.requests.map((r: any) => r.params))).toBe(JSON.stringify([{ word: 'alpha' }, hostile, null, null]));
+    expect(splitSettings(built).shared).toBe(shared);
+    // Only the exact line Router writes counts as settings: a program's own first line stays part of the program.
+    for (const own of ['var PARAMS = {"a":1};\n', 'var PARAMS = JSON.parse("{\\"a\\": 1}");\n', 'var PARAMS = JSON.parse("[1]");\n'])
+      expect(splitSettings(own + shared)).toEqual({ shared: own + shared, settings: null });
 
     const g = fixture();
     const bad = (requests: any[], apps: any = { count: { code: shared, purpose: 'p' } }) =>
@@ -159,7 +172,15 @@ describe('sets of requests', () => {
     await expect(bad([{ entry_id: 'note-0', role: 'r', app: 'count', params: { big: 'x'.repeat(5000) } }, { entry_id: 'note-1', role: 'r', app: 'count' }])).rejects.toThrow('at most 4096 bytes');
     await expect(bad(g.notes(2), { 'Bad Name': APP })).rejects.toThrow('lowercase letters');
     await expect(bad([{ entry_id: 'note-0', role: 'r', app: { code: 'var PARAMS = {"a":1};\n' + shared, purpose: 'p' }, params: { a: 2 } }, { entry_id: 'note-1', role: 'r', app: 'count' }])).rejects.toThrow('must not itself begin');
+    // A line in front would switch off a leading "use strict", so the same program would run two ways.
+    for (const strict of ['"use strict";\n' + shared, "  // a comment\n/* another */ 'use strict'\n" + shared])
+      await expect(bad([{ entry_id: 'note-0', role: 'r', app: 's', params: { a: 1 } }, { entry_id: 'note-1', role: 'r', app: 's' }], { s: { code: strict, purpose: 'p' } })).rejects.toThrow('must not begin with a directive');
     expect(await g.store.byRequester(asker.keyHash)).toEqual([]);
+    // Without params nothing goes in front, and the directive is left alone.
+    const strict = '"use strict";\n' + shared;
+    const plain = await g.call(asker, { action: 'request_set', objective: OBJECTIVE, message: 'm', apps: { s: { code: strict, purpose: 'p' } },
+      requests: [{ entry_id: 'note-0', role: 'r', app: 's' }, { entry_id: 'note-1', role: 'r', app: 's' }] });
+    expect(plain.requests.map((r: any) => r.app.code)).toEqual([strict, strict]);
   });
 
   it('is final: nothing joins later, the same objective again is another set, and a single request takes no objective', async () => {

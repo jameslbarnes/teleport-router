@@ -45,7 +45,7 @@ export function traceAccessTool(providers: readonly AttestedProvider[]) {
       entry_id: { type: 'string' },
       role: { type: 'string', description: 'How this post serves the objective. One line, at most 280 characters.' },
       app: { description: 'The name of a program in apps, or {code, purpose} for a program only this request uses.' },
-      params: { type: 'object', description: 'Optional settings this request gives its program, at most 4 KB as JSON, for what differs from post to post (a question, a name to look for). The program reads them as the variable PARAMS: Router puts one line, var PARAMS = <this JSON>;, in front of the code, and that whole text is what the author reviews and the enclave runs.' },
+      params: { type: 'object', description: 'Optional settings this request gives its program, at most 4 KB as JSON, for what differs from post to post (a question, a name to look for). The program reads them as the variable PARAMS: Router puts one line that sets it in front of the code, and that whole text is what the author reviews and the enclave runs. A program used with params must not begin with "use strict" or a line setting PARAMS.' },
       ...(models ? { model } : {}),
     }, required: ['entry_id', 'role', 'app'] } },
     answer_public_key: { type: 'string', description: 'Optional: 0x02 or 0x03 followed by 64 hex digits. The answer is then sealed to this key, which Router cannot open; keep the private key. Without it, status returns the released answer as answer_text. In a set it applies to every request.' },

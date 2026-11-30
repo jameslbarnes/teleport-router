@@ -54,30 +54,51 @@ export function groupTextHash(objective: string, role: string): string {
 }
 
 /** A set names each program once. A request then uses a program as it is, or with settings of its own, and its code is
- *  that program with the settings in front as one first line, `var PARAMS = <JSON>;`. The whole code is what the author
+ *  that program with the settings in front as one first line, `var PARAMS = JSON.parse("<the JSON>");`. The whole code is what the author
  *  reviews, what is hashed and what the enclave runs, so nothing about the proof depends on this; it only lets a set be
  *  sent, and read, without repeating a program for every note. */
 export const SETTINGS_LIMITS = Object.freeze({ bytes: 4096, programs: 20 });
-const SETTINGS_LINE = /^var PARAMS = (.+);\n/;
+const SETTINGS_LINE = /^var PARAMS = JSON\.parse\((".*")\);\n/;
+const isSettings = (value: unknown): value is object => !!value && typeof value === 'object' && !Array.isArray(value);
 
-/** The program with this request's settings in front. Settings are a JSON object; JSON text is one line of valid JavaScript. */
+/** The settings line: the settings as JSON text, handed to JSON.parse as a string. They reach the program as data,
+ *  parsed as JSON is parsed (so a key such as __proto__ is an ordinary key), and the line is one line of plain
+ *  JavaScript whatever the settings hold: JSON.stringify escapes quotes, backslashes and line breaks, and the two
+ *  line separators it leaves alone are escaped here. */
+const settingsLine = (settings: object) =>
+  `var PARAMS = JSON.parse(${JSON.stringify(JSON.stringify(settings)).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')});\n`;
+
+/** True when the code's first statement is a string, such as "use strict": a line put in front would switch it off. */
+function beginsWithDirective(code: string): boolean {
+  let i = 0;
+  for (;;) {
+    while (i < code.length && /\s/.test(code[i])) i++;
+    if (code.startsWith('//', i)) { const end = code.indexOf('\n', i); if (end < 0) return false; i = end + 1; }
+    else if (code.startsWith('/*', i)) { const end = code.indexOf('*/', i + 2); if (end < 0) return false; i = end + 2; }
+    else return code[i] === '"' || code[i] === "'";
+  }
+}
+
+/** The program with this request's settings in front, read there as PARAMS. */
 export function withSettings(code: string, settings: unknown): string {
   if (settings === undefined || settings === null) return code;
-  if (typeof settings !== 'object' || Array.isArray(settings)) throw new RequestGroupError('params must be a JSON object: the settings this request gives its program, read there as PARAMS.');
+  if (!isSettings(settings)) throw new RequestGroupError('params must be a JSON object: the settings this request gives its program, read there as PARAMS.');
   let text: string;
   try { text = JSON.stringify(settings); } catch { throw new RequestGroupError('params must be plain JSON.'); }
   if (Buffer.byteLength(text, 'utf8') > SETTINGS_LIMITS.bytes) throw new RequestGroupError(`params must be at most ${SETTINGS_LIMITS.bytes} bytes as JSON.`);
-  if (SETTINGS_LINE.test(code)) throw new RequestGroupError('A program used with params must not itself begin with a line "var PARAMS = ...;".');
-  return `var PARAMS = ${text};\n${code}`;
+  if (/^var PARAMS\b/.test(code)) throw new RequestGroupError('A program used with params must not itself begin with a line "var PARAMS = ...;".');
+  if (beginsWithDirective(code)) throw new RequestGroupError('A program used with params must not begin with a directive such as "use strict": the settings line goes in front and would switch it off. Put the directive inside the function.');
+  return settingsLine(settings) + code;
 }
 
-/** A request's code as its shared part and its settings: what it has in common with others, and its own first line. */
+/** A request's code as its shared part and its settings: what it has in common with others, and its own first line.
+ *  Only the exact line Router writes counts as settings; any other first line is part of the program. */
 export function splitSettings(code: string): { shared: string; settings: unknown | null } {
   const line = SETTINGS_LINE.exec(code);
   if (!line) return { shared: code, settings: null };
   try {
-    const settings = JSON.parse(line[1]);
-    return settings && typeof settings === 'object' && !Array.isArray(settings) ? { shared: code.slice(line[0].length), settings } : { shared: code, settings: null };
+    const settings = JSON.parse(JSON.parse(line[1]));
+    return isSettings(settings) && settingsLine(settings) === line[0] ? { shared: code.slice(line[0].length), settings } : { shared: code, settings: null };
   } catch { return { shared: code, settings: null }; }
 }
 export const sharedCodeHash = (code: string) => createHash('sha256').update(splitSettings(code).shared, 'utf8').digest('hex');
