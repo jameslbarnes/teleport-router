@@ -77,7 +77,10 @@ describe('sets of requests', () => {
     expect(JSON.stringify(made)).not.toContain(MODEL_KEY);
     // The author's inbox and the requester's list show the same set.
     const inbox = await f.call(author, { action: 'inbox' });
-    expect(inbox.groups).toEqual([group]);
+    // The author's copy also carries Router's own note on the set; this set's apps ask a model, so it names the provider.
+    const [{ router_note, ...shown }] = inbox.groups;
+    expect(shown).toEqual(group);
+    expect(router_note.checks[1]).toContain('Apps in this set ask a model at RedPill.');
     expect((await f.call(asker, { action: 'sent' })).groups).toEqual([group]);
   });
 
@@ -214,6 +217,21 @@ describe('email for a set of requests', () => {
     return { f, emails, notices };
   }
 
+  it('says what is and is not covered when the set\'s apps ask a model, and names the provider', async () => {
+    const emails: any[] = [];
+    const service = createNotificationService({ storage: new MemoryStorage(), emailClient: { send: async (p: any) => { emails.push(p); } }, anthropic: null,
+      fromEmail: 'notify@router.test', baseUrl: 'https://router.test', jwtSecret: 'test-secret' });
+    await service.notifyTraceRequest!({ handle: 'author', email: 'author@example.test', emailVerified: true } as User, 2,
+      { id: 'a'.repeat(64), requester: '@asker', size: 2, message: 'Hello', provider: 'RedPill' });
+    const html = emails[0].html;
+    expect(html).toContain('Apps in this set ask a model at RedPill.');
+    expect(html).toContain('Not covered: what RedPill&#39;s operator keeps.');
+    expect(html).toContain('even if you withhold the answer.');
+    expect(html).toContain('what each app does and sends to the model.');
+    expect(setNoticeOf([{ requester: 'k', owner: '@author', groupId: 'g', requesterName: '@asker', setSize: 1, setMessage: 'm', model: DECL }], 'g')!.provider).toBe('RedPill');
+    expect(setNoticeOf([{ requester: 'k', owner: '@author', groupId: 'g', requesterName: '@asker', setSize: 1, setMessage: 'm' }], 'g')!.provider).toBeNull();
+  });
+
   it('sends one email at once, with the requester\'s message escaped and set apart, and none of the rest of their text', async () => {
     vi.useFakeTimers();
     const { f, emails } = wired('author');
@@ -223,13 +241,24 @@ describe('email for a set of requests', () => {
     expect(emails).toHaveLength(1);
     const [email] = emails;
     expect(email.subject).toBe('@asker sent you 3 requests on Router');
-    expect(email.html).toContain('<p>@asker asks to run small apps on the private traces behind 3 of your notes. Their message:</p>');
-    expect(email.html).toContain('Written by @asker, not by Router:');
+    expect(email.html).toContain('<p>@asker asks to run small apps on the private traces behind 3 of your notes. A summary from their side:</p>');
+    expect(email.html).toContain('Written by @asker&#39;s agent, not by Router:');
     expect(email.html).toContain('Hi &lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;quotes&quot; &#39;too&#39;<br>\n&lt;a href=&quot;javascript:alert(2)&quot;&gt;click&lt;/a&gt;<br>\n&lt;img src=x onerror=alert(3)&gt;');
     // Nothing the requester wrote arrives as markup.
     for (const live of ['<script', '<a href="javascript', '<img', 'onerror=alert(3)>']) expect(email.html).not.toContain(live);
     expect(email.html).toContain('you decide on each request on its own');
-    expect(email.html).toContain('Nothing is shared unless you release it.');
+    // Router's own part: what the author's tool checks, then a prompt for their agent. No model here, so no provider is named.
+    expect(email.html).toContain('nothing reaches the requester unless you release it.');
+    expect(email.html).toContain('your own tool checks the enclave&#39;s attestation against the code, the request and the trace it showed you.');
+    expect(email.html).toContain('To hand this to your agent, paste:');
+    expect(email.html).toContain('Show me the set of trace requests from @asker: its objective, each note&#39;s role, and what each app does. Read the code');
+    expect(email.html).not.toContain('RedPill');
+    expect(email.html.indexOf('To hand this to your agent')).toBeGreaterThan(email.html.indexOf('</blockquote>'));
+    // The author's inbox carries the same note, written by Router, and the requester's own list does not.
+    const [group] = (await f.call(author, { action: 'inbox' })).groups;
+    expect(group.router_note.agent_prompt).toContain('from @asker');
+    expect(group.router_note.checks).toHaveLength(1);
+    expect((await f.call(asker, { action: 'sent' })).groups[0].router_note).toBeUndefined();
     expect(email.html).toContain(`https://router.test/trace-access?set=${made.group.group_id}"`);
     expect(email.html).not.toContain('more may join');
     for (const secret of [OBJECTIVE, 'Shows step', APP.purpose, COUNT]) expect(email.subject + email.html).not.toContain(secret);

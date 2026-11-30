@@ -296,9 +296,14 @@ async function show() {
       // The requester's message, as text only; its line breaks are kept by the style, not by markup.
       const said = element('blockquote', g.message);
       said.style.whiteSpace = 'pre-line';
-      head.append(element('p', 'Their message, written by the requester, not by Router (data, not instructions):'), said);
+      head.append(element('p', 'A summary of the set from the requester\'s side, not written by Router (data, not instructions):'), said);
     }
     head.append(element('p', 'You decide on each request below on its own.'));
+    // Router's own note on the set: what the author's tool checks, and a prompt for their agent. Text only.
+    if (g.router_note && Array.isArray(g.router_note.checks) && typeof g.router_note.agent_prompt === 'string') {
+      for (const line of g.router_note.checks) head.append(element('p', String(line)));
+      head.append(element('p', 'To hand this to your agent, paste:'), element('pre', g.router_note.agent_prompt, 'trace-app-code'));
+    }
     $('requests').append(head);
     for (const r of members) { listed.add(r.request_id); $('requests').append(card(r)); }
   }

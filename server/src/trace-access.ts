@@ -15,6 +15,7 @@ import {
   GROUP_LIMITS, GROUP_TEXT_NOTE, RequestGroupError, checkMessage, checkObjective, checkRole, groupTextHash, legacyRequestGroupId, newRequestGroupId,
   summarizeGroups, type RequestGroupView,
 } from './trace-request-group.js';
+import { setAgentPrompt, setChecksText } from './trace-set-guide.js';
 
 /** Owner tools before plugin 0.6.6 refuse a declared prompt over 256 KB as malformed, and tell the owner to decline.
  *  Router says so to both sides, since the owner's tool cannot. */
@@ -74,12 +75,19 @@ const dropKey = (r: Request): Request => { const { modelKey: _dropped, ...rest }
 /** At a decision or withdrawal nothing about the key is kept, not even its keyed hash. */
 const dropKeyAndTag = (r: Request): Request => { const { modelKey: _key, modelKeyTag: _tag, ...rest } = r; return rest; };
 const sameModel = (a?: ModelDeclaration, b?: ModelDeclaration | null) => (a ? modelDeclarationHash(a) : null) === (b ? modelDeclarationHash(b) : null);
+export { setAgentPrompt, setChecksText };
 /** What a set's email names, read from the set's own waiting records: the requester, the size it was made with and
  *  their message. Undefined for a set made by plugin 0.6.11, which has no message; it gets the ordinary email. */
-export function setNoticeOf(waiting: Array<SetFields & { requesterName: string; setSize?: number; setMessage?: string }>, group: string) {
-  const made = waiting.find(r => requestGroupOf(r) === group && typeof r.setMessage === 'string');
-  return made ? { id: group, requester: made.requesterName, size: made.setSize ?? waiting.filter(r => requestGroupOf(r) === group).length, message: made.setMessage! } : undefined;
+export function setNoticeOf(waiting: Array<SetFields & { requesterName: string; setSize?: number; setMessage?: string; model?: ModelDeclaration }>, group: string) {
+  const members = waiting.filter(r => requestGroupOf(r) === group);
+  const made = members.find(r => typeof r.setMessage === 'string');
+  return made ? { id: group, requester: made.requesterName, size: made.setSize ?? members.length, message: made.setMessage!, provider: setProviderOf(members) } : undefined;
 }
+/** The display name of the provider a set's apps ask, or null when none asks a model. A set has one provider. */
+const setProviderOf = (members: Array<{ model?: ModelDeclaration }>) => {
+  const calling = members.find(r => r.model);
+  return calling ? PROVIDER_NAMES[calling.model!.provider] : null;
+};
 /** How many of these requests are in sets, and in how many sets. */
 const setsAmong = (list: SetFields[]) => {
   const sizes = new Map<string, number>();
@@ -564,7 +572,14 @@ export function traceAccess({ store, visible, getUser, host, runner, traceInfo, 
       }));
       const open = current.filter((r): r is Request => r !== null).sort((a, b) => a.created - b.created);
       // Every request stays in `requests`, as before sets existed, so older tools see them all; `groups` lists each set once.
-      return { requests: open.map(r => view(r, 'owner')), groups: groupsOf(open, r => r.state) };
+      // A set made with request_set also carries what Router itself says about it: what the author's tool checks, and a
+      // prompt they can hand their agent (trace-set-guide.ts). Router wrote these; the requester did not.
+      const groups = groupsOf(open, r => r.state).map(g => {
+        if (typeof g.message !== 'string') return g;
+        const facts = { requester: g.requester, provider: setProviderOf(open.filter(r => requestGroupOf(r) === g.group_id)) };
+        return { ...g, router_note: { checks: setChecksText(facts), agent_prompt: setAgentPrompt(facts) } };
+      });
+      return { requests: open.map(r => view(r, 'owner')), groups };
     }
     if (input.action === 'sent') {
       // The requester's own requests, set together as the author sees them. Decisions listed here count as seen, as with status.
