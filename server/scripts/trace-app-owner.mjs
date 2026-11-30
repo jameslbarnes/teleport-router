@@ -365,18 +365,22 @@ async function main() {
     let result = capture([], 5);
     const days = postAgeDays(entryId);
     if (!result.ok && NOT_INDEXED.test(result.why) && days !== null) {
-      say(`  This note is not linked to a session on this machine yet. Looking through session logs from the last ${days} days...`);
+      say(`  This note is not linked to a session on this machine yet. Looking through session logs from the last ${days} days, for Router's receipt and then for the write that carried its text...`);
       result = capture(['--days', String(days)], 15);
       if (!result.ok && NOT_INDEXED.test(result.why))
-        fail(`No session log for this note is on this machine. It was posted about ${days - 2} days ago: the log was most likely deleted since (Claude Code removes session logs after cleanupPeriodDays, 30 days unless changed), or the note was written on another machine or outside a coding session. Nothing was uploaded or run. If the log is on another machine, run this there; if you have the log file, link it with capture-traces.mjs --bind ${entryId} --log <file>; otherwise decline this request.`);
+        fail(`No session on this machine could be matched to this note, by Router's receipt or by the write that carried its text. It was posted about ${days - 2} days ago. Its session log may have been deleted (Claude Code removes session logs after cleanupPeriodDays, 30 days unless changed), or the note was written on another machine or outside a coding session. Nothing was uploaded or run. If the log is on another machine, run this there; if you know which session led to the note, link it with capture-traces.mjs --bind ${entryId} --log <file> --from-line <N> --to-line <M>; otherwise decline this request.`);
     }
     if (result.ok) {
       say(result.summary.uploaded ? `  ok  uploaded${result.item?.from_copy ? ' from this machine\'s copy of the session log' : ''}${result.item?.withheld ? ' (withheld by your rules: the record says so and holds nothing else)' : ''}`
         : '  ok  it was uploaded before');
+      if (result.summary.uploaded && result.item?.found_by) say(foundByText(result.item));
       return;
     }
     fail(`Could not upload the trace from this machine: ${visible(result.why)}\nNothing ran.`);
   }
+
+  /** How the capture script found a note's session when no receipt named the note: by the Router write that carried it. */
+  const foundByText = t => `      No session holds Router's receipt for this note (it may have been written through another Router connection), so its session was found by the write that ${t.found_by === 'id' ? 'Router\'s answer to which names this note' : 'carried its text'}: ${visible(String(t.log))}, lines ${visible(String(t.lines))}, written with ${visible(String(t.tool))}. If the answer shows that is not the session that led to the note, withhold the answer.`;
 
   /** Uploads the traces of several notes in one pass over this machine's session logs, back to the oldest note's day.
    *  Returns, for each note, null when its trace was uploaded (or was before) and otherwise why it was not. */
@@ -392,6 +396,7 @@ async function main() {
     try { summary = JSON.parse(out.stdout); } catch { /* reported below */ }
     const whole = summary ? null : out.error?.code === 'ETIMEDOUT' ? 'looking through this machine\'s session logs took over an hour and was stopped; nothing ran for this note'
       : ((out.stderr || '').trim().split('\n').slice(-3).join(' ') || `the capture script exited ${out.status}`);
+    for (const t of summary?.traces || []) if (t.uploaded && t.found_by) say(`  note ${t.entry}:\n${foundByText(t)}`);
     return new Map(entryIds.map(id => {
       const item = summary?.traces?.find(t => t.entry === id);
       if (whole) return [id, whole];
@@ -399,7 +404,7 @@ async function main() {
       return [id, null];
     }));
   }
-  const NO_SESSION = 'no session log for this note is on this machine';
+  const NO_SESSION = 'no session on this machine matched this note, by Router\'s receipt or by the write that carried its text';
 
   async function doRelease(r, traceKey) {
     let reviewed;
@@ -807,7 +812,7 @@ async function main() {
     for (const m of open) say(`  ${m.request_id}  note ${m.entry_id}  ${visible(outcomes.get(m.request_id))}`);
     const ran = [...outcomes.values()].filter(o => o.startsWith('ran:') || o.startsWith('already run')).length;
     const without = [...outcomes.values()].filter(o => o === NO_SESSION).length;
-    say(`\n${ran} of ${open.length} have an answer waiting, seen only by you so far.${without ? ` ${without} have no session log on this machine (logs are often deleted after 30 days).` : ''}`);
+    say(`\n${ran} of ${open.length} have an answer waiting, seen only by you so far.${without ? ` ${without} matched no session on this machine: their logs may have been deleted (often after 30 days), or the notes were written on another machine.` : ''}`);
     say(`To hold one answer back first: withhold <request>.  To send every waiting answer: release-set ${requestId}`);
     say(`To decline everything in the set that is still open after that: decline-set ${requestId}`);
     return;
