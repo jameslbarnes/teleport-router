@@ -328,26 +328,48 @@ async function main() {
     if (res?.status === 404 && body?.error === 'Not found') return false;
     fail(`Could not tell whether this note's trace is already in your storage (${res ? visible(String(body?.error || 'HTTP ' + res.status)) : 'Router did not answer'}). Approving might upload it for the first time; stopping here.`);
   }
+  /** What the capture script says when it knows no session for a post. */
+  const NOT_INDEXED = /No session log on this machine is indexed for that post/;
+  /** How far back to look for a post's session: a post's ID starts with its time in base 36. Two days more than its
+   *  age, since a log is found by when it last changed; null when the ID does not read as a time in the last five years. */
+  const postAgeDays = entryId => {
+    const at = parseInt(String(entryId).split('-')[0], 36), age = (Date.now() - at) / 86_400_000;
+    return Number.isFinite(age) && age >= 0 && age < 5 * 365 ? Math.ceil(age) + 2 : null;
+  };
+
   function uploadFromThisMachine(entryId, ownerPublicKey, agentPublicKey) {
-    const args = [CAPTURE, '--router', v.router, '--owner-public-key', ownerPublicKey, '--upload', entryId,
-      ...(agentPublicKey ? ['--agent-public-key', agentPublicKey] : []),
-      ...(v['capture-state'] ? ['--state', v['capture-state']] : []),
-      ...(v.rules ? ['--rules', v.rules] : []),
-      ...(v['capture-projects'] || []).flatMap(dir => ['--projects', dir])];
-    const out = spawnSync(process.execPath, args, {
-      encoding: 'utf8', timeout: 5 * 60_000, windowsHide: true,
-      env: { ...process.env, ROUTER_KEY: routerKey },
-    });
-    let summary = null;
-    try { summary = JSON.parse(out.stdout); } catch { /* reported below */ }
-    if (summary && (summary.uploaded === 1 || summary.already_uploaded === 1) && !summary.failed) {
-      const item = summary.traces?.find(t => t.entry === entryId);
-      say(summary.uploaded ? `  ok  uploaded${item?.from_copy ? ' from this machine\'s copy of the session log' : ''}${item?.withheld ? ' (withheld by your rules: the record says so and holds nothing else)' : ''}`
+    const capture = (extra, minutes) => {
+      const args = [CAPTURE, '--router', v.router, '--owner-public-key', ownerPublicKey, '--upload', entryId, ...extra,
+        ...(agentPublicKey ? ['--agent-public-key', agentPublicKey] : []),
+        ...(v['capture-state'] ? ['--state', v['capture-state']] : []),
+        ...(v.rules ? ['--rules', v.rules] : []),
+        ...(v['capture-projects'] || []).flatMap(dir => ['--projects', dir])];
+      const out = spawnSync(process.execPath, args, {
+        encoding: 'utf8', timeout: minutes * 60_000, windowsHide: true,
+        env: { ...process.env, ROUTER_KEY: routerKey },
+      });
+      let summary = null;
+      try { summary = JSON.parse(out.stdout); } catch { /* reported below */ }
+      const item = summary?.traces?.find(t => t.entry === entryId);
+      return { ok: !!summary && (summary.uploaded === 1 || summary.already_uploaded === 1) && !summary.failed, summary, item,
+        why: item?.error || (out.stderr || '').trim().split('\n').slice(-3).join(' ') || `the capture script exited ${out.status}` };
+    };
+    // The capture script looks at session logs changed in the last two days. A post older than that which was never
+    // linked to its session is looked for once more, back to the day it was posted.
+    let result = capture([], 5);
+    const days = postAgeDays(entryId);
+    if (!result.ok && NOT_INDEXED.test(result.why) && days !== null) {
+      say(`  This note is not linked to a session on this machine yet. Looking through session logs from the last ${days} days...`);
+      result = capture(['--days', String(days)], 15);
+      if (!result.ok && NOT_INDEXED.test(result.why))
+        fail(`No session log for this note is on this machine. It was posted about ${days - 2} days ago: the log was most likely deleted since (Claude Code removes session logs after cleanupPeriodDays, 30 days unless changed), or the note was written on another machine or outside a coding session. Nothing was uploaded or run. If the log is on another machine, run this there; if you have the log file, link it with capture-traces.mjs --bind ${entryId} --log <file>; otherwise decline this request.`);
+    }
+    if (result.ok) {
+      say(result.summary.uploaded ? `  ok  uploaded${result.item?.from_copy ? ' from this machine\'s copy of the session log' : ''}${result.item?.withheld ? ' (withheld by your rules: the record says so and holds nothing else)' : ''}`
         : '  ok  it was uploaded before');
       return;
     }
-    const why = summary?.traces?.find(t => t.entry === entryId)?.error || (out.stderr || '').trim().split('\n').slice(-3).join(' ') || `the capture script exited ${out.status}`;
-    fail(`Could not upload the trace from this machine: ${visible(why)}\nNothing ran.`);
+    fail(`Could not upload the trace from this machine: ${visible(result.why)}\nNothing ran.`);
   }
 
   async function doRelease(r, traceKey) {
