@@ -103,6 +103,32 @@ export function splitSettings(code: string): { shared: string; settings: unknown
 }
 export const sharedCodeHash = (code: string) => createHash('sha256').update(splitSettings(code).shared, 'utf8').digest('hex');
 
+/** A listing of requests as an agent's tool call receives it (request_set's reply, sent, inbox). An agent reads every
+ *  character of a reply, so a set's code is not repeated for each of its requests: each of the set's programs is given
+ *  once under the set (`groups[].programs[].code`, the code without a settings line), each request keeps its hash and
+ *  its settings, and `status` returns any one request's whole code. Requests outside a set are left as they are.
+ *  The owner's tool and the review page read the web API, which this does not touch. */
+export const CODE_ONCE_NOTE = 'Not repeated for each request of a set. The set\'s programs are given once under groups (programs[].code); a request\'s settings are its params there; status with its request_id returns its whole code.';
+export function listingForAgent<T>(result: T): T {
+  const listing = result as { requests?: any[]; groups?: any[] };
+  if (!listing || !Array.isArray(listing.requests)) return result;
+  const codes = new Map<string, string>();
+  for (const r of listing.requests) if (typeof r?.group_id === 'string' && typeof r.app?.code === 'string') codes.set(r.request_id, r.app.code);
+  if (!codes.size) return result;
+  const requests = listing.requests.map(r => {
+    if (!codes.has(r.request_id)) return r;
+    const { code: _code, ...app } = r.app;
+    return { ...r, app: { ...app, code_note: CODE_ONCE_NOTE } };
+  });
+  const once = (g: any) => ({ ...g, programs: (Array.isArray(g.programs) ? g.programs : []).map((p: any) => {
+    const from = (p.request_ids as string[]).find(id => codes.has(id));
+    return from === undefined ? p : { ...p, code: splitSettings(codes.get(from)!).shared };
+  }) });
+  // sent and inbox list their sets under groups; request_set's reply has the one set it made under group.
+  const sets = listing as { groups?: any[]; group?: any };
+  return { ...listing, requests, ...(Array.isArray(sets.groups) ? { groups: sets.groups.map(once) } : {}), ...(sets.group ? { group: once(sets.group) } : {}) } as T;
+}
+
 /** One request as a set lists it. */
 export interface GroupMember {
   request_id: string; entry_id: string; role: string; state: string; app_hash: string | null;

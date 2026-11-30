@@ -3,7 +3,7 @@ import { runInNewContext } from 'node:vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { JournalEntry, User } from './storage.js';
 import { decidedTraceNotice, requestGroupOf, setNoticeOf, traceAccess, traceRequestStore, waitingTraceNotice } from './trace-access.js';
-import { GROUP_LIMITS, GROUP_TEXT_NOTE, checkMessage, checkObjective, checkRole, groupTextHash, legacyRequestGroupId, sharedCodeHash, splitSettings } from './trace-request-group.js';
+import { GROUP_LIMITS, GROUP_TEXT_NOTE, checkMessage, checkObjective, checkRole, groupTextHash, legacyRequestGroupId, listingForAgent, sharedCodeHash, splitSettings } from './trace-request-group.js';
 import { traceNoticeBatcher } from './trace-request-notice.js';
 import { answerCustody } from './trace-run.js';
 import { modelKeyVault, type ModelDeclaration } from './trace-model.js';
@@ -160,6 +160,15 @@ describe('sets of requests', () => {
     expect(group.programs[0].request_ids).toEqual([made.requests[0].request_id, made.requests[1].request_id]);
     expect(JSON.stringify(group.requests.map((r: any) => r.params))).toBe(JSON.stringify([{ word: 'alpha' }, hostile, null, null]));
     expect(splitSettings(built).shared).toBe(shared);
+    // What an agent's tool call receives: each program once under the set, no code repeated on the set's requests.
+    for (const listing of [listingForAgent(made), listingForAgent(await f.call(author, { action: 'inbox' })), listingForAgent(await f.call(asker, { action: 'sent' }))] as any[]) {
+      const set = listing.group ?? listing.groups[0];
+      expect(set.programs.map((p: any) => p.code)).toEqual([shared, COUNT, LINES]);
+      expect(listing.requests.every((r: any) => r.app.code === undefined && r.app.hash && r.app.code_note)).toBe(true);
+      expect(JSON.stringify(listing).split(JSON.stringify(shared).slice(1, -1)).length - 1).toBe(1);
+    }
+    const single = { requests: [{ request_id: 'x', app: { code: COUNT, hash: 'h' } }] };
+    expect(listingForAgent(single)).toBe(single);
     // Only the exact line Router writes counts as settings: a program's own first line stays part of the program.
     for (const own of ['var PARAMS = {"a":1};\n', 'var PARAMS = JSON.parse("{\\"a\\": 1}");\n', 'var PARAMS = JSON.parse("[1]");\n'])
       expect(splitSettings(own + shared)).toEqual({ shared: own + shared, settings: null });

@@ -21,6 +21,7 @@ import { githubPublicRepoCheck, type TraceLink } from './trace-links.js';
 import { answerCustody, simulatedRunnerClient, subhostRunnerClient, tinyCloudTraceSource, traceRunner, workerExecutor } from './trace-run.js';
 import { modelKeyVault } from './trace-model.js';
 import { enabledTraceModels, traceAccessTool } from './trace-access-tool.js';
+import { listingForAgent } from './trace-request-group.js';
 /** The attested model providers trace apps may call (TRACE_MODELS). None unless set; the tool says nothing of models then. */
 const TRACE_MODEL_PROVIDERS = enabledTraceModels();
 import { createServer } from 'http';
@@ -2867,7 +2868,9 @@ async function createMCPServer(secretKey: string) {
           const result = traceAgentPair.poll({ user, keyHash }, args || {});
           return { content: [{ type: 'text' as const, text: JSON.stringify(result) }], structuredContent: result };
         }
-        const result = await handleTraceAccess({ user, pseudonym, keyHash }, args || {});
+        const full = await handleTraceAccess({ user, pseudonym, keyHash }, args || {});
+        // A listing gives a set's programs once instead of repeating the code for every request.
+        const result = ['request_set', 'sent', 'inbox'].includes(args?.action as string) ? listingForAgent(full) : full;
         return { content: [{ type: 'text' as const, text: JSON.stringify(result) }], structuredContent: result };
       } catch (err) {
         const message = err instanceof TraceRequestError || err instanceof TraceAgentPairError ? err.message : 'Trace request unavailable.';
