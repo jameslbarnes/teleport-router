@@ -8,7 +8,7 @@ import { MODEL_LIMITS } from './trace-model.js';
  *  Changed on Nov 29, 2026 for sets of requests (objective, role and the sent action), and again the same day when
  *  a set became final, made at once with request_set and a message to the author, and once more when that
  *  message became the agent's own summary of the set. */
-const MASTER_TOOL_SHA256 = '02f04f147bea685d0a17f294295365588358671dcfcf6355a1b058e5f11f5dbb';
+const MASTER_TOOL_SHA256 = '43a9d3f9dc1a5f1a6df4ad8cd2702956fb5b55573e5e1adfd30822b856a81cd5';
 const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
 
 describe('router_trace_access as agents read it', () => {

@@ -224,7 +224,16 @@ function modelUse(r) {
   for (const line of lines) box.append(element('p', line));
   return box;
 }
-function card(r) {
+// In a set, a program several requests share is shown once above them. Such a request's card then names the program,
+// gives the request's own settings, and keeps its whole code one click away.
+function codeOf(r, shared) {
+  if (!shared) return [element('pre', r.app.code, 'trace-app-code')];
+  const whole = element('details');
+  whole.append(element('summary', 'This request\'s whole code'), element('pre', r.app.code, 'trace-app-code'));
+  return [element('p', `Its program is shown once above (program ${shared.hash.slice(0, 12)}…). `
+    + (shared.params ? 'Its own settings, written by the requester and put in front of the program as one line: ' + JSON.stringify(shared.params) : 'It has no settings of its own.')), whole];
+}
+function card(r, shared) {
   const panel = element('article', '', 'r-perm');
   const link = element('a', 'Read the note'); link.href = '/e/' + encodeURIComponent(r.entry_id);
   const revision = { request_id: r.request_id, revision: r.revision };
@@ -237,7 +246,7 @@ function card(r) {
       ...(typeof r.role === 'string' ? [element('p', 'This note\'s role in its set of requests (written by the requester, like the purpose): ' + r.role)] : []),
       element('p', 'The app gets the trace and returns a short answer. It runs in an attested enclave with no network, files or keys of its own; if it declared a model, the runner sends its prompts to that model, as described below. You read its answer before deciding whether the requester gets it. The requester never gets the trace itself.'),
       modelUse(r),
-      element('pre', r.app.code, 'trace-app-code'),
+      ...codeOf(r, shared),
       element('p', 'Code hash ' + r.app.hash),
       element('p', r.state === 'answered' ? 'It has run. Ask your agent (or open your owner tool) to read and release or withhold its answer.' : 'Ask your agent to review and run it for you, or run it with your owner tool.'));
   }
@@ -304,8 +313,19 @@ async function show() {
       for (const line of g.router_note.checks) head.append(element('p', String(line)));
       head.append(element('p', 'To hand this to your agent, paste:'), element('pre', g.router_note.agent_prompt, 'trace-app-code'));
     }
+    // Programs that several of these requests share, each shown once. A request with settings has them as its first
+    // line, which Router's summary reports as params; the program is the code after that line.
+    const sharedOf = new Map();
+    for (const program of Array.isArray(g.programs) ? g.programs : []) {
+      const using = members.filter(r => r.app && program.request_ids.includes(r.request_id));
+      if (using.length < 2) continue;
+      const paramsOf = r => (g.requests || []).find(q => q.request_id === r.request_id)?.params ?? null;
+      const first = using[0], code = paramsOf(first) ? first.app.code.slice(first.app.code.indexOf('\n') + 1) : first.app.code;
+      head.append(element('h3', `Program ${program.shared_sha256.slice(0, 12)}…, used by ${using.length} of these requests`), element('pre', code, 'trace-app-code'));
+      for (const r of using) sharedOf.set(r.request_id, { hash: program.shared_sha256, params: paramsOf(r) });
+    }
     $('requests').append(head);
-    for (const r of members) { listed.add(r.request_id); $('requests').append(card(r)); }
+    for (const r of members) { listed.add(r.request_id); $('requests').append(card(r, sharedOf.get(r.request_id))); }
   }
   for (const r of list) if (!listed.has(r.request_id)) $('requests').append(card(r));
   status('Review each app before running it.');

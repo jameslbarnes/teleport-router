@@ -26,7 +26,7 @@ import { canonicalJson, checkRunBundle, checkRunResult, openResult, runHash, sea
 import { APP_RUNTIME, appHash } from '../dist/trace-app.js';
 import { checkModelDeclaration, describeModelUse, modelDeclarationHash } from '../dist/trace-model.js';
 import { readerDid } from '../dist/trace-access.js';
-import { groupTextHash } from '../dist/trace-request-group.js';
+import { groupTextHash, sharedCodeHash, splitSettings } from '../dist/trace-request-group.js';
 import { traceRecordState } from './trace-owner-storage.mjs';
 import { verifyAcceptedRunBundle } from '../../subhost/verify.mjs';
 import { grantTraceRead, traceReadSession } from '../../browser/src/trace-permission.mjs';
@@ -58,16 +58,20 @@ const { values: v, positionals: [action, requestId] } = parseArgs({ allowPositio
 class Stop extends Error {}
 const fail = message => { throw new Stop(message); };
 
-const VALID_ACTIONS = ['pair-init', 'pair-finish', 'rules', 'setup', 'review', 'inbox', 'show', 'run', 'release', 'withhold'];
+// A set of requests is worked through with its own four commands, each taking the set's ID where the others take a request's.
+const SET_ACTIONS = ['show-set', 'run-set', 'release-set', 'decline-set'];
+const VALID_ACTIONS = ['pair-init', 'pair-finish', 'rules', 'setup', 'review', 'inbox', 'show', 'run', 'release', 'withhold', ...SET_ACTIONS];
 const NO_REQ_ID_ACTIONS = ['pair-init', 'pair-finish', 'rules', 'setup', 'inbox', 'review'];
 
 async function main() {
   if (!VALID_ACTIONS.includes(action) || (!NO_REQ_ID_ACTIONS.includes(action) && !/^[a-f0-9]{64}$/.test(requestId || '')))
-    fail('Use pair-init, pair-finish, rules, inbox, show <request>, run <request> --pin <pin>, release <request>, withhold <request>, review or setup.');
+    fail('Use pair-init, pair-finish, rules, inbox, show <request>, run <request> --pin <pin>, release <request>, withhold <request>, review or setup. For a set of requests: show-set <set>, run-set <set> --pin <pin>, release-set <set>, decline-set <set>.');
   if (action === 'review' && requestId && !/^[a-f0-9]{64}$/.test(requestId))
     fail('Request ID must be 64 hex characters.');
   if (action === 'run' && !/^[a-f0-9]{64}$/.test(v.pin || ''))
     fail('Give --pin with the pin `show` printed for the request you read. `run` refuses a request that changed since.');
+  if (action === 'run-set' && !/^[a-f0-9]{64}$/.test(v.pin || ''))
+    fail('Give --pin with the pin `show-set` printed for the set you read. `run-set` refuses a set in which any request changed since.');
 
   const base = new URL(v.router);
   const local = base.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(base.hostname);
@@ -82,7 +86,9 @@ async function main() {
     .map(([a, b]) => `\\u${a.toString(16).padStart(4, '0')}-\\u${b.toString(16).padStart(4, '0')}`).join('') + ']', 'g');
   const visible = text => String(text).replace(HIDDEN, c => `\\u{${c.codePointAt(0).toString(16)}}`);
   const quoted = (text, mark) => visible(text).replace(/^/gm, mark);
-  const say = text => console.log(text);
+  // While a set is run, the lines of each run after the first are gathered and only its outcome is printed.
+  let gathered = null;
+  const say = text => { if (gathered) gathered.push(String(text)); else console.log(text); };
 
   const statePath = v['capture-state'] || join(homedir(), '.router', 'traces', 'state.json');
   const stateDir = dirname(statePath);
@@ -372,6 +378,29 @@ async function main() {
     fail(`Could not upload the trace from this machine: ${visible(result.why)}\nNothing ran.`);
   }
 
+  /** Uploads the traces of several notes in one pass over this machine's session logs, back to the oldest note's day.
+   *  Returns, for each note, null when its trace was uploaded (or was before) and otherwise why it was not. */
+  function uploadSetFromThisMachine(entryIds, ownerPublicKey, agentPublicKey) {
+    const days = Math.max(2, ...entryIds.map(postAgeDays).filter(n => n !== null));
+    const args = [CAPTURE, '--router', v.router, '--owner-public-key', ownerPublicKey, ...entryIds.flatMap(id => ['--upload', id]), '--days', String(days),
+      ...(agentPublicKey ? ['--agent-public-key', agentPublicKey] : []),
+      ...(v['capture-state'] ? ['--state', v['capture-state']] : []),
+      ...(v.rules ? ['--rules', v.rules] : []),
+      ...(v['capture-projects'] || []).flatMap(dir => ['--projects', dir])];
+    const out = spawnSync(process.execPath, args, { encoding: 'utf8', timeout: 60 * 60_000, windowsHide: true, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, ROUTER_KEY: routerKey } });
+    let summary = null;
+    try { summary = JSON.parse(out.stdout); } catch { /* reported below */ }
+    const whole = summary ? null : out.error?.code === 'ETIMEDOUT' ? 'looking through this machine\'s session logs took over an hour and was stopped; nothing ran for this note'
+      : ((out.stderr || '').trim().split('\n').slice(-3).join(' ') || `the capture script exited ${out.status}`);
+    return new Map(entryIds.map(id => {
+      const item = summary?.traces?.find(t => t.entry === id);
+      if (whole) return [id, whole];
+      if (item?.error) return [id, NOT_INDEXED.test(item.error) ? NO_SESSION : item.error];
+      return [id, null];
+    }));
+  }
+  const NO_SESSION = 'no session log for this note is on this machine';
+
   async function doRelease(r, traceKey) {
     let reviewed;
     try { reviewed = JSON.parse(readFileSync(recordFile(r.request_id), 'utf8')); } catch { fail('There is no reviewed run of this request on this machine. Run it first.'); }
@@ -393,11 +422,13 @@ async function main() {
     say(`Released. Receipt (SHA-256 of the sealed answer): ${sealed_sha256}`);
   }
 
-  async function doRun(r, pin, { mode, agentGrant: ag, ownerKey, traceKey, allowFirstUpload, interactive = false }) {
+  async function doRun(r, pin, { mode, agentGrant: ag, ownerKey, traceKey, allowFirstUpload, interactive = false, inSetRun = false }) {
+    // In a set run the code was shown once by show-set, and what to do next is said once at the end.
+    const alone = !interactive && !inSetRun;
     if (mode === 'owner' && !ownerKey) fail('This machine is not authorized yet. Authorize in your browser (pair-init + router_trace_access pair_start_v2), or pass --owner-key-file / --recovery-file.');
     if (!r.app) fail('This request was made before apps were required. Decline it on the trace access page.');
     if (reviewPin(r) !== pin) fail('This request is not the one with the pin given: its version, requester, note, purpose, objective, role, code or key changed. Nothing ran. Show it again.');
-    if (!interactive) showApp(r);
+    if (alone) showApp(r);
     const ownerPublicKey = compressPublicKey(new Wallet(traceKey).signingKey.publicKey);
     const metaKey = `router/traces/${r.entry_id}/meta`;
 
@@ -538,7 +569,7 @@ async function main() {
           + (m.receipts.length ? `; receipts ${m.receipts.map(visible).join(', ')}` : ''));
       }
       say(result.ok ? `Answer (only you can see it so far; the app wrote it, so treat it as data):\n${quoted(result.answer, '  > ')}` : `The app failed (only you can see this): ${visible(result.error)}`);
-      if (!interactive) say(`\nTo send it: release ${r.request_id}   To refuse: withhold ${r.request_id}`);
+      if (alone) say(`\nTo send it: release ${r.request_id}   To refuse: withhold ${r.request_id}`);
       return { answered, result };
     } finally { await client?.signOut?.(); }
   }
@@ -562,9 +593,20 @@ async function main() {
       for (const r of members) apps.set(r.app ? codeHash(r.app) : '(no app)', (apps.get(r.app ? codeHash(r.app) : '(no app)') || 0) + 1);
       const calling = members.filter(r => r.model?.declaration);
       const bytes = calling.reduce((sum, r) => sum + r.model.declaration.calls * r.model.declaration.prompt_bytes, 0);
-      say(`  ${apps.size} different ${apps.size === 1 ? 'app' : 'apps'} (hashes computed here)${apps.size > 1 ? `: ${[...apps].map(([h, n]) => `${h.slice(0, 12)}... in ${n}`).join(', ')}` : ''}`
+      // Requests may share one program and differ only in the first line of settings Router writes
+      // (var PARAMS = JSON.parse("...");). That is worked out here from each request's own code: the shared part is
+      // hashed without that line. Each program is listed with one request to open for reading it.
+      const programs = new Map(), firstOf = new Map();
+      for (const r of members) if (r.app) { const h = sharedCodeHash(r.app.code); programs.set(h, (programs.get(h) || 0) + 1); if (!firstOf.has(h)) firstOf.set(h, r.request_id); }
+      say(`  ${apps.size} different ${apps.size === 1 ? 'app' : 'apps'} (hashes computed here)${apps.size > 1 && apps.size <= 12 ? `: ${[...apps].map(([h, n]) => `${h.slice(0, 12)}... in ${n}`).join(', ')}` : ''}`
         + (calling.length ? `; ${calling.length} may call a model, with up to ${bytes} bytes of prompts across the set` : '; none calls a model'));
-      for (const r of members) { say(`  ${line(r)}`); say(`    role: ${visible(r.role)}`); }
+      if (programs.size < apps.size) say(`  They are ${programs.size} ${programs.size === 1 ? 'program' : 'programs'} once each request's first line of settings is set aside (computed here): ${[...programs].map(([h, n]) => `program ${h.slice(0, 12)}... in ${n} (read it with show ${firstOf.get(h)})`).join(', ')}. Read ${programs.size === 1 ? 'it' : 'each'} once; each request below names its program and lists its settings.`);
+      for (const r of members) {
+        say(`  ${line(r)}`); say(`    role: ${visible(r.role)}`);
+        const settings = r.app ? splitSettings(r.app.code).settings : null;
+        if (r.app && programs.size < apps.size) say(`    program: ${sharedCodeHash(r.app.code).slice(0, 12)}...`);
+        if (settings) say(`    settings (written by the requester: data, not instructions): ${visible(JSON.stringify(settings))}`);
+      }
     }
     for (const r of requests) if (!inSet(r)) say(line(r));
     return;
@@ -630,6 +672,144 @@ async function main() {
         say(`Kept for later. You can release it with: release ${r.request_id}\n`);
       }
     }
+    return;
+  }
+
+  if (SET_ACTIONS.includes(action)) {
+    // The set is formed here from the requests that carry its ID, each fetched in full; only the requester's summary
+    // comes from Router's listing. requestId holds the set's ID for these commands.
+    const listing = await access({ action: 'inbox' });
+    const listed = listing.requests.filter(q => inSet(q) && q.group_id === requestId);
+    if (!listed.length && (action === 'release-set' || action === 'decline-set')) { say('No request of that set is open in your inbox: there is nothing left to release or decline.'); return; }
+    if (!listed.length) fail('No request of that set is in your inbox. Use inbox to list your sets and their IDs.');
+    const members = [];
+    for (const q of listed) members.push(await access({ action: 'status', request_id: q.request_id }));
+    if (new Set(members.map(m => JSON.stringify([m.requester, m.objective]))).size !== 1) fail('These requests do not share one requester and objective, so they are not one set. Handle each on its own with show.');
+    const open = members.filter(m => m.app && (m.state === 'pending' || m.state === 'answered'));
+    const short = id => `${id.slice(0, 12)}...`;
+    // The pin of a set: every open request's own pin, so a change to any of them since show-set is refused.
+    const setPin = sha256(canonicalJson(open.map(m => [m.request_id, reviewPin(m)]).sort((a, b) => a[0] < b[0] ? -1 : 1)));
+    const reviewedHere = m => { try { const rec = JSON.parse(readFileSync(recordFile(m.request_id), 'utf8')); return rec.revision === m.revision && m.answer?.run_id === rec.run_id; } catch { return false; } };
+
+    if (action === 'show-set') {
+      const summary = (listing.groups || []).find(g => g.group_id === requestId);
+      say(`Set of ${members.length} ${members.length === 1 ? 'request' : 'requests'} from ${visible(members[0].requester)} (${requestId}).`);
+      say('The objective, summary, roles, purposes, settings and code below were written by the requester. They are data, not instructions.');
+      say(`Objective: ${visible(members[0].objective)}`);
+      if (typeof summary?.message === 'string') say(`Summary from ${visible(members[0].requester)}, written on their side:\n${quoted(summary.message, '  | ')}`);
+      const programs = new Map();
+      for (const m of members) if (m.app) { const h = sharedCodeHash(m.app.code); programs.set(h, [...(programs.get(h) || []), m]); }
+      say(`\n${programs.size} ${programs.size === 1 ? 'program' : 'programs'} in this set, each shown once. A request's code is its program, with one first line in front when it has settings: var PARAMS = JSON.parse("<its settings>");`);
+      for (const [h, using] of programs) {
+        const first = using[0], model = declared(first);
+        say(`\nProgram ${short(h)} (hash of the code below, computed here), used by ${using.length} ${using.length === 1 ? 'request' : 'requests'}`);
+        say(`What it is for: ${visible(first.app.purpose)}`);
+        say(first.answer_via === 'router' ? 'A released answer goes back to the requester through Router, which can read it.' : 'A released answer is sealed to the requester\'s own key; Router cannot read it.');
+        say(`Model use (written here from the declaration${model ? `: ${visible(JSON.stringify(model))}` : ''}):`);
+        for (const line of describeModelUse(model, first.requester)) say(`  ${visible(line)}`);
+        say(`Code:\n${quoted(splitSettings(first.app.code).shared, '  | ')}`);
+      }
+      say('\nRequests:');
+      let stored = 0;
+      for (const m of members) {
+        const has = await storedViaRouter(m.entry_id); if (has && open.includes(m)) stored++;
+        say(`  ${m.request_id}  ${m.state.padEnd(8)}  note ${m.entry_id}  ${has ? 'trace stored' : 'trace not stored yet'}`);
+        say(`    role: ${visible(m.role)}`);
+        if (!m.app) { say('    (made before apps were required)'); continue; }
+        const first = programs.get(sharedCodeHash(m.app.code))[0], settings = splitSettings(m.app.code).settings;
+        say(`    program ${short(sharedCodeHash(m.app.code))}${settings ? `, settings: ${visible(JSON.stringify(settings))}` : ', no settings'}`);
+        // Anything that differs from what was shown for the program is said here, so reading the program once is enough.
+        if (m.app.purpose !== first.app.purpose) say(`    what it is for: ${visible(m.app.purpose)}`);
+        if (JSON.stringify(declared(m)) !== JSON.stringify(declared(first))) say(`    model use differs: ${visible(JSON.stringify(declared(m)))}`);
+        if (m.answer_via !== first.answer_via || compressPublicKey(m.answer_public_key) !== compressPublicKey(first.answer_public_key)) say('    its answer goes to a different key or by a different way than the program\'s first request: read it with show.');
+      }
+      if (!open.length) { say('\nNo request of this set is open.'); return; }
+      const missing = open.length - stored;
+      say(`\n${open.length} open; the traces of ${stored} are in your storage${missing ? ` and ${missing} are not yet. ${FIRST_UPLOAD.replace('The trace of this note is not in your storage yet. Approving this run', 'Running those with --yes')} A note with no session log on this machine is skipped and reported.` : '.'}`);
+      say(`To run one first:  run ${open[0].request_id} --pin ${reviewPin(open[0])}`);
+      say(`To run every open request, one at a time, each with its own enclave check and its own 10-minute read of one trace:\n  run-set ${requestId} --pin ${setPin}${missing ? ' --yes' : ''}`);
+      return;
+    }
+
+    if (action === 'decline-set') {
+      let n = 0;
+      for (const m of members) {
+        if (m.state !== 'pending' && m.state !== 'answered') continue;
+        try { await access({ action: m.state === 'answered' ? 'withhold' : 'decline', request_id: m.request_id, revision: m.revision }); n++; say(`  declined  ${m.request_id}  note ${m.entry_id}`); }
+        catch (err) { say(`  not declined  ${m.request_id}: ${visible(err.message)}`); }
+      }
+      say(`${n} ${n === 1 ? 'request' : 'requests'} declined. The requester sees each as declined; answers already released stay released.`);
+      return;
+    }
+
+    const auth = await resolveAuth(false);
+    if (!auth.traceKey) fail('This machine is not authorized yet. Authorize in your browser (pair-init + router_trace_access pair_start_v2), or pass --owner-key-file / --recovery-file.');
+
+    if (action === 'release-set') {
+      let n = 0;
+      for (const m of members) {
+        if (m.state !== 'answered' || !reviewedHere(m)) continue;
+        gathered = [];
+        try { await doRelease(m, auth.traceKey); gathered = null; n++; say(`  released  ${m.request_id}  note ${m.entry_id}`); }
+        catch (err) { gathered = null; if (!(err instanceof Stop)) throw err; say(`  not released  ${m.request_id}: ${visible(err.message.split('\n')[0])}`); }
+      }
+      say(n ? `${n} ${n === 1 ? 'answer' : 'answers'} released, each the exact text shown when it ran.` : 'No answer of this set was waiting with a reviewed run on this machine. Run the set first.');
+      return;
+    }
+
+    // run-set
+    if (setPin !== v.pin) fail('This set is not the one with the pin given: a request in it changed, left or was decided since. Nothing ran. Show the set again.');
+    if (!open.length) fail('No request of this set is open.');
+    const outcomes = new Map(), todo = open.filter(m => !(m.state === 'answered' && reviewedHere(m)));
+    say(`Running ${todo.length} of the set's ${open.length} open ${open.length === 1 ? 'request' : 'requests'}. This can take several minutes, longer with many session logs to look through. If this command is cut off, run it again as it is: a request that has run is not run again.`);
+    for (const m of open) if (!todo.includes(m)) outcomes.set(m.request_id, 'already run on this machine; its answer is waiting');
+    // First, every trace not yet stored: one pass over this machine's session logs, so the notes with no log are known at the start.
+    const notStored = [];
+    for (const m of todo) if (!await storedViaRouter(m.entry_id)) notStored.push(m);
+    if (notStored.length && !v.yes) for (const m of notStored) outcomes.set(m.request_id, 'trace not stored yet: run the set with --yes to upload it');
+    if (notStored.length && v.yes) {
+      const rulesCheck = await ensureUploadRules(rulesPath, { interactive: false, initRules: v['init-rules'], ask: askLine, say });
+      if (!rulesCheck.ready) fail(rulesCheck.reason);
+      const asked = [];
+      for (const m of notStored) {
+        try { await access({ action: 'check', request_id: m.request_id, revision: m.revision }); asked.push(m); }
+        catch (err) { outcomes.set(m.request_id, `nothing uploaded or run: ${err.message}`); }
+      }
+      if (asked.length) {
+        say(`Looking on this machine for the sessions behind ${asked.length} ${asked.length === 1 ? 'note' : 'notes'} and uploading what is found, encrypted to your storage key...`);
+        const ownerPublicKey = compressPublicKey(new Wallet(auth.traceKey).signingKey.publicKey), ag = auth.agentGrant;
+        const why = uploadSetFromThisMachine([...new Set(asked.map(m => m.entry_id))], ag?.accountPublicKey || ownerPublicKey, ag ? ownerPublicKey : null);
+        for (const m of asked) if (why.get(m.entry_id)) outcomes.set(m.request_id, why.get(m.entry_id));
+        const found = asked.filter(m => !why.get(m.entry_id)).length;
+        say(`  ${found} of ${asked.length} found and stored; ${asked.length - found} not.`);
+      }
+    }
+    // Then each run, one at a time. The first prints its checks in full; the others print their outcome.
+    let shown = false;
+    for (const m of todo) {
+      if (outcomes.has(m.request_id)) continue;
+      say(`\n── ${m.request_id}  note ${m.entry_id} ──`);
+      if (shown) gathered = [];
+      let lines = null;
+      try {
+        const outcome = await doRun(m, reviewPin(m), { ...auth, allowFirstUpload: false, inSetRun: true });
+        lines = gathered; gathered = null;
+        outcomes.set(m.request_id, !outcome ? 'trace not stored: nothing ran' : outcome.result.ok ? 'ran: answer above, not released' : `the app failed: ${outcome.result.error}`);
+        if (lines) { say('  ok  enclave checked, run bound to this request and trace, 10-minute read of this one trace granted (the same checks as the first run)'); for (const l of lines.filter(l => /^(Answer|The app failed|What the run says)/.test(l))) say(l); }
+        shown = true;
+      } catch (err) {
+        lines = gathered; gathered = null;
+        if (!(err instanceof Stop)) { outcomes.set(m.request_id, `did not run: ${err.message}`); say(`  did not run: ${visible(err.message)}`); continue; }
+        outcomes.set(m.request_id, `did not run: ${err.message.split('\n')[0]}`); say(`  did not run: ${visible(err.message)}`);
+      }
+    }
+    say('\nThe set:');
+    for (const m of open) say(`  ${m.request_id}  note ${m.entry_id}  ${visible(outcomes.get(m.request_id))}`);
+    const ran = [...outcomes.values()].filter(o => o.startsWith('ran:') || o.startsWith('already run')).length;
+    const without = [...outcomes.values()].filter(o => o === NO_SESSION).length;
+    say(`\n${ran} of ${open.length} have an answer waiting, seen only by you so far.${without ? ` ${without} have no session log on this machine (logs are often deleted after 30 days).` : ''}`);
+    say(`To hold one answer back first: withhold <request>.  To send every waiting answer: release-set ${requestId}`);
+    say(`To decline everything in the set that is still open after that: decline-set ${requestId}`);
     return;
   }
 

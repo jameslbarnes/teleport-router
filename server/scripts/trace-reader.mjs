@@ -7,6 +7,8 @@
 //
 // Requests to one author that serve one goal go together as a set, sent once and final: request-set --set <file.json>,
 // where the file holds {objective, message, requests: [{entry_id, role, app: {code, purpose}, model?}, ...]}.
+// A program several requests share goes once in apps, {name: {code, purpose, model?}}; a request then gives app as
+// that name, and params for what differs (the program reads them as PARAMS).
 // --reader-key-file and --model-key-file apply to every request in it; the file itself holds no key.
 import { readFile, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
@@ -82,9 +84,10 @@ async function main() {
   if (isSet) {
     try { set = JSON.parse(await readFile(v.set, 'utf8')); } catch { throw Error(`${v.set} must hold the set as JSON: {objective, message, requests}.`); }
     if (!set || typeof set !== 'object' || Array.isArray(set)) throw Error(`${v.set} must hold one JSON object: {objective, message, requests}.`);
-    for (const field of Object.keys(set)) if (!['objective','message','requests'].includes(field))
+    for (const field of Object.keys(set)) if (!['objective','message','apps','requests'].includes(field))
       throw Error(`${v.set} has a field this tool does not send: ${field}. Keys go in --reader-key-file and --model-key-file, never in the file.`);
-    const declares = Array.isArray(set.requests) && set.requests.some(item => item?.model);
+    const shared = set.apps && typeof set.apps === 'object' ? set.apps : {};
+    const declares = Array.isArray(set.requests) && set.requests.some(item => item?.model || (typeof item?.app === 'string' && shared[item.app]?.model));
     if (declares !== !!v['model-key-file']) throw Error(declares ? 'Apps in this set ask a model: give --model-key-file <file with your key at the provider>.' : '--model-key-file goes only with a set whose apps declare a model.');
   }
   const modelKey = v['model-key-file'] ? (await readFile(v['model-key-file'], 'utf8')).trim() : undefined;
@@ -93,7 +96,7 @@ async function main() {
   const base = new URL(v.router);
   if (base.protocol !== 'https:' && !(base.protocol === 'http:' && ['localhost','127.0.0.1'].includes(base.hostname))) throw Error('Use an HTTPS Router.');
   const answerKey = privateKey ? {answer_public_key:new Wallet(privateKey).signingKey.compressedPublicKey} : {};
-  const body = isSet ? {action:'request_set', objective:set.objective, message:set.message, requests:set.requests, ...answerKey, ...(modelKey ? {model_key:modelKey} : {})}
+  const body = isSet ? {action:'request_set', objective:set.objective, message:set.message, ...(set.apps ? {apps:set.apps} : {}), requests:set.requests, ...answerKey, ...(modelKey ? {model_key:modelKey} : {})}
     : action === 'request'
     ? {action, entry_id:id, app:{code:await readFile(v.app,'utf8'), purpose:v.purpose}, ...answerKey, ...(model ? {model, model_key:modelKey} : {})}
     : {action:'status', request_id:id};

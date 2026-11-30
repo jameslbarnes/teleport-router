@@ -26,5 +26,6 @@ export function setAgentPrompt({ requester, provider }: SetGuideFacts): string {
   return `Update the Router plugin to its latest version. Show me the set of trace requests from ${requester}: its objective, each note's role, and what each app does`
     + `${provider ? ' and sends to the model' : ''}. Read the code and say what an answer could reveal. `
     + 'Run one request, show me the attestation result and the answer, then wait for me before releasing anything or running more. '
+    + 'When I say so, run the rest of the set in one go with the owner tool\'s run-set, show me every answer, and release only what I approve. '
     + 'The owner tool finds the session behind an older note by itself when I approve a run; if it says no session log is on this machine, tell me which notes that is true for instead of trying another way.';
 }

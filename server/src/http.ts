@@ -21,6 +21,7 @@ import { githubPublicRepoCheck, type TraceLink } from './trace-links.js';
 import { answerCustody, simulatedRunnerClient, subhostRunnerClient, tinyCloudTraceSource, traceRunner, workerExecutor } from './trace-run.js';
 import { modelKeyVault } from './trace-model.js';
 import { enabledTraceModels, traceAccessTool } from './trace-access-tool.js';
+import { listingForAgent } from './trace-request-group.js';
 /** The attested model providers trace apps may call (TRACE_MODELS). None unless set; the tool says nothing of models then. */
 const TRACE_MODEL_PROVIDERS = enabledTraceModels();
 import { createServer } from 'http';
@@ -1131,7 +1132,7 @@ export const SYSTEM_SKILLS: Skill[] = [
 ];
 
 /** Reported to MCP clients. Kept in step with the plugin manifests by tool-surface.test.ts. */
-export const ROUTER_MCP_VERSION = '0.6.14';
+export const ROUTER_MCP_VERSION = '0.6.15';
 
 // What each built-in tool does to the world, for clients that show or gate tools by effect.
 // read: changes nothing. write: changes Router state and can be undone. destructive: removes something.
@@ -2867,7 +2868,9 @@ async function createMCPServer(secretKey: string) {
           const result = traceAgentPair.poll({ user, keyHash }, args || {});
           return { content: [{ type: 'text' as const, text: JSON.stringify(result) }], structuredContent: result };
         }
-        const result = await handleTraceAccess({ user, pseudonym, keyHash }, args || {});
+        const full = await handleTraceAccess({ user, pseudonym, keyHash }, args || {});
+        // A listing gives a set's programs once instead of repeating the code for every request.
+        const result = ['request_set', 'sent', 'inbox'].includes(args?.action as string) ? listingForAgent(full) : full;
         return { content: [{ type: 'text' as const, text: JSON.stringify(result) }], structuredContent: result };
       } catch (err) {
         const message = err instanceof TraceRequestError || err instanceof TraceAgentPairError ? err.message : 'Trace request unavailable.';
