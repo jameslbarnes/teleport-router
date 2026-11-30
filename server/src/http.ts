@@ -78,6 +78,7 @@ import { getDispatcher } from './hooks/dispatcher.js';
 import { registerAgentHooks } from './hooks/agent.js';
 import { generateDailyDigest, sendPersonalizedDigests, startCronJobs, stopCronJobs } from './hooks/cron.js';
 import { postDailyDigestToMatrix } from './daily-digest-post.js';
+import { keepEventStreamOpen } from './sse-open-stream.js';
 
 // Security: Check if a URL points to internal/private IP ranges
 function isInternalUrl(urlString: string): boolean {
@@ -9353,7 +9354,9 @@ const server = createServer(async (req, res) => {
         await mcpServer.connect(transport);
       }
       try {
+        if (req.method === 'GET') res.setHeader('X-Accel-Buffering', 'no');
         await transport.handleRequest(req as any, res as any);
+        if (req.method === 'GET') keepEventStreamOpen(res);
       } catch (error) {
         console.error('[MCP/HTTP] Request error:', error);
         if (!res.headersSent) {
