@@ -12,7 +12,7 @@ import {
   type AttestedProvider, type ModelDeclaration, type ModelKeyVault, type SealedModelKey,
 } from './trace-model.js';
 import {
-  GROUP_LIMITS, GROUP_TEXT_NOTE, RequestGroupError, checkMessage, checkObjective, checkRole, groupTextHash, legacyRequestGroupId, newRequestGroupId,
+  GROUP_LIMITS, GROUP_TEXT_NOTE, RequestGroupError, SETTINGS_LIMITS, withSettings, checkMessage, checkObjective, checkRole, groupTextHash, legacyRequestGroupId, newRequestGroupId,
   summarizeGroups, type RequestGroupView,
 } from './trace-request-group.js';
 import { setAgentPrompt, setChecksText } from './trace-set-guide.js';
@@ -295,7 +295,7 @@ export function traceAccess({ store, visible, getUser, host, runner, traceInfo, 
     const group_id = requestGroupOf(r);
     return group_id && r.objective && r.role ? [{ group_id, objective: r.objective, requester: r.requesterName, message: r.setMessage ?? null,
       size: r.setSize ?? null, created: r.setCreated ?? r.created, request_id: r.id, entry_id: r.entryId,
-      role: r.role, state: state(r), app_hash: r.app?.hash ?? null, model: r.model ? { calls: r.model.calls, prompt_bytes: r.model.prompt_bytes } : null }] : [];
+      role: r.role, state: state(r), app_hash: r.app?.hash ?? null, code: r.app?.code ?? null, model: r.model ? { calls: r.model.calls, prompt_bytes: r.model.prompt_bytes } : null }] : [];
   }));
   const requester = async (r: Request) => ({ keyHash: r.requester, user: await getUser(r.requester), pseudonym: r.requesterName });
   /** Only the runner's own errors, which are fixed sentences, are shown; anything else becomes one fixed message.
@@ -403,13 +403,39 @@ export function traceAccess({ store, visible, getUser, host, runner, traceInfo, 
     if (!Array.isArray(items) || items.length < GROUP_LIMITS.minRequests || items.length > GROUP_LIMITS.maxRequests)
       throw new TraceRequestError(`requests must list ${GROUP_LIMITS.minRequests} to ${GROUP_LIMITS.maxRequests} requests, each {entry_id, role, app, model?}. For one post, use action request.`);
     const { viaRouter, publicKey } = answerKeyOf(input.answer_public_key);
+    // Programs the set's requests share, each sent once: {name: {code, purpose, model?}}.
+    const programs = new Map<string, { code: unknown; purpose: unknown; model: unknown }>();
+    if (input.apps !== undefined && input.apps !== null) {
+      const given = input.apps as Record<string, unknown>;
+      if (typeof given !== 'object' || Array.isArray(given) || Object.keys(given).length < 1 || Object.keys(given).length > SETTINGS_LIMITS.programs)
+        throw new TraceRequestError(`apps must name 1 to ${SETTINGS_LIMITS.programs} programs: {name: {code, purpose, model?}}. Each request then gives app: "name".`);
+      for (const [name, value] of Object.entries(given)) {
+        if (!/^[a-z0-9_-]{1,40}$/.test(name)) throw new TraceRequestError('A program\'s name in apps is 1 to 40 lowercase letters, digits, hyphens or underscores.');
+        if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TraceRequestError(`apps.${name} must be {code, purpose, model?}.`);
+        for (const key of Object.keys(value)) if (!['code', 'purpose', 'model'].includes(key)) throw new TraceRequestError(`apps.${name}: unknown field ${key.slice(0, 40)}.`);
+        const { code, purpose, model } = value as Record<string, unknown>;
+        programs.set(name, { code, purpose, model });
+      }
+    }
     const checked: { entryId: string; role: string; app: AppRecord; model: ModelDeclaration | null }[] = [];
     const named = new Set<string>();
     for (const [i, item] of items.entries()) {
       const at = (err: unknown, fallback: string) => new TraceRequestError(`requests[${i}]: ${err instanceof Error ? err.message : fallback}`);
       if (!item || typeof item !== 'object' || Array.isArray(item)) throw at(null, 'give {entry_id, role, app, model?}.');
-      for (const key of Object.keys(item)) if (!['entry_id', 'role', 'app', 'model'].includes(key)) throw at(null, `unknown field ${key.slice(0, 40)}.`);
-      const { entry_id: entryId, role, app, model } = item as Record<string, unknown>;
+      for (const key of Object.keys(item)) if (!['entry_id', 'role', 'app', 'model', 'params'].includes(key)) throw at(null, `unknown field ${key.slice(0, 40)}.`);
+      const { entry_id: entryId, role, params } = item as Record<string, unknown>;
+      // A program named in `apps` is sent once and used by name; its model declaration comes with it unless the item gives one.
+      let { app, model } = item as Record<string, unknown>;
+      if (typeof app === 'string') {
+        const shared = programs.get(app);
+        if (!shared) throw at(null, `app "${app.slice(0, 40)}" is not one of the programs named in apps.`);
+        app = { code: shared.code, purpose: shared.purpose };
+        if (model === undefined || model === null) model = shared.model;
+      }
+      if (params !== undefined && params !== null) {
+        if (!app || typeof app !== 'object' || typeof (app as { code?: unknown }).code !== 'string') throw at(null, 'params go with an app.');
+        try { app = { ...(app as object), code: withSettings((app as { code: string }).code, params) }; } catch (err) { throw at(err, 'invalid params.'); }
+      }
       if (!validId(entryId)) throw at(null, 'entry_id must be a post ID.');
       if (named.has(entryId)) throw at(null, `post ${entryId} is named twice.`);
       named.add(entryId);

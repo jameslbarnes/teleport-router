@@ -53,10 +53,41 @@ export function groupTextHash(objective: string, role: string): string {
   return createHash('sha256').update(JSON.stringify({ objective, role }), 'utf8').digest('hex');
 }
 
+/** A set names each program once. A request then uses a program as it is, or with settings of its own, and its code is
+ *  that program with the settings in front as one first line, `var PARAMS = <JSON>;`. The whole code is what the author
+ *  reviews, what is hashed and what the enclave runs, so nothing about the proof depends on this; it only lets a set be
+ *  sent, and read, without repeating a program for every note. */
+export const SETTINGS_LIMITS = Object.freeze({ bytes: 4096, programs: 20 });
+const SETTINGS_LINE = /^var PARAMS = (.+);\n/;
+
+/** The program with this request's settings in front. Settings are a JSON object; JSON text is one line of valid JavaScript. */
+export function withSettings(code: string, settings: unknown): string {
+  if (settings === undefined || settings === null) return code;
+  if (typeof settings !== 'object' || Array.isArray(settings)) throw new RequestGroupError('params must be a JSON object: the settings this request gives its program, read there as PARAMS.');
+  let text: string;
+  try { text = JSON.stringify(settings); } catch { throw new RequestGroupError('params must be plain JSON.'); }
+  if (Buffer.byteLength(text, 'utf8') > SETTINGS_LIMITS.bytes) throw new RequestGroupError(`params must be at most ${SETTINGS_LIMITS.bytes} bytes as JSON.`);
+  if (SETTINGS_LINE.test(code)) throw new RequestGroupError('A program used with params must not itself begin with a line "var PARAMS = ...;".');
+  return `var PARAMS = ${text};\n${code}`;
+}
+
+/** A request's code as its shared part and its settings: what it has in common with others, and its own first line. */
+export function splitSettings(code: string): { shared: string; settings: unknown | null } {
+  const line = SETTINGS_LINE.exec(code);
+  if (!line) return { shared: code, settings: null };
+  try {
+    const settings = JSON.parse(line[1]);
+    return settings && typeof settings === 'object' && !Array.isArray(settings) ? { shared: code.slice(line[0].length), settings } : { shared: code, settings: null };
+  } catch { return { shared: code, settings: null }; }
+}
+export const sharedCodeHash = (code: string) => createHash('sha256').update(splitSettings(code).shared, 'utf8').digest('hex');
+
 /** One request as a set lists it. */
 export interface GroupMember {
   request_id: string; entry_id: string; role: string; state: string; app_hash: string | null;
   model: { calls: number; prompt_bytes: number } | null;
+  /** The request's code, from which the set works out which requests share a program. Not listed. */
+  code?: string | null;
 }
 /** What every request of a set carries about the set. Null message and size: a set made by plugin 0.6.11. */
 export interface GroupFacts { group_id: string; objective: string; requester: string; message: string | null; size: number | null; created: number }
@@ -69,10 +100,15 @@ export interface RequestGroupView {
   /** How many different apps the set's requests carry, and which requests share each. */
   app_hashes: number;
   apps: { hash: string | null; request_ids: string[] }[];
+  /** The programs the set's requests share once each request's own first line of settings is set aside: how many
+   *  there are, and which requests use each. `shared_sha256` is the SHA-256 of the code without that line. */
+  program_count: number;
+  programs: { shared_sha256: string; request_ids: string[] }[];
   /** Requests whose app may call a model, and the most text a model could be sent across the set: the sum of calls x prompt_bytes. */
   model_requests: number;
   model_prompt_bytes_total: number;
-  requests: Omit<GroupMember, 'app_hash' | 'model'>[];
+  /** Each request, with the settings its program was given (null when it has none). */
+  requests: (Omit<GroupMember, 'app_hash' | 'model' | 'code'> & { params: unknown | null })[];
 }
 
 /** Sets the listed requests into one item per set, in the order their first request appears. */
@@ -83,15 +119,19 @@ export function summarizeGroups(members: Array<GroupMember & GroupFacts>): Reque
     const apps = new Map<string | null, string[]>();
     for (const m of list) apps.set(m.app_hash, [...(apps.get(m.app_hash) ?? []), m.request_id]);
     const calling = list.filter(m => m.model);
+    const programs = new Map<string, string[]>();
+    for (const m of list) if (typeof m.code === 'string') { const h = sharedCodeHash(m.code); programs.set(h, [...(programs.get(h) ?? []), m.request_id]); }
     return {
       group_id: list[0].group_id, requester: list.at(-1)!.requester, objective: list[0].objective,
       message: list.find(m => m.message !== null)?.message ?? null, objective_note: GROUP_TEXT_NOTE,
       size: list.find(m => m.size !== null)?.size ?? null, created: Math.min(...list.map(m => m.created)),
       count: list.length, app_hashes: apps.size,
       apps: [...apps].map(([hash, request_ids]) => ({ hash, request_ids })),
+      program_count: programs.size,
+      programs: [...programs].map(([shared_sha256, request_ids]) => ({ shared_sha256, request_ids })),
       model_requests: calling.length,
       model_prompt_bytes_total: calling.reduce((sum, m) => sum + m.model!.calls * m.model!.prompt_bytes, 0),
-      requests: list.map(({ request_id, entry_id, role, state }) => ({ request_id, entry_id, role, state })),
+      requests: list.map(({ request_id, entry_id, role, state, code }) => ({ request_id, entry_id, role, state, params: typeof code === 'string' ? splitSettings(code).settings : null })),
     };
   });
 }
