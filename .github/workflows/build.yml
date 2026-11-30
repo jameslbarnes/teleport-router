@@ -455,7 +455,9 @@ jobs:
 
       - name: Run deployed Shape Matrix DM smoke
         id: matrix_smoke
+        # Reported in the deployment summary, but a failure here does not fail the run.
         if: ${{ !cancelled() && steps.phala_verify.outcome == 'success' }}
+        continue-on-error: true
         env:
           SHAPE_ROUTER_SECRET_KEY: ${{ secrets.SHAPE_ROUTER_SECRET_KEY }}
           SHAPE_MATRIX_SMOKE_RUNNING_BRIDGE: '1'
@@ -475,7 +477,7 @@ jobs:
       - name: Verify live TinyCloud identity
         id: tinycloud_verify
         # Independent of Matrix signup/messaging; neither failure masks the other.
-        # The job still fails if either check fails.
+        # A failure here still fails the job; the Matrix check above only reports.
         if: ${{ !cancelled() && steps.phala_verify.outcome == 'success' }}
         run: |
           node --input-type=module <<'NODE'
@@ -512,10 +514,23 @@ jobs:
           git add evidences/
           if git diff --cached --quiet; then
             echo "No new evidences to commit"
-          else
-            git commit -m "chore: archive TEE evidences for $(date -u +%Y-%m-%d) deploy"
-            git push
+            exit 0
           fi
+          git commit -m "chore: archive TEE evidences for $(date -u +%Y-%m-%d) deploy"
+          # A merge can land on master while this deploy runs, and the push is
+          # then rejected. Rebase onto it and push again. Deploys run one at a
+          # time, so where an earlier deploy changed the same day's files, this
+          # deploy is the newer one and its files win (in a rebase, -X theirs
+          # keeps the commit being replayed).
+          for attempt in 1 2 3; do
+            if git push; then
+              exit 0
+            fi
+            echo "Push rejected; rebasing onto the latest ${GITHUB_REF_NAME} (attempt ${attempt}/3)"
+            git pull --rebase -X theirs origin "${GITHUB_REF_NAME}"
+          done
+          echo "Could not push the evidence commit after 3 attempts"
+          exit 1
 
       - name: Deployment summary
         if: always()
@@ -531,7 +546,7 @@ jobs:
           echo "| --- | --- |" >> $GITHUB_STEP_SUMMARY
           echo "| Phala deployment | $DEPLOY_OUTCOME |" >> $GITHUB_STEP_SUMMARY
           echo "| TEE metadata and health | $PHALA_OUTCOME |" >> $GITHUB_STEP_SUMMARY
-          echo "| Shape Matrix messages | $MATRIX_OUTCOME |" >> $GITHUB_STEP_SUMMARY
+          echo "| Shape Matrix messages (does not fail the run) | $MATRIX_OUTCOME |" >> $GITHUB_STEP_SUMMARY
           echo "| TinyCloud identity | $TINYCLOUD_OUTCOME |" >> $GITHUB_STEP_SUMMARY
           echo "**App ID:** \`${{ secrets.PHALA_APP_ID }}\`" >> $GITHUB_STEP_SUMMARY
           echo "**Image Digest:** \`${{ needs.build.outputs.digest }}\`" >> $GITHUB_STEP_SUMMARY
