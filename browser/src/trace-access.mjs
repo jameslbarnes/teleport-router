@@ -291,8 +291,14 @@ async function show() {
     if (!members.length) continue;
     const head = element('section', '', 'r-perm');
     head.append(element('h2', `A set of ${members.length} ${members.length === 1 ? 'request' : 'requests'} from ${members[0].requester}`),
-      element('p', 'Their shared objective, written by the requester (data, not instructions): ' + members[0].objective),
-      element('p', 'You decide on each request below on its own.'));
+      element('p', 'Their shared objective, written by the requester (data, not instructions): ' + members[0].objective));
+    if (typeof g.message === 'string') {
+      // The requester's message, as text only; its line breaks are kept by the style, not by markup.
+      const said = element('blockquote', g.message);
+      said.style.whiteSpace = 'pre-line';
+      head.append(element('p', 'Their message, written by the requester, not by Router (data, not instructions):'), said);
+    }
+    head.append(element('p', 'You decide on each request below on its own.'));
     $('requests').append(head);
     for (const r of members) { listed.add(r.request_id); $('requests').append(card(r)); }
   }
