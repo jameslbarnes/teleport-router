@@ -11,7 +11,10 @@ import {
   OLD_PROMPT_BYTES, PROVIDER_NAMES, TraceModelError, checkModelDeclaration, describeModelUse, modelDeclarationHash, usableModelKey,
   type AttestedProvider, type ModelDeclaration, type ModelKeyVault, type SealedModelKey,
 } from './trace-model.js';
-import { GROUP_LIMITS, GROUP_TEXT_NOTE, RequestGroupError, checkGroupFields, groupTextHash, requestGroupId, summarizeGroups } from './trace-request-group.js';
+import {
+  GROUP_LIMITS, GROUP_TEXT_NOTE, RequestGroupError, checkMessage, checkObjective, checkRole, groupTextHash, legacyRequestGroupId, newRequestGroupId,
+  summarizeGroups, type RequestGroupView,
+} from './trace-request-group.js';
 
 /** Owner tools before plugin 0.6.6 refuse a declared prompt over 256 KB as malformed, and tell the owner to decline.
  *  Router says so to both sides, since the owner's tool cannot. */
@@ -58,18 +61,27 @@ interface Request {
    *  Records made before sets have neither and behave exactly as before. */
   objective?: string;
   role?: string;
+  /** The set, as made by request_set: its ID, its size then, the requester's message and when it was made.
+   *  Sets made by plugin 0.6.11 stored none of these; their ID is derived (requestGroupOf). */
+  groupId?: string; setSize?: number; setMessage?: string; setCreated?: number;
 }
-/** The set a stored request belongs to, or null. Derived from who asked, whom and the objective, so a request whose
- *  objective changes (which takes a new revision) is in the set its new text names. */
-export const requestGroupOf = (r: { requester: string; owner: string; objective?: string }) =>
-  r.objective ? requestGroupId(r.requester, r.owner, r.objective) : null;
+type SetFields = { requester: string; owner: string; objective?: string; groupId?: string };
+/** The set a stored request belongs to, or null: the ID stored when the set was made, or for a 0.6.11 record the one derived from its objective. */
+export const requestGroupOf = (r: SetFields) =>
+  r.groupId ?? (r.objective ? legacyRequestGroupId(r.requester, r.owner, r.objective) : null);
 /** The record without the requester's model key, for a request that has been decided or withdrawn. */
 const dropKey = (r: Request): Request => { const { modelKey: _dropped, ...rest } = r; return rest; };
 /** At a decision or withdrawal nothing about the key is kept, not even its keyed hash. */
 const dropKeyAndTag = (r: Request): Request => { const { modelKey: _key, modelKeyTag: _tag, ...rest } = r; return rest; };
 const sameModel = (a?: ModelDeclaration, b?: ModelDeclaration | null) => (a ? modelDeclarationHash(a) : null) === (b ? modelDeclarationHash(b) : null);
+/** What a set's email names, read from the set's own waiting records: the requester, the size it was made with and
+ *  their message. Undefined for a set made by plugin 0.6.11, which has no message; it gets the ordinary email. */
+export function setNoticeOf(waiting: Array<SetFields & { requesterName: string; setSize?: number; setMessage?: string }>, group: string) {
+  const made = waiting.find(r => requestGroupOf(r) === group && typeof r.setMessage === 'string');
+  return made ? { id: group, requester: made.requesterName, size: made.setSize ?? waiting.filter(r => requestGroupOf(r) === group).length, message: made.setMessage! } : undefined;
+}
 /** How many of these requests are in sets, and in how many sets. */
-const setsAmong = (list: Array<{ requester: string; owner: string; objective?: string }>) => {
+const setsAmong = (list: SetFields[]) => {
   const sizes = new Map<string, number>();
   for (const r of list) { const g = requestGroupOf(r); if (g) sizes.set(g, (sizes.get(g) ?? 0) + 1); }
   return sizes;
@@ -77,7 +89,7 @@ const setsAmong = (list: Array<{ requester: string; owner: string; objective?: s
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
 /** What the start of an author's session says about requests waiting on them. A set is counted once, with its size. */
-export function waitingTraceNotice(waiting: Array<{ state: string; requester: string; owner: string; objective?: string }>): string | undefined {
+export function waitingTraceNotice(waiting: Array<SetFields & { state: string }>): string | undefined {
   if (!waiting.length) return undefined;
   const sets = setsAmong(waiting), inSets = [...sets.values()].reduce((a, b) => a + b, 0);
   return `Trace requests waiting for this person: ${waiting.length}. Someone asked to run an app on the private trace behind one of their notes`
@@ -91,7 +103,7 @@ export function waitingTraceNotice(waiting: Array<{ state: string; requester: st
 }
 
 /** What the start of a requester's session says about decisions they have not collected. A set is named once, with its size. */
-export function decidedTraceNotice(decided: Array<{ id: string; state: string; requester: string; owner: string; objective?: string }>): string | undefined {
+export function decidedTraceNotice(decided: Array<SetFields & { id: string; state: string }>): string | undefined {
   if (!decided.length) return undefined;
   const released = decided.filter(r => r.state === 'released').length;
   const sets = setsAmong(decided), single = decided.filter(r => !requestGroupOf(r));
@@ -164,6 +176,16 @@ export function traceRequestStore(db?: Firestore) {
         const next = update(current);
         // The JSON round trip drops fields set to undefined (a cleared run), which Firestore would refuse.
         if (next !== current) tx.set(ref, JSON.parse(JSON.stringify(next)));
+        return next;
+      });
+    },
+    /** Several records in one step: `update` sees them all and returns them all, or throws and nothing is written. */
+    async changeAll(ids: string[], update: (current: (Request | undefined)[]) => Request[]): Promise<Request[]> {
+      if (!db || !collection) { const next = update(ids.map(id => memory.get(id))); ids.forEach((id, i) => memory.set(id, next[i])); return next; }
+      const refs = ids.map(id => collection.doc(id));
+      return db.runTransaction(async tx => {
+        const next = update((await tx.getAll(...refs)).map(doc => doc.data() as Request | undefined));
+        refs.forEach((ref, i) => tx.set(ref, JSON.parse(JSON.stringify(next[i]))));
         return next;
       });
     },
@@ -261,9 +283,10 @@ export function traceAccess({ store, visible, getUser, host, runner, traceInfo, 
       ...(r.released ? { released: { run_id: r.released.runId, sealed_sha256: r.released.sealed.meta.sha256, at: r.released.at } } : {}) };
   }
   /** The requests of a list that belong to sets, one item per set. `state` is the state this reader may see. */
-  const groupsOf = (list: Request[], state: (r: Request) => string) => summarizeGroups(list.flatMap(r => {
+  const groupsOf = (list: Request[], state: (r: Request) => string): RequestGroupView[] => summarizeGroups(list.flatMap(r => {
     const group_id = requestGroupOf(r);
-    return group_id && r.objective && r.role ? [{ group_id, objective: r.objective, requester: r.requesterName, request_id: r.id, entry_id: r.entryId,
+    return group_id && r.objective && r.role ? [{ group_id, objective: r.objective, requester: r.requesterName, message: r.setMessage ?? null,
+      size: r.setSize ?? null, created: r.setCreated ?? r.created, request_id: r.id, entry_id: r.entryId,
       role: r.role, state: state(r), app_hash: r.app?.hash ?? null, model: r.model ? { calls: r.model.calls, prompt_bytes: r.model.prompt_bytes } : null }] : [];
   }));
   const requester = async (r: Request) => ({ keyHash: r.requester, user: await getUser(r.requester), pseudonym: r.requesterName });
@@ -284,62 +307,143 @@ export function traceAccess({ store, visible, getUser, host, runner, traceInfo, 
     return usableModelKey(apiKey) && !!modelKeys && !!r.modelKeyTag && modelKeys.tag(apiKey, keyBinding(r)) === r.modelKeyTag;
   };
 
+  const isOpen = (r: Request) => r.state === 'pending' || r.state === 'answered';
+  const ownerOf = (entry: Pick<JournalEntry, 'handle' | 'pseudonym'>) => entry.handle ? '@' + entry.handle : entry.pseudonym;
+  const requestIdFor = (entryId: string, owner: string, requesterKeyHash: string) =>
+    createHash('sha256').update(JSON.stringify([entryId, owner, requesterKeyHash])).digest('hex');
+  const NEEDS_APP = 'A trace request must carry an app: {code, purpose}. The code defines function analyze(trace, info), which returns a short string; the owner reads the code, runs it in Router\'s enclave and decides whether to release its answer to you. Collect it with status. To have it sealed to a key of your own instead, also give answer_public_key.';
+  /** An app as sent: checked, and its code parsed without running it. */
+  const checkedApp = async (value: unknown) => {
+    if (value === undefined) throw new TraceRequestError(NEEDS_APP);
+    try { const checked = checkApp(value); await checkAppParses(checked.code); return { ...checked, hash: appHash(checked) }; }
+    catch (err) { throw new TraceRequestError(err instanceof TraceAppError ? err.message : 'Invalid app.'); }
+  };
+  /** A model declaration as sent, or null; refused when this server cannot run it. */
+  const checkedModel = (value: unknown): ModelDeclaration | null => {
+    let model: ModelDeclaration | null;
+    try { model = checkModelDeclaration(value); }
+    catch (err) { throw new TraceRequestError(err instanceof TraceModelError ? err.message : 'Invalid model declaration.'); }
+    if (model) {
+      const refused = modelRefusal(model.provider);
+      if (refused) throw new TraceRequestError(refused);
+    }
+    return model;
+  };
+  /** The key is the requester's own at the provider. It is checked without being echoed, and sealed at once. */
+  const checkModelKey = (declared: ModelDeclaration[], apiKey: unknown) => {
+    if (declared.length) {
+      if (!usableModelKey(apiKey)) throw new TraceRequestError(`An app that calls a model needs model_key: your own key at ${PROVIDER_NAMES[declared[0].provider]}, 8 to 400 characters with no spaces. Make one for this, with a small spending limit.`);
+    } else if (apiKey !== undefined && apiKey !== null) throw new TraceRequestError('model_key goes only with a model declaration.');
+  };
+  /** No key given: the owner releases the answer to Router's custody key, and status hands it over. */
+  const answerKeyOf = (value: unknown) => {
+    const viaRouter = value === undefined || value === null;
+    if (viaRouter && !custody) throw new TraceRequestError('Give answer_public_key: the compressed secp256k1 public key the answer should be sealed to. This server cannot hand answers back itself.');
+    const publicKey = viaRouter ? custody!.publicKey
+      : checkedKey(value, 'answer_public_key must be a compressed secp256k1 public key. Keep its private key on the requester\'s device.');
+    return { viaRouter, publicKey };
+  };
+  /** A new request's record. It replaces any earlier one for the same post, and with it any key the earlier one held. */
+  const newRecord = (p: { id: string; entryId: string; owner: string; actor: Actor; publicKey: string; viaRouter: boolean;
+    app: AppRecord; model: ModelDeclaration | null; apiKey: unknown }): Request => {
+    const revision = randomUUID(), binding = p.model ? keyBinding({ id: p.id, revision, model: p.model }) : null;
+    return { id: p.id, revision, entryId: p.entryId, owner: p.owner, requester: p.actor.keyHash, requesterName: identities(p.actor).at(-1)!,
+      publicKey: p.publicKey, created: now(), state: 'pending', app: p.app, ...(p.viaRouter ? { answerVia: 'router' as const } : {}),
+      ...(p.model ? { model: p.model, modelKey: modelKeys!.seal(p.apiKey as string, binding!), modelKeyTag: modelKeys!.tag(p.apiKey as string, binding!) } : {}) };
+  };
+
   async function request(actor: Actor, input: Record<string, unknown>) {
     if (!validId(input.entry_id)) throw missing();
     const entry = await visible(input.entry_id, actor);
     if (!entry) throw missing();
-    const owner = entry.handle ? '@' + entry.handle : entry.pseudonym;
+    const owner = ownerOf(entry);
     if (identities(actor).includes(owner)) throw new TraceRequestError('This is your own trace.');
-    if (input.app === undefined) throw new TraceRequestError('A trace request must carry an app: {code, purpose}. The code defines function analyze(trace, info), which returns a short string; the owner reads the code, runs it in Router\'s enclave and decides whether to release its answer to you. Collect it with status. To have it sealed to a key of your own instead, also give answer_public_key.');
-    const app = await (async () => {
-      try { const checked = checkApp(input.app); await checkAppParses(checked.code); return checked; }
-      catch (err) { throw new TraceRequestError(err instanceof TraceAppError ? err.message : 'Invalid app.'); }
-    })();
-    let model: ModelDeclaration | null;
-    try { model = checkModelDeclaration(input.model); }
-    catch (err) { throw new TraceRequestError(err instanceof TraceModelError ? err.message : 'Invalid model declaration.'); }
-    // The key is the requester's own at the provider. It is checked without being echoed, and sealed at once.
+    const given = (v: unknown) => v !== undefined && v !== null;
+    if (given(input.objective) || given(input.role) || given(input.message))
+      throw new TraceRequestError('An objective, roles and a message go with a set of requests, sent all at once with action request_set; a single request carries none of them.');
+    const app = await checkedApp(input.app);
+    const model = checkedModel(input.model);
     const apiKey = input.model_key;
-    if (model) {
-      const refused = modelRefusal(model.provider);
-      if (refused) throw new TraceRequestError(refused);
-      if (!usableModelKey(apiKey)) throw new TraceRequestError(`An app that calls a model needs model_key: your own key at ${PROVIDER_NAMES[model.provider]}, 8 to 400 characters with no spaces. Make one for this, with a small spending limit.`);
-    } else if (apiKey !== undefined && apiKey !== null) throw new TraceRequestError('model_key goes only with a model declaration.');
-    // No key given: the owner releases the answer to Router's custody key, and status hands it over.
-    const viaRouter = input.answer_public_key === undefined || input.answer_public_key === null;
-    if (viaRouter && !custody) throw new TraceRequestError('Give answer_public_key: the compressed secp256k1 public key the answer should be sealed to. This server cannot hand answers back itself.');
-    const publicKey = viaRouter ? custody!.publicKey
-      : checkedKey(input.answer_public_key, 'answer_public_key must be a compressed secp256k1 public key. Keep its private key on the requester\'s device.');
-    let set: { objective: string; role: string } | null;
-    try { set = checkGroupFields(input.objective, input.role); }
-    catch (err) { throw new TraceRequestError(err instanceof RequestGroupError ? err.message : 'Invalid objective or role.'); }
-    const hash = appHash(app);
-    const id = createHash('sha256').update(JSON.stringify([entry.id, owner, actor.keyHash])).digest('hex');
-    const groupId = set ? requestGroupId(actor.keyHash, owner, set.objective) : null;
-    if (groupId) {
-      // Counted outside the transaction: two requests racing for the last place can both get in, which is harmless.
-      const open = (await store.pending(owner)).filter(r => r.id !== id && requestGroupOf(r) === groupId).length;
-      if (open >= GROUP_LIMITS.openRequests) throw new TraceRequestError(`This set of requests already has ${GROUP_LIMITS.openRequests} open requests, the most one set can hold. Send more once the author has decided some, or withdraw some first.`, 409);
-    }
+    checkModelKey(model ? [model] : [], apiKey);
+    const { viaRouter, publicKey } = answerKeyOf(input.answer_public_key);
+    const id = requestIdFor(entry.id, owner, actor.keyHash);
     let fresh = false;
     const result = await store.change(id, current => {
       // While a request waits on its owner, asking again gets the same answer whether or not the app has run,
-      // so the requester cannot learn when it ran.
-      if (current?.app && (current.state === 'pending' || current.state === 'answered')) {
-        if (current.app.hash === hash && current.publicKey === publicKey && sameModel(current.model, model) && sameKey(current, apiKey)
-          && (current.objective ?? null) === (set?.objective ?? null) && (current.role ?? null) === (set?.role ?? null)) return current;
+      // so the requester cannot learn when it ran. A request in a set is never the same as a single one.
+      if (current?.app && isOpen(current)) {
+        if (current.app.hash === app.hash && current.publicKey === publicKey && sameModel(current.model, model) && sameKey(current, apiKey)
+          && !current.objective && !current.role) return current;
         throw new TraceRequestError('A request from you for this note is already waiting on its owner. Withdraw it first to send a different app, model declaration, key, objective or role.', 409);
       }
       fresh = true;
-      // A new request replaces any earlier one, and with it any key the earlier one held.
-      const revision = randomUUID(), binding = model ? keyBinding({ id, revision, model }) : null;
-      return { id, revision, entryId: entry.id, owner, requester: actor.keyHash, requesterName: identities(actor).at(-1)!,
-        publicKey, created: now(), state: 'pending', app: { ...app, hash }, ...(viaRouter ? { answerVia: 'router' as const } : {}),
-        ...(model ? { model, modelKey: modelKeys!.seal(apiKey as string, binding!), modelKeyTag: modelKeys!.tag(apiKey as string, binding!) } : {}),
-        ...(set ? { objective: set.objective, role: set.role } : {}) };
+      return newRecord({ id, entryId: entry.id, owner, actor, publicKey, viaRouter, app, model, apiKey });
     });
-    if (fresh) try { onRequest?.({ id, owner, entryId: entry.id, requesterName: result.requesterName, purpose: app.purpose, ...(groupId ? { groupId } : {}) }); } catch { /* an alert never blocks the request */ }
+    if (fresh) try { onRequest?.({ id, owner, entryId: entry.id, requesterName: result.requesterName, purpose: app.purpose }); } catch { /* an alert never blocks the request */ }
     return view(result, 'requester');
+  }
+
+  /** A set of requests, made once and final: every request is checked before any is written, and if a write fails
+   *  part-way, those already written are withdrawn. */
+  async function requestSet(actor: Actor, input: Record<string, unknown>) {
+    for (const field of ['entry_id', 'app', 'role', 'model'])
+      if (input[field] !== undefined && input[field] !== null) throw new TraceRequestError(`request_set takes ${field} inside each item of requests: [{entry_id, role, app, model?}].`);
+    let objective: string, message: string;
+    try { objective = checkObjective(input.objective); message = checkMessage(input.message); }
+    catch (err) { throw new TraceRequestError(err instanceof RequestGroupError ? err.message : 'Invalid objective or message.'); }
+    const items = input.requests;
+    if (!Array.isArray(items) || items.length < GROUP_LIMITS.minRequests || items.length > GROUP_LIMITS.maxRequests)
+      throw new TraceRequestError(`requests must list ${GROUP_LIMITS.minRequests} to ${GROUP_LIMITS.maxRequests} requests, each {entry_id, role, app, model?}. For one post, use action request.`);
+    const { viaRouter, publicKey } = answerKeyOf(input.answer_public_key);
+    const checked: { entryId: string; role: string; app: AppRecord; model: ModelDeclaration | null }[] = [];
+    const named = new Set<string>();
+    for (const [i, item] of items.entries()) {
+      const at = (err: unknown, fallback: string) => new TraceRequestError(`requests[${i}]: ${err instanceof Error ? err.message : fallback}`);
+      if (!item || typeof item !== 'object' || Array.isArray(item)) throw at(null, 'give {entry_id, role, app, model?}.');
+      for (const key of Object.keys(item)) if (!['entry_id', 'role', 'app', 'model'].includes(key)) throw at(null, `unknown field ${key.slice(0, 40)}.`);
+      const { entry_id: entryId, role, app, model } = item as Record<string, unknown>;
+      if (!validId(entryId)) throw at(null, 'entry_id must be a post ID.');
+      if (named.has(entryId)) throw at(null, `post ${entryId} is named twice.`);
+      named.add(entryId);
+      let checkedRole: string;
+      try { checkedRole = checkRole(role); } catch (err) { throw at(err, 'invalid role.'); }
+      const checkedAppRecord = await checkedApp(app).catch(err => { throw at(err, 'invalid app.'); });
+      let checkedModelDecl: ModelDeclaration | null;
+      try { checkedModelDecl = checkedModel(model); } catch (err) { throw at(err, 'invalid model declaration.'); }
+      checked.push({ entryId, role: checkedRole, app: checkedAppRecord, model: checkedModelDecl });
+    }
+    const declared = checked.flatMap(c => c.model ? [c.model] : []);
+    // One model_key pays for every app in the set that calls a model, so they must all call the same provider.
+    if (new Set(declared.map(m => m.provider)).size > 1) throw new TraceRequestError('Every app in a set that calls a model must use the same provider: one model_key pays for all of them.');
+    checkModelKey(declared, input.model_key);
+    const entries = await Promise.all(checked.map(c => visible(c.entryId, actor)));
+    const unreadable = checked.filter((_c, i) => !entries[i]).map(c => c.entryId);
+    if (unreadable.length) throw new TraceRequestError(`These posts were not found, or you cannot read them: ${unreadable.join(', ')}. Nothing was sent.`, 404);
+    const owners = new Set(entries.map(e => ownerOf(e!)));
+    if (owners.size > 1) throw new TraceRequestError('Every post in a set must be by the same author. Send one set to each author. Nothing was sent.');
+    const owner = [...owners][0];
+    if (identities(actor).includes(owner)) throw new TraceRequestError('These are your own traces.');
+    const ids = entries.map(e => requestIdFor(e!.id, owner, actor.keyHash));
+    const existing = await Promise.all(ids.map(id => store.get(id)));
+    const busy = checked.filter((_c, i) => existing[i]?.app && isOpen(existing[i]!)).map(c => c.entryId);
+    if (busy.length) throw new TraceRequestError(`You already have open requests for these posts: ${busy.join(', ')}. Withdraw them, or leave them out of the set. Nothing was sent.`, 409);
+
+    // Made once: the nonce makes this set's ID its own, so the same objective sent again is another set.
+    const groupId = newRequestGroupId(actor.keyHash, owner, objective), created = now();
+    // Saved in one step, so the set is all there or not at all, and a request that arrived meanwhile is left as it was.
+    let records: Request[];
+    try {
+      records = await store.changeAll(ids, current => checked.map((c, i) => {
+        if (current[i]?.app && isOpen(current[i]!)) throw new TraceRequestError(`A request from you for post ${c.entryId} arrived while the set was being saved. Nothing in the set was sent.`, 409);
+        return { ...newRecord({ id: ids[i], entryId: entries[i]!.id, owner, actor, publicKey, viaRouter, app: c.app, model: c.model, apiKey: input.model_key }),
+          objective, role: c.role, groupId, setSize: checked.length, setMessage: message, setCreated: created };
+      }));
+    } catch (err) {
+      throw err instanceof TraceRequestError ? err : new TraceRequestError('The set could not be saved, and nothing in it was sent. Try again.', 503);
+    }
+    for (const r of records)
+      try { onRequest?.({ id: r.id, owner, entryId: r.entryId, requesterName: r.requesterName, purpose: r.app!.purpose, groupId }); } catch { /* an alert never blocks the request */ }
+    return { group: groupsOf(records, requesterState)[0], requests: records.map(r => view(r, 'requester')) };
   }
 
   async function prepare(actor: Actor, r: Request, input: Record<string, unknown>) {
@@ -450,6 +554,7 @@ export function traceAccess({ store, visible, getUser, host, runner, traceInfo, 
 
   return async (actor: Actor, input: Record<string, unknown>) => {
     if (input.action === 'request') return request(actor, input);
+    if (input.action === 'request_set') return requestSet(actor, input);
     if (input.action === 'inbox') {
       try { onInbox?.(identities(actor)); } catch { /* bookkeeping never blocks the inbox */ }
       const records = (await Promise.all(identities(actor).map(owner => store.pending(owner)))).flat();

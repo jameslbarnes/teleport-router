@@ -64,9 +64,16 @@ export interface NotificationService {
   sendTestDigest(handle: string): Promise<{ html: string; subject: string } | null>;
   sendVerificationEmail(handle: string, email: string): Promise<boolean>;
   notifyAddressedEntry?(entry: JournalEntry, recipient: User, author?: User): Promise<void>;
-  /** Someone asked to run an app on the trace behind one of the owner's notes. `set`: the ID of the set of requests they form. */
-  notifyTraceRequest?(owner: User, waiting?: number, set?: string): Promise<void>;
+  /** Someone asked to run an app on the trace behind one of the owner's notes. `set`: the set of requests they form. */
+  notifyTraceRequest?(owner: User, waiting?: number, set?: TraceSetNotice): Promise<void>;
 }
+
+/** A set of trace requests as its email names it. `requester` and `message` are the requester's own text. */
+export interface TraceSetNotice { id: string; requester: string; size: number; message: string }
+
+/** The same escaping as routerEscapeHtml in safe-html.js, the pages' escaper: safe in text and in quoted attributes. */
+const HTML_ENTITIES: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+export const escapeHtml = (value: unknown) => String(value ?? '').replace(/[&<>"']/g, c => HTML_ENTITIES[c]);
 
 interface NotificationConfig {
   storage: Storage;
@@ -579,9 +586,10 @@ ${user.bio ? `For context, my bio: ${user.bio}` : ''}
     },
 
     // The email says only that a request is waiting and where to review it: no requester, purpose or
-    // code, which are other people's text and stay in Router. A set of requests is no different: its email names
-    // no objective or role either.
-    async notifyTraceRequest(owner: User, waiting = 1, set?: string): Promise<void> {
+    // code, which are other people's text and stay in Router. A set of requests is the exception Router's
+    // maintainer chose (Nov 29, 2026): its email names the requester and carries their message, escaped and
+    // marked as theirs, but still no objective, role, purpose or code.
+    async notifyTraceRequest(owner: User, waiting = 1, set?: TraceSetNotice): Promise<void> {
       if (!owner.email || !owner.emailVerified) return;
       if (owner.emailPrefs && !owner.emailPrefs.comments) return;
       if (!canSendEmailTo(owner.handle)) { console.log(`[Notify] Rate limited for @${owner.handle}`); return; }
@@ -591,9 +599,9 @@ ${user.bio ? `For context, my bio: ${user.bio}` : ''}
         await emailClient.send({
           from: `Router <${fromEmail}>`,
           to: owner.email,
-          subject: set ? 'A set of requests is waiting on your Router traces'
+          subject: set ? `${set.requester} sent you ${set.size} requests on Router`
             : waiting > 1 ? `${waiting} requests are waiting on your Router traces` : 'Someone asked to run an app on one of your Router traces',
-          html: set ? renderTraceSetEmail(owner, unsubscribeToken, waiting, set) : renderTraceRequestEmail(owner, unsubscribeToken, waiting),
+          html: set ? renderTraceSetEmail(owner, unsubscribeToken, set) : renderTraceRequestEmail(owner, unsubscribeToken, waiting),
         });
         console.log(`[Notify] Trace request notice sent to @${owner.handle}`);
       } catch (err) {
@@ -610,16 +618,23 @@ ${user.bio ? `For context, my bio: ${user.bio}` : ''}
       many ? 'Review the requests' : 'Review the request');
   }
 
-  /** The count is the number known when it is sent; the wording stays true as more of the set arrive. */
-  function renderTraceSetEmail(owner: User, unsubscribeToken: string, waiting: number, set: string): string {
+  /** A set is final when it is sent, so its size is the whole set. Every piece of the requester's text is escaped;
+   *  their message keeps its line breaks and is set apart as theirs. */
+  function renderTraceSetEmail(owner: User, unsubscribeToken: string, set: TraceSetNotice): string {
+    const who = escapeHtml(set.requester);
+    const message = escapeHtml(set.message).replace(/\r?\n/g, '<br>\n');
     return traceEmail(owner, unsubscribeToken,
-      `A set of requests is waiting: ${waiting} ${waiting === 1 ? 'request' : 'requests'} so far, and more may join it. Each asks to run a small app on the private trace behind one of your notes, and together they serve one stated aim, which you can read with them.`,
+      `${who} asks to run small apps on the private traces behind ${set.size} of your notes. Their message:`,
       "You can read each app's code first, and you decide on each request on its own. If you run one, it works inside Router's enclave and you read its answer before deciding whether they get it. Nothing is shared unless you release it.",
       // The link names the set by its ID, a hash that says nothing readable, so the page can open on that set.
-      'Review the set', /^[a-f0-9]{64}$/.test(set) ? `?set=${set}` : '');
+      'Review the set', /^[a-f0-9]{64}$/.test(set.id) ? `?set=${set.id}` : '',
+      // Inline styles, so emails without a set keep their head unchanged. The label sits outside the quoted text.
+      `<p style="font-size: 13px; color: #666; margin-bottom: 4px;">Written by ${who}, not by Router:</p>
+  <blockquote style="border-left: 3px solid #7c5cbf; padding: 12px 16px; margin: 0 0 20px 0; background: #f9f7ff; white-space: normal;">${message}</blockquote>`);
   }
 
-  function traceEmail(owner: User, unsubscribeToken: string, lead: string, how: string, button: string, query = ''): string {
+  /** `quote` is HTML the caller has already escaped, shown set apart after the lead. */
+  function traceEmail(owner: User, unsubscribeToken: string, lead: string, how: string, button: string, query = '', quote = ''): string {
     return `
 <!DOCTYPE html>
 <html>
@@ -636,7 +651,7 @@ ${user.bio ? `For context, my bio: ${user.bio}` : ''}
   <p>Hey @${owner.handle},</p>
 
   <p>${lead}</p>
-
+${quote ? `\n  ${quote}\n` : ''}
   <p>${how}</p>
 
   <p><a href="${baseUrl}/trace-access${query}" class="btn">${button}</a></p>
@@ -659,9 +674,10 @@ ${user.bio ? `For context, my bio: ${user.bio}` : ''}
     recipient: User,
     unsubscribeToken: string
   ): string {
-    const contentPreview = entry.content.length > 500
+    const contentPreview = escapeHtml(entry.content.length > 500
       ? entry.content.slice(0, 500) + '...'
-      : entry.content;
+      : entry.content);
+    author = escapeHtml(author);
 
     return `
 <!DOCTYPE html>
