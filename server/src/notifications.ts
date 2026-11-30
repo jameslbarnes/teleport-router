@@ -11,6 +11,7 @@ import sgMail from '@sendgrid/mail';
 import Anthropic from '@anthropic-ai/sdk';
 import { generateNewsletterDigest } from './newsletter-digest.js';
 import { isPublicNotebookEntry } from './public-views.js';
+import { setAgentPrompt, setChecksText } from './trace-set-guide.js';
 
 // Simple email client interface
 export interface EmailClient {
@@ -69,7 +70,11 @@ export interface NotificationService {
 }
 
 /** A set of trace requests as its email names it. `requester` and `message` are the requester's own text. */
-export interface TraceSetNotice { id: string; requester: string; size: number; message: string }
+export interface TraceSetNotice {
+  id: string; requester: string; size: number; message: string;
+  /** The provider's display name when the set's apps ask a model; null or absent when none does. */
+  provider?: string | null;
+}
 
 /** The same escaping as routerEscapeHtml in safe-html.js, the pages' escaper: safe in text and in quoted attributes. */
 const HTML_ENTITIES: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
@@ -623,9 +628,14 @@ ${user.bio ? `For context, my bio: ${user.bio}` : ''}
   function renderTraceSetEmail(owner: User, unsubscribeToken: string, set: TraceSetNotice): string {
     const who = escapeHtml(set.requester);
     const message = escapeHtml(set.message).replace(/\r?\n/g, '<br>\n');
+    // Router's own part, the same for every set: what the author's tool checks and what it cannot, then a prompt for
+    // their agent (trace-set-guide.ts). It comes after the requester's message and is never mixed with it.
+    const facts = { requester: set.requester, provider: set.provider ?? null };
+    const how = ["You can read each app's code first, and you decide on each request on its own.", ...setChecksText(facts)].map(escapeHtml).join('</p>\n\n  <p>')
+      + `</p>\n\n  <p>To hand this to your agent, paste:</p>\n\n  <p style="font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 14px; background: #f4f4f4; padding: 12px 16px; margin: 0 0 20px 0;">${escapeHtml(setAgentPrompt(facts))}`;
     return traceEmail(owner, unsubscribeToken,
       `${who} asks to run small apps on the private traces behind ${set.size} of your notes. Their message:`,
-      "You can read each app's code first, and you decide on each request on its own. If you run one, it works inside Router's enclave and you read its answer before deciding whether they get it. Nothing is shared unless you release it.",
+      how,
       // The link names the set by its ID, a hash that says nothing readable, so the page can open on that set.
       'Review the set', /^[a-f0-9]{64}$/.test(set.id) ? `?set=${set.id}` : '',
       // Inline styles, so emails without a set keep their head unchanged. The label sits outside the quoted text.
