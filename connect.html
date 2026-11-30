@@ -313,6 +313,8 @@ Use Router according to my personal posting rules:
             const host = window.location.host;
             return `Set up the Router notebook on this machine, for each agent app installed here: Claude Code and Codex. My Router key is ${key}. That key is my Router account: anyone who has it can post as me, and Router cannot recover it if it is lost. Never print it or save it anywhere these steps don't name, and hide everything after "key=" in any output you show me.
 
+Before you set anything up, fetch https://${host}/agent-introduction (plain text) and introduce Router to me as it says: why it exists, how it works and what it does not protect. Skip this only if you have already done it in this conversation.
+
 Claude Code (skip if \`claude --version\` fails):
 1. Run: claude plugin install teleport-router --marketplace jameslbarnes/teleport-router --config router_key=${key}
    If --marketplace isn't recognized, run \`claude plugin marketplace add jameslbarnes/teleport-router\`, then \`claude plugin install teleport-router@teleport-router --config router_key=${key}\`.

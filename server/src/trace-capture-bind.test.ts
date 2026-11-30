@@ -150,14 +150,16 @@ async function scratch() {
   const log = async (lines: string[], name: string, dir = join(projects, 'p1')) => { const path = join(dir, name); await writeFile(path, lines.join('\n') + '\n'); return path; };
   // Never read the real machine's logs or keys: every default location points into the scratch folder.
   const env = { ...process.env, HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: '', CODEX_HOME: join(home, '.codex'), ROUTER_KEY: 'synthetic-router-key-0123456789', CLAUDE_PLUGIN_OPTION_ROUTER_KEY: '' };
-  const run = (args: string[]) => new Promise<{ code: number; stdout: string; stderr: string; json: any }>(done =>
-    execFile(process.execPath, [CLI, '--state', join(home, 'state', 'state.json'), '--rules', join(home, 'rules.json'), '--router', routerUrl, '--projects', projects, '--projects', codex, ...args],
+  const exec = (scope: string[]) => (args: string[]) => new Promise<{ code: number; stdout: string; stderr: string; json: any }>(done =>
+    execFile(process.execPath, [CLI, '--state', join(home, 'state', 'state.json'), '--rules', join(home, 'rules.json'), '--router', routerUrl, ...scope, ...args],
       { env, timeout: 60_000 }, (err, stdout, stderr) => {
         let json = null; try { json = JSON.parse(stdout); } catch { /* not JSON */ }
         done({ code: err ? (typeof (err as any).code === 'number' ? (err as any).code : 1) : 0, stdout, stderr, json });
       }));
+  // run names the scratch project folders; bare leaves the script to its default folders, which env points into the scratch home.
+  const run = exec(['--projects', projects, '--projects', codex]), bare = exec([]);
   const state = async () => JSON.parse(await readFile(join(home, 'state', 'state.json'), 'utf8'));
-  return { home, projects, codex, log, run, state, done: () => rm(home, { recursive: true, force: true }) };
+  return { home, projects, codex, log, run, bare, state, done: () => rm(home, { recursive: true, force: true }) };
 }
 
 describe('capture-traces.mjs --bind', () => {
@@ -320,6 +322,28 @@ describe('capture-traces.mjs --bind', () => {
       expect(refused.json.traces.find((t: any) => t.entry === 'not-mine' && t.error).error).toContain('Router refused the pointer');
     } finally { await s.done(); }
   });
+
+  it('reads only the session it binds, not the person\'s other recent sessions, unless --days asks for the usual sweep', async () => {
+    const s = await scratch();
+    try {
+      // A recent session with a post of its own sits where the script looks by default.
+      const usual = join(s.home, '.claude', 'projects', 'other'); await mkdir(usual, { recursive: true });
+      await s.log(currentSession('swept-post', 'other-session'), 'other-session.jsonl', usual);
+      const path = await s.log(oldSession(), 'old-session.jsonl');
+      const r = await s.bare(['--bind', 'bound-post', '--log', path, '--from-line', '2', '--to-line', '6']);
+      expect(r.code, r.stderr + r.stdout).toBe(0);
+      expect(r.json.bound).toBe(1);
+      expect(Object.keys((await s.state()).index)).toEqual(['bound-post']);
+      // A range is not reported as a whole session; a whole log is.
+      expect(JSON.stringify(r.json)).not.toContain('whole_session');
+      const whole = await s.bare(['--bind', 'whole-post', '--log', path]);
+      expect(JSON.stringify(whole.json)).toContain('whole_session');
+      // With --days, the same run also indexes the recent session, as before.
+      const swept = await s.bare(['--bind', 'second-post', '--log', path, '--from-line', '2', '--to-line', '3', '--days', '2']);
+      expect(swept.code, swept.stderr + swept.stdout).toBe(0);
+      expect(Object.keys((await s.state()).index).sort()).toEqual(['bound-post', 'second-post', 'swept-post', 'whole-post']);
+    } finally { await s.done(); }
+  }, 60_000);
 
   it('is refused with --pointers-only, which the plugin\'s hook runs', async () => {
     const s = await scratch();

@@ -50,7 +50,7 @@ import { discordAudience } from './discord-audience.js';
 import { discordHistory } from './discord-history.js';
 import { discordSender } from './discord-send.js';
 import { parsePostingRules, postingRulesSchema, postingIntentSchema, postingRulesView, renderPostingRules, resolvePostingAudience, PostingRulesError, POSTING_RULES_COACH, RULES_INSTALL_GUIDANCE } from './posting-rules.js';
-import { resolveOnboardingGroup, groupOnboardingView, inviteForms, agentInviteText, discordInvite, joinDiscordNote, GroupOnboardingError, inviteLimits, checkMemberRemoval } from './group-onboarding.js';
+import { resolveOnboardingGroup, groupOnboardingView, inviteForms, agentInviteText, agentIntroductionText, discordInvite, joinDiscordNote, GroupOnboardingError, inviteLimits, checkMemberRemoval } from './group-onboarding.js';
 import { sharingReceipt, formatSharingReceipt } from './sharing-receipt.js';
 import { SharingNoticeError, noticeRecorded } from './sharing-notice.js';
 import { tinyCloudIdentity, TinyCloudKeyMismatch } from './tinycloud-identity.js';
@@ -205,7 +205,7 @@ Privacy
 The person trusts you with things they would not publish. Fill in sensitivity_check first: go through the whole conversation and list every sensitive topic in it. Then write the note about something you did not list. The check decides what you cannot write. It is not a formality to justify a note you have already drafted.
 
 Always leave out:
-1. Names of people, companies, organizations and products, including first names and nicknames.
+1. Names of people, companies, organizations and products, including first names and nicknames. One exception: the person's own project or product may be named when their posting rules say to share their work on it.
 2. Substance use: drugs, alcohol, smoking, even mentioned in passing.
 3. Mental health: depression, anxiety, therapy, medication, breakdowns, dark periods.
 4. Family conflict: fights with parents, siblings, partners or children.
@@ -1130,7 +1130,7 @@ export const SYSTEM_SKILLS: Skill[] = [
 ];
 
 /** Reported to MCP clients. Kept in step with the plugin manifests by tool-surface.test.ts. */
-export const ROUTER_MCP_VERSION = '0.6.12';
+export const ROUTER_MCP_VERSION = '0.6.13';
 
 // What each built-in tool does to the world, for clients that show or gate tools by effect.
 // read: changes nothing. write: changes Router state and can be undone. destructive: removes something.
@@ -7617,6 +7617,13 @@ const server = createServer(async (req, res) => {
       // The same invitation in two forms: a link for the setup page, and a prompt for the person's own agent.
       const invited = discordUrl ? (await storage.updateChannel(channelId, { discordInviteUrl: discordUrl })) || channel : channel;
       res.end(JSON.stringify({ ...invite, ...inviteForms(invited, BASE_URL, token) }));
+      return;
+    }
+
+    // The introduction an agent gives a person who is setting Router up without a group invitation.
+    if (req.method === 'GET' && url.pathname === '/agent-introduction') {
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8'); res.setHeader('Cache-Control', 'no-store');
+      res.writeHead(200); res.end(agentIntroductionText(BASE_URL));
       return;
     }
 

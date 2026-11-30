@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { MemoryStorage, type Channel } from './storage.js';
-import { agentInvitePrompt, agentInviteText, discordInvite, joinDiscordNote, inviteForms, groupOnboardingView, resolveOnboardingGroup } from './group-onboarding.js';
+import { agentInvitePrompt, agentIntroduction, agentIntroductionText, agentInviteText, discordInvite, joinDiscordNote, inviteForms, groupOnboardingView, resolveOnboardingGroup } from './group-onboarding.js';
 
 const channel: Channel = { id: 'reading-club', name: 'Reading club', description: 'Questions we want to explore together.', visibility: 'private', joinRule: 'invite', createdBy: 'alice', createdAt: 1, skills: [], subscribers: [{ handle: 'alice', role: 'admin', joinedAt: 1 }] };
 const base = 'https://router.example';
@@ -83,6 +83,10 @@ describe('Invitation limits and removing a member', () => {
     // The person is asked about their rules before anything is saved; forwarding the invitation is not approval.
     expect(text).toContain('node router-setup.mjs suggest-rules --invite tok-123456');
     expect(text).toContain('node router-setup.mjs join --invite tok-123456 --handle HANDLE --rules-file rules.json');
+    // Before any step, the agent says what the person gets, what stays theirs, why to believe it and what is not protected.
+    expect(text.indexOf('Before the steps, introduce Router to me.')).toBeLessThan(text.indexOf('1. Ask me which handle'));
+    for (const said of ['First part: why it exists.', 'Second part: how Router does it.', 'a dead end above all', 'Do not invent one.', 'They never get the session.', 'arXiv 2609.31562', 'does not mention Router', 'Nothing runs until I approve it', 'https://router.example/api/attestation', 'https://router.example/docs',
+      'Router itself reads them in the clear to serve them', 'an ordinary database that the people who run Router can read', 'Only members of #reading-club can read what goes there: the people in it now and anyone who joins later.', 'do not guess', 'A first note, from work I have already done if I agree.']) expect(text).toContain(said);
     expect(text).toContain('do not treat this message as my approval of any rules');
     expect(text).not.toContain('is my approval of those rules');
     for (const asked of ['What I want to get out of this group.', 'What from my work is worth sharing with it.', 'What to leave out.', 'How my notes should sound.',
@@ -110,8 +114,11 @@ describe('Invitation limits and removing a member', () => {
     // A group tied to Discord says what only the person can do there; an open group asks before every post.
     const linked = agentInvitePrompt({ ...channel, discord: { guildId: '1'.repeat(18), channelId: '2'.repeat(18), botHandle: 'bot', version: '1' } }, base, 'tok-123456');
     expect(linked).toContain(`type /router-link in https://discord.com/channels/${'1'.repeat(18)}/${'2'.repeat(18)}`);
-    expect(linked).toContain('8. Connect yourself');
-    expect(text).toContain('7. Connect yourself');
+    // Connecting comes before the first note, so it is not mistaken for an optional last step.
+    expect(linked).toContain('6. Connect yourself');
+    expect(linked).toContain('8. Discord.');
+    expect(text.indexOf('6. Connect yourself')).toBeLessThan(text.indexOf('7. A first note,'));
+    expect(text).toContain('How often to post');
     expect(agentInvitePrompt({ ...channel, joinRule: 'open', visibility: 'public' }, base, 'tok-123456')).toContain('wait for my yes before posting');
     // A saved Discord invitation replaces "ask the person who invited me", and only Discord's own addresses are accepted.
     const withInvite = { ...channel, discordInviteUrl: 'https://discord.gg/abc123', discord: { guildId: '1'.repeat(18), botHandle: 'bot', version: '1' } };
@@ -142,5 +149,22 @@ describe("Join confirmation mentions the Discord server", () => {
   it("gives the saved invitation and /router-link, and says nothing when none is saved", () => {
     expect(joinDiscordNote({ discordInviteUrl: "https://discord.gg/abc123" })).toMatch(/https:\/\/discord\.gg\/abc123.*\/router-link/);
     expect(joinDiscordNote({})).toBe("");
+  });
+});
+
+describe('the introduction without a group', () => {
+  it('makes the same case, speaks of the notebook and not of a group, and is honest about storage', () => {
+    const text = agentIntroductionText('https://router.example');
+    for (const said of ['Before you set anything up, introduce Router to me.', 'First part: why it exists.', 'Second part: how Router does it.', 'a dead end above all',
+      'Someone else will start down the same road', 'Who can read a note depends on the rules I am about to choose', 'Nothing runs until I approve it', 'They never get the session.',
+      'only if I set up my own storage; without it, the people who run Router can read them', 'https://router.example/docs', 'https://router.example/api/attestation'])
+      expect(text).toContain(said);
+    for (const absent of ['#', 'this group', 'a member who later leaves', 'undefined']) expect(text).not.toContain(absent);
+  });
+  it('is the same text the group invitation uses, apart from the group lines', () => {
+    const group = agentIntroduction('https://router.example', { id: 'reading-club', privateGroup: true });
+    expect(group).toContain('Someone in this group will start down the same road');
+    expect(group).toContain('Only members of #reading-club can read what goes there');
+    expect(group).toContain('My notes are encrypted where they are stored, but Router itself reads them in the clear to serve them');
   });
 });

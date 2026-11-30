@@ -38,7 +38,7 @@ A post's `trace_url` opens its access page. Nobody else receives a trace itself.
 
 ## A post about earlier work
 
-A post's trace is normally the part of the session that led to it. To give a post about earlier work the session it describes, run `node <plugin>/scripts/capture-traces.mjs --list-sessions` to see the person's session logs, then `--bind <entry-id> --session <session-id>` (or `--log <file>`, optionally with `--from-line` and `--to-line`, counted from 1) and `--pointers`. Do this only for sessions the person chose, and show them which post goes with which session and lines before you run it.
+A post's trace is normally the part of the session that led to it. To give a post about earlier work the session it describes, run `node <plugin>/scripts/capture-traces.mjs --list-sessions` to see the person's session logs, then `--bind <entry-id> --session <session-id>` (or `--log <file>`, optionally with `--from-line` and `--to-line`, counted from 1) and `--pointers`. Do this only for sessions the person chose. Bind the part of the session where that work happened, not the whole log: find its first and last lines, tell the person the times those lines cover, and show them which post goes with which session and lines before you run it. Everything in the bound lines becomes the trace, and a later request they approve can read all of it. A run with `--bind` reads only the session it names.
 
 ## Searching
 
