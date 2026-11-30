@@ -50,7 +50,7 @@ import { discordAudience } from './discord-audience.js';
 import { discordHistory } from './discord-history.js';
 import { discordSender } from './discord-send.js';
 import { parsePostingRules, postingRulesSchema, postingIntentSchema, postingRulesView, renderPostingRules, resolvePostingAudience, PostingRulesError, POSTING_RULES_COACH, RULES_INSTALL_GUIDANCE } from './posting-rules.js';
-import { resolveOnboardingGroup, groupOnboardingView, inviteForms, agentInviteText, discordInvite, joinDiscordNote, GroupOnboardingError, inviteLimits, checkMemberRemoval } from './group-onboarding.js';
+import { resolveOnboardingGroup, groupOnboardingView, inviteForms, agentInviteText, agentIntroductionText, discordInvite, joinDiscordNote, GroupOnboardingError, inviteLimits, checkMemberRemoval } from './group-onboarding.js';
 import { sharingReceipt, formatSharingReceipt } from './sharing-receipt.js';
 import { SharingNoticeError, noticeRecorded } from './sharing-notice.js';
 import { tinyCloudIdentity, TinyCloudKeyMismatch } from './tinycloud-identity.js';
@@ -7611,6 +7611,13 @@ const server = createServer(async (req, res) => {
       // The same invitation in two forms: a link for the setup page, and a prompt for the person's own agent.
       const invited = discordUrl ? (await storage.updateChannel(channelId, { discordInviteUrl: discordUrl })) || channel : channel;
       res.end(JSON.stringify({ ...invite, ...inviteForms(invited, BASE_URL, token) }));
+      return;
+    }
+
+    // The introduction an agent gives a person who is setting Router up without a group invitation.
+    if (req.method === 'GET' && url.pathname === '/agent-introduction') {
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8'); res.setHeader('Cache-Control', 'no-store');
+      res.writeHead(200); res.end(agentIntroductionText(BASE_URL));
       return;
     }
 

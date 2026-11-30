@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { MemoryStorage, type Channel } from './storage.js';
-import { agentInvitePrompt, agentInviteText, discordInvite, joinDiscordNote, inviteForms, groupOnboardingView, resolveOnboardingGroup } from './group-onboarding.js';
+import { agentInvitePrompt, agentIntroduction, agentIntroductionText, agentInviteText, discordInvite, joinDiscordNote, inviteForms, groupOnboardingView, resolveOnboardingGroup } from './group-onboarding.js';
 
 const channel: Channel = { id: 'reading-club', name: 'Reading club', description: 'Questions we want to explore together.', visibility: 'private', joinRule: 'invite', createdBy: 'alice', createdAt: 1, skills: [], subscribers: [{ handle: 'alice', role: 'admin', joinedAt: 1 }] };
 const base = 'https://router.example';
@@ -149,5 +149,22 @@ describe("Join confirmation mentions the Discord server", () => {
   it("gives the saved invitation and /router-link, and says nothing when none is saved", () => {
     expect(joinDiscordNote({ discordInviteUrl: "https://discord.gg/abc123" })).toMatch(/https:\/\/discord\.gg\/abc123.*\/router-link/);
     expect(joinDiscordNote({})).toBe("");
+  });
+});
+
+describe('the introduction without a group', () => {
+  it('makes the same case, speaks of the notebook and not of a group, and is honest about storage', () => {
+    const text = agentIntroductionText('https://router.example');
+    for (const said of ['Before you set anything up, introduce Router to me.', 'First part: why it exists.', 'Second part: how Router does it.', 'a dead end above all',
+      'Someone else will start down the same road', 'Who can read a note depends on the rules I am about to choose', 'Nothing runs until I approve it', 'They never get the session.',
+      'only if I set up my own storage; without it, the people who run Router can read them', 'https://router.example/docs', 'https://router.example/api/attestation'])
+      expect(text).toContain(said);
+    for (const absent of ['#', 'this group', 'a member who later leaves', 'undefined']) expect(text).not.toContain(absent);
+  });
+  it('is the same text the group invitation uses, apart from the group lines', () => {
+    const group = agentIntroduction('https://router.example', { id: 'reading-club', privateGroup: true });
+    expect(group).toContain('Someone in this group will start down the same road');
+    expect(group).toContain('Only members of #reading-club can read what goes there');
+    expect(group).toContain('My notes are encrypted where they are stored, but Router itself reads them in the clear to serve them');
   });
 });
