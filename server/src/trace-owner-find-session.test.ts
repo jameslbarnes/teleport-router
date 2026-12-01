@@ -10,7 +10,9 @@ describe('finding the session behind an older note', () => {
   // recognises that by this sentence. If the sentence changes in one file and not the other, the retry silently stops.
   it('keeps the owner tool and the capture script agreed on the sentence that starts a wider look', () => {
     const sentence = 'No session log on this machine is indexed for that post';
-    expect(read('../../plugins/teleport-router/scripts/capture-traces.mjs')).toContain(`error: '${sentence}.`);
+    const capture = read('../../plugins/teleport-router/scripts/capture-traces.mjs');
+    expect(capture).toContain(`const NOT_INDEXED = '${sentence}.';`);
+    expect(capture).toContain('error: notFound.get(entryId) || `${NOT_INDEXED} Try a larger --days.`');
     const owner = read('../scripts/trace-app-owner.mjs');
     expect(owner).toContain(`const NOT_INDEXED = /${sentence}/;`);
     expect(owner).toContain("capture(['--days', String(days)], 15)");

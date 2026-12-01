@@ -32,12 +32,13 @@
 //
 // A post written through another Router connection (one that copies each post to several Router servers, for
 // example) can reach this Router under an ID its session never saw, so no receipt indexes it. When such a post is
-// named with --upload, its text is read from Router and the session logs this run reads are searched for the write
-// that carried it: a successful call to a Router write tool, whatever its connection is called, whose input holds at
-// least 200 characters of the post's text word for word (or 60% of a short post), or whose answer names the post's ID,
-// made from 14 days before the post up to 10 minutes after it. A single such write is used, and the post is indexed
-// from the line after the session's previous write to the line of its answer. When writes in several sessions fit
-// about equally well, none is used: they are listed, so the person can --bind the right one.
+// named with --upload and this run's sweep reached back to its time, its text is read from Router and the session
+// logs are searched for the write that carried it: a successful call to a Router write tool, whatever its connection
+// is called, whose input holds at least 200 characters of the post's text word for word (or 60% of a short post), or
+// whose answer is Router's receipt for the post, made from 14 days before the post up to 10 minutes after it. Nothing
+// found this way is uploaded, since a post gets one trace and text is evidence, not proof: the run reports the write
+// (its lines, its time and the start of the text it carried) with the --bind command that links it, for the person to
+// run if it is the session that led to the post. When writes in several sessions fit about equally, they are listed.
 //
 //   node capture-traces.mjs                       index new posts and copy their log lines; sends nothing
 //   node capture-traces.mjs --pointers            also tell Router which posts have a trace on this machine
@@ -252,7 +253,6 @@ const isExcluded = (id, seen = new Set()) => {
 // findPosts asks whether a log's parent is excluded, so parents that are named but unread are listed too.
 const excluded = () => new Set([...Object.keys(state.sessions), ...Object.values(state.sessions).map(s => s.parent).filter(Boolean)].filter(id => isExcluded(id)));
 const VIA_PARENT = 'a session this one descends from called a tool whose results are never uploaded, or its log has not been read so that cannot be ruled out';
-const OPENS_WITH_SUMMARY = 'the session log opens with a summary of an earlier session that cannot be checked';
 // The owner tool (trace-app-owner.mjs) recognises a post with no session by this sentence.
 const NOT_INDEXED = 'No session log on this machine is indexed for that post.';
 const rulesPath = value('--rules') || join(dirname(statePath), 'rules.json');
@@ -389,7 +389,7 @@ try {
       const withheld = post.withheld || viaParent || undefined, known = state.index[post.entryId];
       // A resumed session repeats its history; the first log seen keeps the post. A post its author bound keeps its
       // bound lines, which are judged by their own rule (section 1b).
-      if (known) { if (withheld && !known.withheld && !known.bound && !known.found && known.log === log.path) known.withheld = withheld; continue; }
+      if (known) { if (withheld && !known.withheld && !known.bound && known.log === log.path) known.withheld = withheld; continue; }
       state.index[post.entryId] = { agent: post.agent, log: log.path, first_line: post.firstLine, last_line: post.lastLine, session_id: post.sessionId,
         posted_at: post.postedAt, previous_entry_id: post.previousEntryId, withheld, slice_sha256: post.hash, tool: post.tool, indexed_at: now };
       totals.newly_indexed++;
@@ -440,8 +440,7 @@ try {
   // withheld too. Nothing after the last kept slice is copied, nor anything from a log whose posts are all withheld.
   // Slices may overlap (a bound range can share lines with an automatic slice or another bound range); the copy
   // holds each line once, and each slice is checked on its own. The copy is used only when the original log is gone.
-  // A post found by the write that carried it (section 1c) is copied as a bound range is.
-  const boundIn = path => Object.entries(state.index).filter(([, e]) => (e.bound || e.found) && e.log === path && !e.withheld)
+  const boundIn = path => Object.entries(state.index).filter(([, e]) => e.bound && e.log === path && !e.withheld)
     .map(([entryId, e]) => ({ first: e.first_line, last: e.last_line, entryId }));
   async function ensureCopy(path, ranges) {
     if (!ranges.length) return null;
@@ -485,7 +484,7 @@ try {
   for (const log of scanned) {
     // A post's ID can appear more than once in a log, for example when a later Router call returns the same note's
     // receipt. The index keeps the first; only that slice is checked and copied.
-    const mine = log.posts.filter(p => { const e = state.index[p.entryId]; return e?.log === log.path && !e.withheld && !e.bound && !e.found && p.firstLine === e.first_line && p.lastLine === e.last_line; });
+    const mine = log.posts.filter(p => { const e = state.index[p.entryId]; return e?.log === log.path && !e.withheld && !e.bound && p.firstLine === e.first_line && p.lastLine === e.last_line; });
     if (!mine.length) continue;
     await ensureCopy(log.path, [...mine.map(p => ({ first: p.firstLine, last: p.lastLine, entryId: p.entryId })), ...boundIn(log.path)]);
   }
@@ -536,22 +535,17 @@ try {
     const c = check.result();
     if (!c.complete) throw new Error(`${path} changed while it was read. Try again.`);
     if (!c.records) throw new Error(`Lines ${from}-${to} of ${path} hold no records.`);
-    // A post found by the write that carried it (b.found, section 1c) was written in that session, so it is judged as
-    // an automatic post is: withheld also when the log opens with a summary of an earlier session.
-    const withheld = c.neverUpload ? `the session called ${c.neverUpload.tool} at line ${c.neverUpload.line}, at or before the ${b.found ? 'write that carried the post' : 'bound lines'}, and its results are never uploaded`
-      : isExcluded(r.parentSessionId) ? VIA_PARENT : b.found && r.startsFromSummary ? OPENS_WITH_SUMMARY : undefined;
-    state.index[b.entryId] = { agent: r.kind, log: path, first_line: first, last_line: last, session_id: r.sessionId, posted_at: b.found?.at ?? null, previous_entry_id: null,
-      withheld, slice_sha256: c.sha256, tool: b.found?.tool ?? null, indexed_at: now,
-      ...(b.found ? { found: { at: now, by: b.found.how, chars: b.found.chars } }
-        : { bound: { at: now, work_from: c.workFrom, work_to: c.workTo, ...(r.startsFromSummary ? { opens_with_summary: true } : {}) } }) };
+    const withheld = c.neverUpload ? `the session called ${c.neverUpload.tool} at line ${c.neverUpload.line}, at or before the bound lines, and its results are never uploaded`
+      : isExcluded(r.parentSessionId) ? VIA_PARENT : undefined;
+    state.index[b.entryId] = { agent: r.kind, log: path, first_line: first, last_line: last, session_id: r.sessionId, posted_at: null, previous_entry_id: null,
+      withheld, slice_sha256: c.sha256, tool: null, indexed_at: now,
+      bound: { at: now, work_from: c.workFrom, work_to: c.workTo, ...(r.startsFromSummary ? { opens_with_summary: true } : {}) } };
     // The post's automatic slice (when the hook indexed it as part of the session in which it was written) is replaced.
     // A pointer Router already holds for it keeps the fingerprint it was registered with; see --pointers below.
     if (existing) delete state.pointers[b.entryId];
     read.add(path);
     const copyError = withheld ? null : await ensureCopy(path, [...boundIn(path),
-      ...Object.entries(state.index).filter(([id, e]) => !e.bound && !e.found && !e.withheld && e.log === path && state.copies[path] && e.last_line < state.copies[path].lines).map(([entryId, e]) => ({ first: e.first_line, last: e.last_line, entryId }))]);
-    if (b.found) return { entry: b.entryId, found_by: b.found.how, agent: r.kind, session: r.sessionId, log: path, lines: `${from}-${to}`, tool: b.found.tool,
-      ...(withheld ? { withheld } : {}), ...(copyError ? { copy_error: copyError } : {}) };
+      ...Object.entries(state.index).filter(([id, e]) => !e.bound && !e.withheld && e.log === path && state.copies[path] && e.last_line < state.copies[path].lines).map(([entryId, e]) => ({ first: e.first_line, last: e.last_line, entryId }))]);
     return { entry: b.entryId, bound: true, agent: r.kind, session: r.sessionId, log: path, lines: `${from}-${to}`, records: c.records, work_from: c.workFrom, work_to: c.workTo,
       ...(b.from === undefined && b.to === undefined ? { whole_session: `All ${r.lines} lines of the session are bound, including work unrelated to this post. To bind only the part that led to it, run again with --from-line and --to-line before anything is uploaded.` } : {}),
       slice_sha256: c.sha256, ...(withheld ? { withheld } : {}), ...(r.startsFromSummary ? { opens_with_summary: true } : {}),
@@ -569,18 +563,21 @@ try {
 
   // 1c. A post named with --upload that no receipt indexed may have been written through another Router connection,
   // which can bring it to this Router as a copy under an ID its session never saw (see "Finding a post by the write
-  // that carried it" in trace-lib.mjs). Its text is read from Router, and the logs this run may read are searched in
-  // one pass for the write that carried it, each log only if it was active when that write could have been made. A
-  // single write found is indexed like an automatic post (from the line after the session's previous write to the
-  // line of its answer), with a bound range's fingerprint, copy and never-upload checks. When writes in several
-  // sessions fit about equally well, none is used: they are listed, for the person to bind the right one.
-  const notFound = new Map(), foundNotes = new Map();
-  /** A post's text as Router gives it to its author, or null. */
+  // that carried it" in trace-lib.mjs). Once this run's sweep reached back to the post's time, so that a receipt
+  // would have been found, the post's text is read from Router and the logs are searched in one pass for the write
+  // that carried it, back to 14 days before the post whatever --days says, each log only if it was active by then.
+  // Nothing found this way is indexed or uploaded: a post gets one trace, written once, and text is evidence, not
+  // proof. A single write is proposed, with its lines, its time and the text it carried, for the person to bind if it
+  // is the session that led to the post; writes in several sessions that fit about equally are listed instead.
+  const notFound = new Map(), proposed = new Map();
+  /** A post's text as Router gives it to its author: {text}, or {error}. */
   async function postText(entryId) {
     const response = await fetch(`${router}/api/entry/${encodeURIComponent(entryId)}`, { headers: { Authorization: `Bearer ${routerKey}` },
       redirect: 'error', signal: AbortSignal.timeout(60_000) }).catch(() => null);
-    const data = response?.ok ? await response.json().catch(() => null) : null;
-    return typeof data?.content === 'string' && data.content.trim() ? data.content : null;
+    if (!response) return { error: 'Router did not answer' };
+    const data = await response.json().catch(() => null);
+    if (!response.ok) return { error: `Router answered ${response.status}${typeof data?.error === 'string' ? `: ${data.error}` : ''}` };
+    return typeof data?.content === 'string' && data.content.trim() ? { text: data.content } : { error: 'Router gave no text for it' };
   }
   /** The time of a log's first record that has one, from its first 50 lines, or null. */
   async function firstTime(path) {
@@ -592,41 +589,45 @@ try {
     return at;
   }
   const unindexed = [...new Set(values('--upload'))].filter(id => !state.index[id]);
-  if (unindexed.length && routerKey) {
-    Object.assign(totals, { found_by_text: 0, found_by_id: 0 });
-    const targets = [];
-    for (const entryId of unindexed) {
-      const text = await postText(entryId);
-      if (text === null) notFound.set(entryId, `${NOT_INDEXED} Router did not give its text, so it could not be looked for by that either. Try a larger --days.`);
-      else targets.push({ entryId, text, at: entryIdTime(entryId) });
-    }
-    const found = new Map(targets.map(t => [t.entryId, []]));
+  const targets = [];
+  // A post older than this run's sweep is left to a run with a larger --days (the owner tool makes one): its receipt
+  // may still be in a log the sweep did not read.
+  if (routerKey) for (const entryId of unindexed) {
+    const at = entryIdTime(entryId);
+    if (at === null || at < cutoff) continue;
+    const got = await postText(entryId);
+    if (got.text) targets.push({ entryId, text: got.text, at });
+    else notFound.set(entryId, `No receipt for this post is in the session logs read, and its text could not be read from Router to look for the write that carried it (${got.error}). Nothing was uploaded. Try again.`);
+  }
+  if (targets.length) {
+    const since = Math.min(...targets.map(t => t.at)) - CARRIER_WINDOW.beforeMs, found = new Map(targets.map(t => [t.entryId, []]));
+    async function* carrierLogs() { yield* named(); for (const root of roots) yield* logs(root, since); }
     let looked = 0;
-    if (targets.length) for await (const log of allLogs()) {
+    for await (const log of carrierLogs()) {
       if (log.bytes > MAX_LOG_BYTES) continue;
-      let these = targets.filter(t => t.at === null || log.mtimeMs >= t.at - CARRIER_WINDOW.beforeMs);
+      let these = targets.filter(t => log.mtimeMs >= t.at - CARRIER_WINDOW.beforeMs);
       if (!these.length) continue;
       const began = await firstTime(log.path);
-      if (began !== null) these = these.filter(t => t.at === null || began <= t.at + CARRIER_WINDOW.afterMs);
+      if (began !== null) these = these.filter(t => began <= t.at + CARRIER_WINDOW.afterMs);
       if (!these.length) continue;
       looked++;
       const finder = carrierFinder(these);
       await eachLine(log.path, (line, i) => { finder.push(line, i); }).catch(() => null);
       for (const [entryId, writes] of finder.result()) found.get(entryId).push(...writes.map(w => ({ ...w, path: log.path, mtimeMs: log.mtimeMs })));
     }
-    const where = w => `${w.path}, lines ${w.firstLine + 1}-${w.lastLine + 1} (${w.tool}${w.at ? `, ${w.at}` : ''})`;
+    const where = w => `${w.path}, lines ${w.firstLine + 1}-${w.lastLine + 1} (${w.tool}, ${w.at})`;
+    const bindCommand = (entryId, w) => `capture-traces.mjs --bind ${entryId} --log "${w.path.replace(/"/g, '\\"')}" --from-line ${w.firstLine + 1} --to-line ${w.lastLine + 1}`;
     for (const t of targets) {
       const choice = chooseCarrier(found.get(t.entryId)), w = choice.write;
       if (w) {
-        try {
-          const done = await bindOne({ entryId: t.entryId, log: w.path, from: w.firstLine + 1, to: w.lastLine + 1, found: w });
-          totals[w.how === 'id' ? 'found_by_id' : 'found_by_text']++;
-          if (done.copy_error) foundNotes.set(t.entryId, { copy_error: done.copy_error });
-        } catch (err) { notFound.set(t.entryId, `A write in ${where(w)} carried this post, but that session could not be indexed: ${err.message}`); }
+        const bind = bindCommand(t.entryId, w);
+        proposed.set(t.entryId, { how: w.how, log: w.path, from_line: w.firstLine + 1, to_line: w.lastLine + 1, tool: w.tool, written_at: w.at, chars: w.chars, excerpt: w.excerpt, bind });
+        notFound.set(t.entryId, `No receipt for this post is in the session logs read, but ${w.how === 'id' ? `Router's receipt for it answers a write in ${where(w)}` : `a write in ${where(w)} carried ${w.chars} characters of its text word for word`}. Nothing was uploaded: a post gets one trace, so the person decides. If that is the session that led to the post, link it, then upload again: ${bind}`);
       } else if (choice.closest) {
-        notFound.set(t.entryId, `Writes in more than one session carried this post's text, so none was used: ${choice.closest.map(where).join('; ')}. If one of them led to the post, link it: capture-traces.mjs --bind ${t.entryId} --log <file> --from-line <first> --to-line <last>.`);
-      } else notFound.set(t.entryId, `${NOT_INDEXED} No Router write in the ${looked} session ${looked === 1 ? 'log' : 'logs'} read that were active when it could have been written carried its text or named it. Try a larger --days.`);
+        notFound.set(t.entryId, `No receipt for this post is in the session logs read, and writes in more than one session carried its text about equally, so none is proposed: ${choice.closest.map(where).join('; ')}. If one of them led to the post, link it, then upload again: capture-traces.mjs --bind ${t.entryId} --log <file> --from-line <first> --to-line <last>.`);
+      } else notFound.set(t.entryId, `${NOT_INDEXED} No Router write in the ${looked} session ${looked === 1 ? 'log' : 'logs'} active when it could have been written carried its text. Try a larger --days.`);
     }
+    totals.proposed = proposed.size;
   }
   for (const [path, seen] of Object.entries(state.unchanged)) if (seen.mtimeMs < Date.now() - 45 * 86400_000) delete state.unchanged[path];
   totals.indexed_total = Object.keys(state.index).length;
@@ -806,27 +807,29 @@ try {
     ...(item.bound ? { bound: { at: item.bound.at, workFrom: item.bound.work_from, workTo: item.bound.work_to, opensWithSummary: !!item.bound.opens_with_summary } } : {}) });
   for (const entryId of wanted) {
     const item = state.index[entryId], known = state.traces[entryId];
-    if (!item) { totals.failed++; report.push({ entry: entryId, error: notFound.get(entryId) || `${NOT_INDEXED} Try a larger --days.` }); continue; }
+    if (!item) {
+      totals.failed++;
+      const c = proposed.get(entryId);
+      report.push({ entry: entryId, error: notFound.get(entryId) || `${NOT_INDEXED} Try a larger --days.`, ...(c ? { proposed: c } : {}) });
+      continue;
+    }
     if (known && !known.skipped) { totals.already_uploaded++; continue; }
-    const line = { entry: entryId, agent: item.agent, session: item.session_id?.slice(0, 8), posted_at: item.posted_at,
-      ...(item.found ? { found_by: item.found.by, log: item.log, lines: `${item.first_line + 1}-${item.last_line + 1}`, tool: item.tool, ...foundNotes.get(entryId) } : {}) };
+    const line = { entry: entryId, agent: item.agent, session: item.session_id?.slice(0, 8), posted_at: item.posted_at };
     let built, small = null, fromCopy = false;
     try {
       // The original log, or this machine's copy of its lines once the agent has cleaned the original up.
       // Read one line at a time; only the first line and this post's slice are kept (see readForUpload).
-      // A post found by the write that carried it has no receipt for readForUpload to find, so it is read as a bound one.
-      const ranged = !!(item.bound || item.found);
-      const reader = ranged ? readBound : readForUpload;
+      const reader = item.bound ? readBound : readForUpload;
       let read = await reader(item.log, item).catch(err => { if (err.code !== 'ENOENT') throw err; return null; });
       const copy = state.copies[item.log];
       if (!read && copy) { read = await reader(copy.file, item).catch(() => null); fromCopy = !!read; }
       let post, lines = read?.lines;
-      if (read && ranged) {
+      if (read && item.bound) {
         const { check, origin } = read;
-        if (!check.complete || check.sha256 !== item.slice_sha256) throw new Error(`The session log changed since this post was ${item.found ? 'found in' : 'bound to'} it.`);
+        if (!check.complete || check.sha256 !== item.slice_sha256) throw new Error('The session log changed since this post was bound to it.');
         post = postOf(entryId, item);
-        post.withheld ||= (check.neverUpload ? `the session called ${check.neverUpload.tool} at line ${check.neverUpload.line}, at or before the ${item.found ? 'write that carried the post' : 'bound lines'}, and its results are never uploaded` : null)
-          || (isExcluded(origin.parentSessionId) ? VIA_PARENT : null) || (item.found && origin.startsFromSummary ? OPENS_WITH_SUMMARY : null);
+        post.withheld ||= (check.neverUpload ? `the session called ${check.neverUpload.tool} at line ${check.neverUpload.line}, at or before the bound lines, and its results are never uploaded` : null)
+          || (isExcluded(origin.parentSessionId) ? VIA_PARENT : null);
         if (post.withheld && !item.withheld) item.withheld = post.withheld;
       } else if (read) {
         // Decide again whether this trace may be uploaded: an exclusion may have been learned since it was indexed.

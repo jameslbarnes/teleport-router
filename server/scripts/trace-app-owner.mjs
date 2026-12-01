@@ -373,14 +373,22 @@ async function main() {
     if (result.ok) {
       say(result.summary.uploaded ? `  ok  uploaded${result.item?.from_copy ? ' from this machine\'s copy of the session log' : ''}${result.item?.withheld ? ' (withheld by your rules: the record says so and holds nothing else)' : ''}`
         : '  ok  it was uploaded before');
-      if (result.summary.uploaded && result.item?.found_by) say(foundByText(result.item));
       return;
     }
+    if (result.item?.proposed) fail(`${proposalText([result.item])}\nIf it is, link it, then approve the run again:\n  ${linkCommand([result.item])}\nNothing was uploaded or run.`);
     fail(`Could not upload the trace from this machine: ${visible(result.why)}\nNothing ran.`);
   }
 
-  /** How the capture script found a note's session when no receipt named the note: by the Router write that carried it. */
-  const foundByText = t => `      No session holds Router's receipt for this note (it may have been written through another Router connection), so its session was found by the write that ${t.found_by === 'id' ? 'Router\'s answer to which names this note' : 'carried its text'}: ${visible(String(t.log))}, lines ${visible(String(t.lines))}, written with ${visible(String(t.tool))}. If the answer shows that is not the session that led to the note, withhold the answer.`;
+  /** What the capture script proposes for notes that no Router receipt in a session names: the write that carried each
+   *  one's text. Nothing is uploaded until the person confirms, because a note gets one trace, written once. */
+  const proposalText = items => [
+    `${items.length === 1 ? 'No Router receipt for this note is' : `No Router receipt for these ${items.length} notes is`} in this machine's session logs: ${items.length === 1 ? 'it was' : 'they were'} probably written through another Router connection that passed ${items.length === 1 ? 'it' : 'them'} on to Router later. A write in a session carried ${items.length === 1 ? 'its' : 'each one\'s'} text:`,
+    ...items.map(t => { const p = t.proposed; return `  note ${visible(String(t.entry))}: ${visible(String(p.log))}, lines ${p.from_line}-${p.to_line}, ${visible(String(p.tool))} at ${visible(String(p.written_at))}; ${p.how === 'id' ? 'Router\'s receipt for the note answers it' : `${p.chars} characters of the note's text, word for word`}${p.excerpt ? `: "${visible(String(p.excerpt))}..."` : ''}`; }),
+    `A note gets one trace, written once, so ${items.length === 1 ? 'it is' : 'they are'} not uploaded until you confirm that ${items.length === 1 ? 'this is the session' : 'each is the session'} that led to ${items.length === 1 ? 'it' : 'its note'}.`,
+  ].join('\n');
+  /** One command that links every proposed session (the capture script's --bind, repeated). */
+  const linkCommand = items => [`node "${CAPTURE}"`, ...(v['capture-state'] ? [`--state "${v['capture-state']}"`] : []), ...(v.rules ? [`--rules "${v.rules}"`] : []),
+    ...items.map(t => String(t.proposed.bind).replace(/^capture-traces\.mjs /, ''))].join(' ');
 
   /** Uploads the traces of several notes in one pass over this machine's session logs, back to the oldest note's day.
    *  Returns, for each note, null when its trace was uploaded (or was before) and otherwise why it was not. */
@@ -396,15 +404,18 @@ async function main() {
     try { summary = JSON.parse(out.stdout); } catch { /* reported below */ }
     const whole = summary ? null : out.error?.code === 'ETIMEDOUT' ? 'looking through this machine\'s session logs took over an hour and was stopped; nothing ran for this note'
       : ((out.stderr || '').trim().split('\n').slice(-3).join(' ') || `the capture script exited ${out.status}`);
-    for (const t of summary?.traces || []) if (t.uploaded && t.found_by) say(`  note ${t.entry}:\n${foundByText(t)}`);
+    const proposals = (summary?.traces || []).filter(t => t.proposed && entryIds.includes(t.entry));
+    if (proposals.length) say(`${proposalText(proposals)}\nIf ${proposals.length === 1 ? 'it is' : 'each is'}, link ${proposals.length === 1 ? 'it' : 'them all'}, then run the set again:\n  ${linkCommand(proposals)}`);
     return new Map(entryIds.map(id => {
       const item = summary?.traces?.find(t => t.entry === id);
       if (whole) return [id, whole];
+      if (item?.proposed) return [id, PROPOSED];
       if (item?.error) return [id, NOT_INDEXED.test(item.error) ? NO_SESSION : item.error];
       return [id, null];
     }));
   }
-  const NO_SESSION = 'no session on this machine matched this note, by Router\'s receipt or by the write that carried its text';
+  const NO_SESSION = 'no session on this machine matched this note, by Router\'s receipt or by the text it carried';
+  const PROPOSED = 'not uploaded: a session that carried its text waits for you to confirm it (see above)';
 
   async function doRelease(r, traceKey) {
     let reviewed;
@@ -811,8 +822,8 @@ async function main() {
     say('\nThe set:');
     for (const m of open) say(`  ${m.request_id}  note ${m.entry_id}  ${visible(outcomes.get(m.request_id))}`);
     const ran = [...outcomes.values()].filter(o => o.startsWith('ran:') || o.startsWith('already run')).length;
-    const without = [...outcomes.values()].filter(o => o === NO_SESSION).length;
-    say(`\n${ran} of ${open.length} have an answer waiting, seen only by you so far.${without ? ` ${without} matched no session on this machine: their logs may have been deleted (often after 30 days), or the notes were written on another machine.` : ''}`);
+    const without = [...outcomes.values()].filter(o => o === NO_SESSION).length, waiting = [...outcomes.values()].filter(o => o === PROPOSED).length;
+    say(`\n${ran} of ${open.length} have an answer waiting, seen only by you so far.${without ? ` ${without} matched no session on this machine: their logs may have been deleted (often after 30 days), or the notes were written on another machine.` : ''}${waiting ? ` ${waiting} wait for you to confirm the session that carried their text (listed above, with the command that links them).` : ''}`);
     say(`To hold one answer back first: withhold <request>.  To send every waiting answer: release-set ${requestId}`);
     say(`To decline everything in the set that is still open after that: decline-set ${requestId}`);
     return;
