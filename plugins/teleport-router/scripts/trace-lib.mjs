@@ -223,6 +223,146 @@ export function postFinder({ neverUpload = NEVER_UPLOAD_TOOLS, excludedSessions 
   return { push, result, posts };
 }
 
+// ── Finding a post by the write that carried it ──────────────────────────────────────────
+// A post written through another Router connection can reach this Router as a copy, under an ID its session never
+// saw: a connection that copies each post to several Router servers may send the copy only after its own wait. No
+// receipt in the session names that ID, so the write that carried it is looked for instead: a call to a Router write
+// tool, whatever its connection is called, that succeeded and whose answer is Router's receipt for the post or whose
+// input holds the post's text. Text is evidence, not proof, and a post gets one trace, written once: the capture
+// script only proposes such a write, for the person to bind (--bind) if it is the session that led to the post.
+
+const CARRIER_TOOL = /(?:^|__)(?:router_write_entry|router_write|write_to_shared_notebook)$/;
+const CARRIER_HINTS = ['router_write', 'write_to_shared_notebook', 'channel_', 'skill_'];
+const carries = (name, args) => CARRIER_TOOL.test(name) || isWrite(name, args);
+/**
+ * When a write may have carried a post, relative to the time its ID gives: one holding its text from 14 days before
+ * up to 10 minutes after (the copy can arrive after a wait); one answered with its receipt within 10 minutes either
+ * side. A write or post whose time cannot be read carries nothing.
+ */
+export const CARRIER_WINDOW = { beforeMs: 14 * 86_400_000, afterMs: 10 * 60_000, idMs: 10 * 60_000 };
+const squash = text => String(text).normalize('NFC').replace(/\s+/g, ' ').trim();
+function stringsIn(value, out = [], depth = 0) {
+  if (typeof value === 'string') out.push(value);
+  else if (value && typeof value === 'object' && depth < 8) for (const v of Object.values(value)) stringsIn(v, out, depth + 1);
+  return out;
+}
+/** The time at the start of a Router entry ID (milliseconds, in base 36), or null when it does not read as one. */
+export function entryIdTime(entryId) {
+  const at = parseInt(String(entryId).split('-')[0], 36);
+  return Number.isFinite(at) && at >= Date.UTC(2024, 0, 1) && at <= Date.now() + 86_400_000 ? at : null;
+}
+/**
+ * The post a write's answer is Router's receipt for: only an entry ID at the top level of the answer's JSON or its
+ * structured content (receipt.entry_id, or entry_id), never one nested deeper or merely written in the text, which
+ * may name another post (one it replies to, say).
+ */
+function receiptOf(text, structured) {
+  for (const r of [structured, parse(text)]) {
+    if (!r || typeof r !== 'object' || Array.isArray(r)) continue;
+    const id = r.receipt && typeof r.receipt === 'object' ? r.receipt.entry_id : r.entry_id;
+    if (typeof id === 'string' && /^[\w-]{1,160}$/.test(id)) return id;
+  }
+  return null;
+}
+/** The longest text a write's input shares with a (squashed) post, as {chars, text}; chars is 0 under the threshold. */
+function carried(post, input) {
+  let best = { chars: 0, text: '' };
+  for (const s of stringsIn(input)) {
+    const t = squash(s);
+    if (t.length < 40) continue;
+    const shared = post.includes(t) ? t : t.includes(post) ? post : '';
+    if (shared.length > best.chars) best = { chars: shared.length, text: shared };
+  }
+  return best.chars >= 40 && (best.chars >= 200 || best.chars >= 0.6 * post.length) ? best : { chars: 0, text: '' };
+}
+/**
+ * How many characters of a post's text one write carried word for word, any run of whitespace counting as one
+ * space: the longest string in the write's input that the post's text contains, or the whole post when such a
+ * string contains it. 0 when that is under 40 characters, or under both 200 characters and 60% of the post.
+ */
+export const textCarried = (postText, input) => carried(squash(postText), input).chars;
+
+/**
+ * The writes in one session log that may have carried any of several posts, given as {entryId, text}. Push every
+ * line in order (`i` counts from 0), then result() maps each entry ID to its writes, in order: {how: 'id' when the
+ * answer is Router's receipt for the post (see receiptOf), else 'text'; chars and excerpt, how much of its
+ * text the input carried (see textCarried) and the start of that text; tool; callId; at, the timestamp of the record
+ * that holds the answer, as the log wrote it; firstLine, lastLine}. A write that failed is none of them, and neither
+ * is one whose answer only mentions the ID. The lines are what a trace of the post would hold: from the line after
+ * the log's previous write that succeeded (or the first line) to the line of its answer.
+ */
+export function carrierFinder(targets) {
+  const want = targets.map(t => ({ entryId: t.entryId, post: squash(t.text || ''), at: entryIdTime(t.entryId), found: [] }));
+  const pending = new Map();
+  let first = 0;
+  function consider(w, line) {
+    const when = Date.parse(w.at), receiptFor = receiptOf(w.answer, w.structured);
+    for (const t of want) {
+      if (t.at === null || !Number.isFinite(when)) continue;
+      const named = receiptFor === t.entryId && Math.abs(when - t.at) <= CARRIER_WINDOW.idMs;
+      const text = t.post && when >= t.at - CARRIER_WINDOW.beforeMs && when <= t.at + CARRIER_WINDOW.afterMs ? carried(t.post, w.input) : { chars: 0, text: '' };
+      if (named || text.chars) t.found.push({ how: named ? 'id' : 'text', chars: text.chars, excerpt: text.text.slice(0, 160), tool: w.tool, callId: w.callId,
+        at: String(w.at), firstLine: first, lastLine: line });
+    }
+    first = line + 1;
+  }
+  const push = (raw, i) => {
+    let relevant = CARRIER_HINTS.some(h => raw.includes(h));
+    if (!relevant && pending.size) for (const id of pending.keys()) if (raw.includes(id)) { relevant = true; break; }
+    if (!relevant) return;
+    const record = parse(raw);
+    const call = codexMcpCall(record);
+    if (call) {
+      const name = `mcp__${call.server}__${call.tool}`, args = typeof call.arguments === 'string' ? parse(call.arguments) : call.arguments;
+      if (!carries(name, args) || call.status !== 'completed' || call.error || call.result?.isError || call.result?.is_error) return;
+      const answer = (Array.isArray(call.result?.content) ? call.result.content : []).map(c => (c && typeof c.text === 'string') ? c.text : '').join('');
+      consider({ tool: name, callId: typeof call.id === 'string' ? call.id : null, at: record.timestamp, input: args,
+        answer, structured: call.result?.structuredContent }, i);
+      return;
+    }
+    for (const block of blocksOf(record)) {
+      if (block.type === 'tool_use' && typeof block.name === 'string' && typeof block.id === 'string') {
+        if (carries(block.name, block.input)) pending.set(block.id, { tool: block.name, input: block.input, at: record.timestamp });
+      } else if (block.type === 'tool_result' && pending.has(block.tool_use_id)) {
+        const w = pending.get(block.tool_use_id);
+        pending.delete(block.tool_use_id);
+        if (block.is_error) continue;
+        consider({ ...w, at: record.timestamp ?? w.at, callId: block.tool_use_id, answer: resultText(block),
+          structured: record.mcpMeta?.structuredContent ?? record.toolUseResult?.structuredContent }, i);
+      }
+    }
+  };
+  return { push, result: () => new Map(want.map(t => [t.entryId, t.found])) };
+}
+
+/**
+ * Of the writes found for one post in all the logs read ({...write, path, mtimeMs}), the one to propose: the only
+ * one answered with its receipt, or else the one that carried the most of its text, when that is at least half as
+ * much again as the most any write in another log carried. Within one log, the first of equal writes, so that the
+ * lines proposed hold the work that led to the text. The same call read in two logs (a resumed session repeats its
+ * history) counts once, in the log that changed first.
+ * Returns {write}, or {closest: up to three writes for the person to choose between}, or {} when none carried it.
+ */
+export function chooseCarrier(found) {
+  const calls = new Map();
+  for (const f of found) {
+    const key = f.callId ? `call ${f.callId}` : `line ${f.path} ${f.lastLine}`, was = calls.get(key);
+    if (!was || f.mtimeMs < was.mtimeMs) calls.set(key, f);
+  }
+  const all = [...calls.values()], named = all.filter(f => f.how === 'id');
+  if (named.length === 1) return { write: named[0] };
+  if (named.length > 1) return { closest: named.slice(0, 3) };
+  const best = new Map();
+  for (const f of all) {
+    const was = best.get(f.path);
+    if (!was || f.chars > was.chars || (f.chars === was.chars && f.lastLine < was.lastLine)) best.set(f.path, f);
+  }
+  const ranked = [...best.values()].sort((a, b) => b.chars - a.chars);
+  if (!ranked.length) return {};
+  if (ranked.length > 1 && ranked[0].chars < 1.5 * ranked[1].chars) return { closest: ranked.slice(0, 3) };
+  return { write: ranked[0] };
+}
+
 /**
  * Which session a log belongs to, which session started it, and whether it opens with carried-over history.
  * `logSessionId` names this log itself; a caller that records it with `parentSessionId` for every log can

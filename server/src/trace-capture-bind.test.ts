@@ -11,7 +11,7 @@ import { openPart, checkPartMeta } from './trace-envelope.js';
 import { runAppStep, APP_RUNTIME } from './trace-app.js';
 // The capture client ships with the plugin as plain JavaScript.
 // @ts-ignore
-import { bindCheck, sessionReader, buildTrace, findPosts, sealFull, readTrace, publicKeyOf } from '../../plugins/teleport-router/scripts/trace-lib.mjs';
+import { bindCheck, sessionReader, buildTrace, findPosts, sealFull, readTrace, publicKeyOf, textCarried, chooseCarrier, carrierFinder } from '../../plugins/teleport-router/scripts/trace-lib.mjs';
 
 const CLI = resolve('../plugins/teleport-router/scripts/capture-traces.mjs');
 const sha = (text: string) => createHash('sha256').update(text).digest('hex');
@@ -120,6 +120,8 @@ describe('Binding a post to lines of a session log (the library)', () => {
 const ownerKey = '0x' + randomBytes(32).toString('hex'), ownerDid = 'did:pkh:eip155:1:0x' + '34'.repeat(20);
 const stored = new Map<string, any>();
 const pointerAnswers = new Map<string, [number, unknown]>();
+/** The text of posts, as Router gives it to their author (GET /api/entry/<id>). */
+const posts = new Map<string, string>();
 let routerUrl = '', server: Server;
 beforeAll(async () => {
   server = createServer((req, res) => {
@@ -128,6 +130,11 @@ beforeAll(async () => {
     req.on('end', () => {
       const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
       const send = (status: number, value: unknown) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); };
+      if (req.method === 'GET' && req.url?.startsWith('/api/entry/')) {
+        if (req.headers.authorization !== 'Bearer synthetic-router-key-0123456789') return send(401, { error: 'Sign in' });
+        const id = decodeURIComponent(req.url.slice('/api/entry/'.length));
+        return posts.has(id) ? send(200, { id, content: posts.get(id) }) : send(404, { error: 'Entry not found' });
+      }
       if (req.url === '/api/traces/owner') return send(200, { owner_public_key: publicKeyOf(ownerKey), owner_did: ownerDid, handle: 'member', space: 'space' });
       if (req.url === '/api/traces') { if (stored.has(body.entry_id)) return send(409, { error: 'This post already has its trace.' }); stored.set(body.entry_id, body.full); return send(200, { full_sha256: body.full.meta.sha256 }); }
       if (req.url === '/api/traces/get') { const full = stored.get(body.entry_id); return full ? send(200, { ...full, owner_did: ownerDid }) : send(404, { error: 'Not found' }); }
@@ -381,6 +388,215 @@ describe('capture-traces.mjs --list-sessions', () => {
       expect(rows[1]).toMatchObject({ session_id: 'codex-thread', agent: 'codex', person_turns: 1, tool_calls: 2, lines: 6, posts_made_here: 1, never_upload_from_line: null, bind_whole_log_withheld: null });
       expect(rows[1].first_timestamp < rows[1].last_timestamp).toBe(true);
       expect(await readFile(join(s.home, 'state', 'state.json'), 'utf8')).toBe(before);
+    } finally { await s.done(); }
+  });
+});
+
+// ── A post written through another Router connection ──────────────────────────────────────
+
+const COPYING = 'mcp__router-copies__router_write';
+/** An entry ID as Router makes one, for a time on 2026-10-01 (UTC). */
+const idAt = (hour: number, minute: number, suffix: string) => `${Date.UTC(2026, 9, 1, hour, minute).toString(36)}-${suffix}`;
+/** A sweep that reaches back to 2026-10-01, where these sessions and posts are. */
+const reachBack = () => String(Math.ceil((Date.now() - Date.UTC(2026, 9, 1)) / 86_400_000) + 3);
+const summary = 'The nightly build now reuses its dependency cache, so a clean run finishes in four minutes instead of twenty.';
+const title = 'Build cache: from twenty minutes to four';
+const body = 'The cache key now covers the lockfile and the compiler version, so a change to either rebuilds what it must. '.repeat(3)
+  + 'A cold run on a fresh machine still takes twenty minutes; every later run reuses what it can and checks the rest.';
+/** The post as a connection that copies it on might pass it to Router: its parts joined into one text. */
+const copied = `${summary}\n\n# ${title}\n\n${body}`;
+/** A session that posts once through the plugin, then the post above through a connection that copies it on. */
+function copyingSession(session: string, answer = JSON.stringify({ ok: true, primary: { id: 'primary-host-id' } })) {
+  const c = claude(session);
+  return [
+    c.user('make the nightly build faster'),                                             // 1
+    c.use('t1', 'Bash', { command: 'npm run build' }),                           // 2
+    c.result('t1', 'stored'),                                                        // 3
+    c.use(`w0-${session}`, WRITE, { entry: 'An earlier note from this session.' }), // 4
+    c.result(`w0-${session}`, receipt(`earlier-${session}`)),                        // 5
+    c.say('Posting the demo.'),                                                      // 6
+    c.use(`s1-${session}`, COPYING, { summary, oneliner: title, entry: body }),   // 7
+    c.result(`s1-${session}`, answer),                                               // 8
+    c.user('thanks'),                                                                // 9
+  ];
+}
+
+// The owner tool as authors run it: the plugin's bundle, which needs no server build (scripts/build-trace-owner.mjs --check
+// keeps it in step with server/scripts/trace-app-owner.mjs).
+const OWNER = resolve('../plugins/teleport-router/scripts/trace-app-owner.mjs');
+/** The owner tool itself, on the scratch home's capture state and rules. */
+const owner = (s: Awaited<ReturnType<typeof scratch>>, args: string[]) => new Promise<{ code: number; stdout: string; stderr: string }>(done =>
+  execFile(process.execPath, [OWNER, ...args, '--capture-state', join(s.home, 'state', 'state.json'), '--rules', join(s.home, 'rules.json')],
+    { env: { ...process.env, HOME: s.home, USERPROFILE: s.home }, timeout: 60_000 },
+    (err, stdout, stderr) => done({ code: err ? (typeof (err as any).code === 'number' ? (err as any).code : 1) : 0, stdout, stderr })));
+
+describe('Finding a post by the write that carried it', () => {
+  it('counts the text a write carried word for word, whitespace aside, and nothing under the threshold', () => {
+    expect(textCarried(copied, { summary, oneliner: title, entry: body })).toBe(body.replace(/\s+/g, ' ').trim().length);
+    expect(textCarried(copied.replace(/\n\n/g, '\n \n'), { entry: body.replace(/ /g, '\n') })).toBeGreaterThan(200);
+    const short = 'A short note about the build cache, under two hundred characters but whole.';
+    expect(textCarried(short, { entry: `Draft: ${short} (sent)` })).toBe(short.length);
+    expect(textCarried(body, { entry: body.slice(0, 150) })).toBe(0);
+    expect(textCarried(copied, { entry: 'An unrelated note about something else entirely, long enough to count.' })).toBe(0);
+  });
+
+  it('proposes the write answered with the post\'s receipt, or one that carried clearly more of its text than any in another log', () => {
+    const w = (path: string, how: string, chars: number, callId: string, mtimeMs = 1, lastLine = 5) => ({ path, how, chars, callId, mtimeMs, firstLine: 0, lastLine, tool: COPYING, at: null });
+    expect(chooseCarrier([w('a', 'text', 900, 'c1'), w('b', 'id', 0, 'c2')]).write.path).toBe('b');
+    expect(chooseCarrier([w('a', 'text', 900, 'c1'), w('b', 'text', 400, 'c2')]).write.path).toBe('a');
+    expect(chooseCarrier([w('a', 'text', 900, 'c1'), w('b', 'text', 700, 'c2')]).closest.map((x: any) => x.path)).toEqual(['a', 'b']);
+    // The same text written twice in one session: the first write, so the lines hold the work that led to it.
+    expect(chooseCarrier([w('a', 'text', 900, 'c2', 1, 9), w('a', 'text', 900, 'c1', 1, 5)]).write.callId).toBe('c1');
+    // A resumed session repeats the call: it counts once, in the log that changed first.
+    expect(chooseCarrier([w('resumed', 'text', 900, 'c1', 2), w('original', 'text', 900, 'c1', 1)]).write.path).toBe('original');
+    expect(chooseCarrier([])).toEqual({});
+  });
+
+  it('counts a receipt for the post, not a mention of its ID or one nested in another receipt, and nothing whose time cannot be read', () => {
+    const c = claude('receipt-session');
+    const id = (line: string, tag: string) => `${Date.parse(JSON.parse(line).timestamp).toString(36)}-${tag}`;
+    const lines = [c.use('a', COPYING, { entry: 'short' }), c.result('a', 'PLACEHOLDER'), c.use('b', COPYING, { entry: 'short' }), c.result('b', 'PLACEHOLDER'),
+      c.use('c', COPYING, { entry: 'short' }), c.result('c', 'PLACEHOLDER')];
+    const receiptId = id(lines[1], 'rcpt01'), mentionedId = id(lines[3], 'ment01'), nestedId = id(lines[5], 'nest01');
+    const asText = (value: string) => value.replace(/"/g, '\\"');
+    lines[1] = lines[1].replace('PLACEHOLDER', asText(receipt(receiptId)));
+    lines[3] = lines[3].replace('PLACEHOLDER', asText(`Posted, in reply to ${mentionedId}. Entry ID: ${mentionedId}`));
+    lines[5] = lines[5].replace('PLACEHOLDER', asText(JSON.stringify({ receipt: { entry_id: 'a-new-post' }, previous: { entry_id: nestedId } })));
+    const finder = carrierFinder([receiptId, mentionedId, nestedId, 'not-a-time'].map(entryId => ({ entryId, text: 'unrelated text' })));
+    lines.forEach((line, i) => finder.push(line, i));
+    const found = finder.result();
+    expect(found.get(receiptId)).toMatchObject([{ how: 'id', callId: 'a', firstLine: 0, lastLine: 1 }]);
+    expect(found.get(mentionedId)).toEqual([]);
+    expect(found.get(nestedId)).toEqual([]);
+    expect(found.get('not-a-time')).toEqual([]);
+  });
+
+  it('reads a Codex call and its answer from one record, and skips a write that failed', () => {
+    const id = idAt(11, 30, 'codex1');
+    const codex = (n: number, item: Record<string, unknown>) => JSON.stringify({ timestamp: `2026-10-01T10:0${n}:00Z`, type: 'event_msg',
+      payload: { type: 'item_completed', thread_id: 't', item: { type: 'McpToolCall', server: 'copies', tool: 'router_write', arguments: JSON.stringify({ entry: body }), ...item } } });
+    const finder = carrierFinder([{ entryId: id, text: copied }]);
+    [codex(1, { id: 'm1', status: 'failed', error: 'refused' }), codex(2, { id: 'm2', status: 'completed', result: { content: [{ type: 'text', text: 'ok' }] } })]
+      .forEach((line, i) => finder.push(line, i));
+    expect(finder.result().get(id)).toEqual([{ how: 'text', chars: body.length, excerpt: body.slice(0, 160), tool: 'mcp__copies__router_write', callId: 'm2',
+      at: '2026-10-01T10:02:00Z', firstLine: 0, lastLine: 1 }]);
+  });
+});
+
+describe('capture-traces.mjs --upload, for a post written through another Router connection', () => {
+  it('proposes the session whose write carried the post\'s text, uploads nothing, and uploads it once the person binds it', async () => {
+    const s = await scratch();
+    try {
+      const id = idAt(11, 30, 'copied');   // the copy reached Router after the session's own write
+      posts.set(id, copied);
+      // A "$" in the log's path must reach the bind exactly: only the post's ID passes a command line.
+      const folder = join(s.projects, 'work$HOME');
+      await mkdir(folder, { recursive: true });
+      const lines = copyingSession('copying-session'), path = await s.log(lines, 'copying-session.jsonl', folder);
+      const r = await s.run(['--upload', id, '--days', reachBack(), '--owner-key-file', join(s.home, 'owner.key')]);
+      expect(r.code).toBe(1);
+      expect(r.json).toMatchObject({ uploaded: 0, proposed: 1 });
+      const item = r.json.traces.find((t: any) => t.entry === id);
+      expect(item.proposed).toEqual({ how: 'text', log: path, from_line: 6, to_line: 8, tool: COPYING, written_at: JSON.parse(lines[7]).timestamp,
+        chars: body.length, excerpt: body.slice(0, 160), bind: `capture-traces.mjs --bind-proposed ${id}` });
+      expect(item.error).toContain('Nothing was uploaded');
+      expect(item.error).not.toContain('No session log on this machine is indexed');
+      expect((await s.state()).index[id]).toBeUndefined();
+      expect((await s.state()).proposed[id]).toMatchObject({ log: path, from_line: 6, to_line: 8, slice_sha256: sha(lines.slice(5, 8).join('\n')) });
+      expect(stored.has(id)).toBe(false);
+      // The plugin's own post in the same session is still found by its receipt.
+      expect((await s.state()).index['earlier-copying-session']).toMatchObject({ first_line: 0, last_line: 4 });
+      // The person confirms, through the owner tool: it binds exactly the proposed lines, and the next upload sends them.
+      const linked = await owner(s, ['link', '--note', id]);
+      expect(linked.code, linked.stdout + linked.stderr).toBe(0);
+      expect(linked.stdout).toContain(`note ${id}: linked to ${path}, lines 6-8`);
+      const { index, proposed } = await s.state();
+      expect(index[id]).toMatchObject({ log: path, first_line: 5, last_line: 7, bound: { work_to: JSON.parse(lines[7]).timestamp } });
+      expect(proposed[id]).toBeUndefined();
+      const up = await s.run(['--upload', id, '--owner-key-file', join(s.home, 'owner.key')]);
+      expect(up.code, up.stdout + up.stderr).toBe(0);
+      expect(up.json.uploaded).toBe(1);
+      const out = join(s.home, 'opened.json');
+      expect((await s.run(['--open', id, '--owner-key-file', join(s.home, 'owner.key'), '--out', out])).code).toBe(0);
+      const trace = JSON.parse(await readFile(out, 'utf8'));
+      expect(trace).toMatchObject({ kind: 'router-post-trace', entry_id: id, session_id: 'copying-session', bound: true });
+      expect(trace.records).toHaveLength(3);
+    } finally { await s.done(); }
+  });
+
+  it('refuses to link a proposal whose lines changed since it was shown, and one that was never made', async () => {
+    const s = await scratch();
+    try {
+      const id = idAt(11, 30, 'stale');
+      posts.set(id, copied);
+      const lines = copyingSession('stale-session'), path = await s.log(lines, 'stale-session.jsonl');
+      expect((await s.run(['--upload', id, '--days', reachBack(), '--owner-key-file', join(s.home, 'owner.key')])).json.proposed).toBe(1);
+      lines[5] = lines[5].replace('Posting the demo.', 'Posting something else.');
+      await writeFile(path, lines.join('\n') + '\n');
+      const linked = await owner(s, ['link', '--note', id, '--note', 'never-proposed']);
+      expect(linked.code).toBe(2);   // the owner tool's exit code for a refusal
+      expect(linked.stdout).toContain(`note ${id}: not linked. Not bound: Lines 6-8 of ${path} changed since they were proposed`);
+      expect(linked.stdout).toContain('note never-proposed: not linked. Not bound: no session is proposed for this post on this machine');
+      expect((await s.state()).index[id]).toBeUndefined();
+    } finally { await s.done(); }
+  });
+
+  it('proposes none when writes in two sessions carried the text equally, and lists them for the person to bind', async () => {
+    const s = await scratch();
+    try {
+      const id = idAt(11, 30, 'twice');
+      posts.set(id, copied);
+      const a = await s.log(copyingSession('first-session'), 'first-session.jsonl');
+      const b = await s.log(copyingSession('second-session'), 'second-session.jsonl');
+      const r = await s.run(['--upload', id, '--days', reachBack(), '--owner-key-file', join(s.home, 'owner.key')]);
+      expect(r.code).toBe(1);
+      const item = r.json.traces.find((t: any) => t.entry === id);
+      expect(item.proposed).toBeUndefined();
+      expect(item.error).toContain('writes in more than one session carried its text');
+      expect(item.error).toContain(a); expect(item.error).toContain(b);
+      expect(item.error).toContain(`--bind ${id}`);
+      expect((await s.state()).index[id]).toBeUndefined();
+      expect(stored.has(id)).toBe(false);
+    } finally { await s.done(); }
+  });
+
+  it('does not propose a write made after the post, and says the post matched no session', async () => {
+    const s = await scratch();
+    try {
+      const id = idAt(9, 0, 'earlier');   // posted before this session began
+      posts.set(id, copied);
+      await s.log(copyingSession('later-session'), 'later-session.jsonl');
+      const r = await s.run(['--upload', id, '--days', reachBack(), '--owner-key-file', join(s.home, 'owner.key')]);
+      expect(r.code).toBe(1);
+      expect(r.json.traces[0].error).toMatch(/^No session log on this machine is indexed for that post\. No Router write in the 0 session logs/);
+      expect(r.json.traces[0].proposed).toBeUndefined();
+    } finally { await s.done(); }
+  });
+
+  it('proposes the write answered with Router\'s receipt for the post, whatever its text', async () => {
+    const s = await scratch();
+    try {
+      const lines = copyingSession('receipt-session', 'PLACEHOLDER');
+      const id = `${Date.parse(JSON.parse(lines[7]).timestamp).toString(36)}-named1`;
+      lines[7] = lines[7].replace('PLACEHOLDER', receipt(id).replace(/"/g, '\\"'));
+      posts.set(id, 'A different text that this session never wrote, long enough to have been looked for here.');
+      await s.log(lines, 'receipt-session.jsonl');
+      const r = await s.run(['--upload', id, '--days', reachBack(), '--owner-key-file', join(s.home, 'owner.key')]);
+      expect(r.json.traces.find((t: any) => t.entry === id).proposed).toMatchObject({ how: 'id', from_line: 6, to_line: 8, chars: 0 });
+      expect(stored.has(id)).toBe(false);
+    } finally { await s.done(); }
+  });
+
+  it('leaves the search by text to a run whose sweep reaches back to the post', async () => {
+    const s = await scratch();
+    try {
+      const id = idAt(11, 30, 'old');
+      posts.set(id, copied);
+      await s.log(copyingSession('old-copying-session'), 'old-copying-session.jsonl');
+      const r = await s.run(['--upload', id, '--owner-key-file', join(s.home, 'owner.key')]);   // the default two days
+      expect(r.code).toBe(1);
+      expect(r.json.proposed).toBeUndefined();
+      expect(r.json.traces[0].error).toBe('No session log on this machine is indexed for that post. Try a larger --days.');
     } finally { await s.done(); }
   });
 });
