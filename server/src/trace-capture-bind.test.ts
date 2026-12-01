@@ -421,7 +421,9 @@ function copyingSession(session: string, answer = JSON.stringify({ ok: true, pri
   ];
 }
 
-const OWNER = resolve('scripts/trace-app-owner.mjs');
+// The owner tool as authors run it: the plugin's bundle, which needs no server build (scripts/build-trace-owner.mjs --check
+// keeps it in step with server/scripts/trace-app-owner.mjs).
+const OWNER = resolve('../plugins/teleport-router/scripts/trace-app-owner.mjs');
 /** The owner tool itself, on the scratch home's capture state and rules. */
 const owner = (s: Awaited<ReturnType<typeof scratch>>, args: string[]) => new Promise<{ code: number; stdout: string; stderr: string }>(done =>
   execFile(process.execPath, [OWNER, ...args, '--capture-state', join(s.home, 'state', 'state.json'), '--rules', join(s.home, 'rules.json')],
