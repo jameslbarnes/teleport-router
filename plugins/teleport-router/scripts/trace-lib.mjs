@@ -251,6 +251,19 @@ export function entryIdTime(entryId) {
   const at = parseInt(String(entryId).split('-')[0], 36);
   return Number.isFinite(at) && at >= Date.UTC(2024, 0, 1) && at <= Date.now() + 86_400_000 ? at : null;
 }
+/**
+ * The post a write's answer is Router's receipt for: only an entry ID at the top level of the answer's JSON or its
+ * structured content (receipt.entry_id, or entry_id), never one nested deeper or merely written in the text, which
+ * may name another post (one it replies to, say).
+ */
+function receiptOf(text, structured) {
+  for (const r of [structured, parse(text)]) {
+    if (!r || typeof r !== 'object' || Array.isArray(r)) continue;
+    const id = r.receipt && typeof r.receipt === 'object' ? r.receipt.entry_id : r.entry_id;
+    if (typeof id === 'string' && /^[\w-]{1,160}$/.test(id)) return id;
+  }
+  return null;
+}
 /** The longest text a write's input shares with a (squashed) post, as {chars, text}; chars is 0 under the threshold. */
 function carried(post, input) {
   let best = { chars: 0, text: '' };
@@ -272,7 +285,7 @@ export const textCarried = (postText, input) => carried(squash(postText), input)
 /**
  * The writes in one session log that may have carried any of several posts, given as {entryId, text}. Push every
  * line in order (`i` counts from 0), then result() maps each entry ID to its writes, in order: {how: 'id' when the
- * answer is Router's receipt for the post (as entryIdFrom reads one), else 'text'; chars and excerpt, how much of its
+ * answer is Router's receipt for the post (see receiptOf), else 'text'; chars and excerpt, how much of its
  * text the input carried (see textCarried) and the start of that text; tool; callId; at, the timestamp of the record
  * that holds the answer, as the log wrote it; firstLine, lastLine}. A write that failed is none of them, and neither
  * is one whose answer only mentions the ID. The lines are what a trace of the post would hold: from the line after
@@ -283,7 +296,7 @@ export function carrierFinder(targets) {
   const pending = new Map();
   let first = 0;
   function consider(w, line) {
-    const when = Date.parse(w.at), receiptFor = entryIdFrom(w.answer, w.structured);
+    const when = Date.parse(w.at), receiptFor = receiptOf(w.answer, w.structured);
     for (const t of want) {
       if (t.at === null || !Number.isFinite(when)) continue;
       const named = receiptFor === t.entryId && Math.abs(when - t.at) <= CARRIER_WINDOW.idMs;

@@ -37,8 +37,9 @@
 // is called, whose input holds at least 200 characters of the post's text word for word (or 60% of a short post), or
 // whose answer is Router's receipt for the post, made from 14 days before the post up to 10 minutes after it. Nothing
 // found this way is uploaded, since a post gets one trace and text is evidence, not proof: the run reports the write
-// (its lines, its time and the start of the text it carried) with the --bind command that links it, for the person to
-// run if it is the session that led to the post. When writes in several sessions fit about equally, they are listed.
+// (its lines, its time and the start of the text it carried) and keeps it as a proposal, and --bind-proposed
+// <entry-id> binds exactly those lines once the person confirms it is the session that led to the post (refused if
+// the lines changed since). When writes in several sessions fit about equally, they are listed and none is proposed.
 //
 //   node capture-traces.mjs                       index new posts and copy their log lines; sends nothing
 //   node capture-traces.mjs --pointers            also tell Router which posts have a trace on this machine
@@ -84,6 +85,9 @@
 //                                                 not uploaded is re-bound to the lines given; a pointer Router already
 //                                                 holds for it keeps its first fingerprint. Whether the post is yours is
 //                                                 Router's check when its pointer registers or its trace uploads.
+//   node capture-traces.mjs --bind-proposed <entry-id>
+//                                                 bind the session an earlier --upload proposed for that post (see above):
+//                                                 the same log and lines, refused if they changed. Repeat for several posts.
 // Options:
 //   --key-file <file>        file holding your Router key (or set ROUTER_KEY); needed to register pointers, upload
 //                            or open. In the plugin's hook, the key you gave the plugin is used.
@@ -129,7 +133,7 @@ const fail = message => { console.error(message); process.exit(1); };
 // file name that looks like "--upload" cannot switch on an upload. A value that starts with "-" needs the
 // --option=value form. Unknown options and stray arguments stop the run.
 const STRING = ['router', 'state', 'days', 'key-file', 'rules', 'owner-key-file', 'owner-public-key', 'agent-public-key', 'release-key', 'open', 'out'];
-const LISTS = ['projects', 'log', 'never-upload', 'upload', 'bind', 'session', 'from-line', 'to-line'];
+const LISTS = ['projects', 'log', 'never-upload', 'upload', 'bind', 'session', 'from-line', 'to-line', 'bind-proposed'];
 const FLAGS = ['pointers', 'pointers-only', 'upload-all', 'extraction-copy', 'no-links', 'list-sessions'];
 let parsed, tokens;
 try {
@@ -142,10 +146,14 @@ const values = name => parsed[name.slice(2)] || [];
 // --pointers-only is what the plugin's hook runs: it can index, copy and register pointers, and nothing else.
 if (flag('--pointers-only')) {
   const other = ['--upload', '--upload-all', '--open', '--extraction-copy', '--owner-key-file', '--owner-public-key', '--agent-public-key', '--release-key', '--out',
-    '--bind', '--session', '--from-line', '--to-line', '--list-sessions']
+    '--bind', '--session', '--from-line', '--to-line', '--list-sessions', '--bind-proposed']
     .filter(name => { const v = parsed[name.slice(2)]; return v !== undefined && v !== false && !(Array.isArray(v) && !v.length); });
   if (other.length) fail(`--pointers-only cannot be combined with ${other.join(', ')}. Nothing was read or sent.`);
 }
+// --bind-proposed <entry-id> binds the session an earlier --upload proposed for that post (section 1c), exactly as it
+// was proposed: the same log and lines, refused if those lines changed since. Only entry IDs pass the command line.
+const bindProposed = [...new Set(values('--bind-proposed'))];
+for (const id of bindProposed) if (!/^[\w-]{1,160}$/.test(id)) fail(`--bind-proposed needs a post's entry ID, not "${String(id).slice(0, 40)}". Nothing was read or sent.`);
 // Each --bind starts a group: the --log or --session, --from-line and --to-line after it, up to the next --bind, are
 // that bind's own. A --log before any --bind is the general one (read only this log).
 const binds = [], generalLogs = [];
@@ -172,7 +180,7 @@ for (const b of binds) {
 }
 if (binds.length && new Set(binds.map(b => b.entryId)).size !== binds.length) fail('The same post is named by two --bind options. Nothing was read or sent.');
 if (flag('--list-sessions')) {
-  const other = ['--bind', '--upload', '--upload-all', '--open', '--pointers', '--extraction-copy'].filter(name => { const v = parsed[name.slice(2)]; return v !== undefined && v !== false && !(Array.isArray(v) && !v.length); });
+  const other = ['--bind', '--bind-proposed', '--upload', '--upload-all', '--open', '--pointers', '--extraction-copy'].filter(name => { const v = parsed[name.slice(2)]; return v !== undefined && v !== false && !(Array.isArray(v) && !v.length); });
   if (other.length) fail(`--list-sessions only lists; it cannot be combined with ${other.join(', ')}. Nothing was read or sent.`);
 }
 const pointersAsked = flag('--pointers') || flag('--pointers-only');
@@ -233,7 +241,7 @@ const existing = await readFile(statePath, 'utf8').catch(err => err.code === 'EN
 if (existing !== null) { try { saved = JSON.parse(existing); } catch { await stop(`${statePath} is damaged and was left untouched. Restore it or move it aside, then run again.`); } }
 if (!saved || typeof saved !== 'object' || Array.isArray(saved)) await stop(`${statePath} is damaged and was left untouched.`);
 const state = { v: 1, owner: null, index: {}, traces: {}, sessions: {}, copies: {}, pointers: {}, unchanged: {}, ...saved };
-state.copies ||= {}; state.pointers ||= {}; state.unchanged ||= {};
+state.copies ||= {}; state.pointers ||= {}; state.unchanged ||= {}; state.proposed ||= {};
 // This machine's own copies of indexed log lines, for when the agent has cleaned up the original logs.
 const copiesDir = join(dirname(statePath), 'copies');
 const saveState = async () => { const tmp = `${statePath}.${process.pid}.tmp`; await writeFile(tmp, JSON.stringify(state, null, 1)); await rename(tmp, statePath); };
@@ -278,7 +286,7 @@ try {
   const defaultRoots = () => [join(homedir(), '.claude', 'projects'), ...(process.env.CLAUDE_CONFIG_DIR ? [join(process.env.CLAUDE_CONFIG_DIR, 'projects')] : []),
     join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'sessions')];
   // A run that binds posts reads only the logs it was given, unless --projects or --days asks for the usual sweep as well.
-  if (!roots.length && !only.length && !(binds.length && !value('--days'))) roots.push(...defaultRoots());
+  if (!roots.length && !only.length && !((binds.length || bindProposed.length) && !value('--days'))) roots.push(...defaultRoots());
   // --list-sessions looks further back by default: it is how an agent finds earlier sessions to bind posts to.
   const listDays = value('--days') ? days : 30;
   const cutoff = Date.now() - (flag('--list-sessions') ? listDays : days) * 86400_000, MAX_LOG_BYTES = 400 * 1024 * 1024;
@@ -535,6 +543,7 @@ try {
     const c = check.result();
     if (!c.complete) throw new Error(`${path} changed while it was read. Try again.`);
     if (!c.records) throw new Error(`Lines ${from}-${to} of ${path} hold no records.`);
+    if (b.expectSha && c.sha256 !== b.expectSha) throw new Error(`Lines ${from}-${to} of ${path} changed since they were proposed. Ask for the trace again, so its session is looked for anew.`);
     const withheld = c.neverUpload ? `the session called ${c.neverUpload.tool} at line ${c.neverUpload.line}, at or before the bound lines, and its results are never uploaded`
       : isExcluded(r.parentSessionId) ? VIA_PARENT : undefined;
     state.index[b.entryId] = { agent: r.kind, log: path, first_line: first, last_line: last, session_id: r.sessionId, posted_at: null, previous_entry_id: null,
@@ -559,7 +568,19 @@ try {
       report.push(done);
     } catch (err) { bindTotals.binds_refused++; report.push({ entry: b.entryId, error: `Not bound: ${err.message}` }); }
   }
-  if (binds.length) Object.assign(totals, bindTotals);
+  // A session proposed for a post by an earlier run (section 1c), bound now that the person confirmed it.
+  for (const entryId of bindProposed) {
+    const p = state.proposed[entryId];
+    if (!p) { bindTotals.binds_refused++; report.push({ entry: entryId, error: 'Not bound: no session is proposed for this post on this machine. Ask for its trace again to look for one.' }); continue; }
+    try {
+      const done = await bindOne({ entryId, log: p.log, from: p.from_line, to: p.to_line, expectSha: p.slice_sha256 });
+      if (done.unchanged) bindTotals.binds_unchanged++;
+      else { bindTotals.bound++; if (done.withheld) bindTotals.binds_withheld++; if (done.replaced_automatic) bindTotals.binds_replaced_automatic++; }
+      delete state.proposed[entryId];
+      report.push({ ...done, from_proposal: true });
+    } catch (err) { bindTotals.binds_refused++; report.push({ entry: entryId, error: `Not bound: ${err.message}` }); }
+  }
+  if (binds.length || bindProposed.length) Object.assign(totals, bindTotals);
 
   // 1c. A post named with --upload that no receipt indexed may have been written through another Router connection,
   // which can bring it to this Router as a copy under an ID its session never saw (see "Finding a post by the write
@@ -616,12 +637,19 @@ try {
       for (const [entryId, writes] of finder.result()) found.get(entryId).push(...writes.map(w => ({ ...w, path: log.path, mtimeMs: log.mtimeMs })));
     }
     const where = w => `${w.path}, lines ${w.firstLine + 1}-${w.lastLine + 1} (${w.tool}, ${w.at})`;
-    const bindCommand = (entryId, w) => `capture-traces.mjs --bind ${entryId} --log "${w.path.replace(/"/g, '\\"')}" --from-line ${w.firstLine + 1} --to-line ${w.lastLine + 1}`;
     for (const t of targets) {
       const choice = chooseCarrier(found.get(t.entryId)), w = choice.write;
       if (w) {
-        const bind = bindCommand(t.entryId, w);
-        proposed.set(t.entryId, { how: w.how, log: w.path, from_line: w.firstLine + 1, to_line: w.lastLine + 1, tool: w.tool, written_at: w.at, chars: w.chars, excerpt: w.excerpt, bind });
+        // The fingerprint of the proposed lines, kept with the proposal, so that --bind-proposed binds exactly what the
+        // person was shown (and nothing passes a shell but the post's ID).
+        const check = bindCheck({ first: w.firstLine, last: w.lastLine, neverUpload });
+        await eachLine(w.path, (line, i) => check.push(line, i)).catch(() => null);
+        const c = check.result();
+        if (!c.complete) { notFound.set(t.entryId, `A write in ${where(w)} carried this post's text, but that log changed while it was read. Nothing was uploaded. Try again.`); continue; }
+        const bind = `capture-traces.mjs --bind-proposed ${t.entryId}`;
+        const p = { how: w.how, log: w.path, from_line: w.firstLine + 1, to_line: w.lastLine + 1, tool: w.tool, written_at: w.at, chars: w.chars, excerpt: w.excerpt };
+        state.proposed[t.entryId] = { ...p, slice_sha256: c.sha256, at: new Date().toISOString() };
+        proposed.set(t.entryId, { ...p, bind });
         notFound.set(t.entryId, `No receipt for this post is in the session logs read, but ${w.how === 'id' ? `Router's receipt for it answers a write in ${where(w)}` : `a write in ${where(w)} carried ${w.chars} characters of its text word for word`}. Nothing was uploaded: a post gets one trace, so the person decides. If that is the session that led to the post, link it, then upload again: ${bind}`);
       } else if (choice.closest) {
         notFound.set(t.entryId, `No receipt for this post is in the session logs read, and writes in more than one session carried its text about equally, so none is proposed: ${choice.closest.map(where).join('; ')}. If one of them led to the post, link it, then upload again: capture-traces.mjs --bind ${t.entryId} --log <file> --from-line <first> --to-line <last>.`);

@@ -51,6 +51,7 @@ const { values: v, positionals: [action, requestId] } = parseArgs({ allowPositio
   records: { type: 'string', default: join(homedir(), '.router', 'trace-apps') }, simulated: { type: 'boolean', default: false },
   'capture-state': { type: 'string' }, rules: { type: 'string' }, 'init-rules': { type: 'boolean', default: false },
   'capture-projects': { type: 'string', multiple: true }, yes: { type: 'boolean', default: false },
+  note: { type: 'string', multiple: true },
 } });
 
 // The tool ends by letting its work finish rather than calling process.exit: on Windows, exiting while a
@@ -60,12 +61,12 @@ const fail = message => { throw new Stop(message); };
 
 // A set of requests is worked through with its own four commands, each taking the set's ID where the others take a request's.
 const SET_ACTIONS = ['show-set', 'run-set', 'release-set', 'decline-set'];
-const VALID_ACTIONS = ['pair-init', 'pair-finish', 'rules', 'setup', 'review', 'inbox', 'show', 'run', 'release', 'withhold', ...SET_ACTIONS];
-const NO_REQ_ID_ACTIONS = ['pair-init', 'pair-finish', 'rules', 'setup', 'inbox', 'review'];
+const VALID_ACTIONS = ['pair-init', 'pair-finish', 'rules', 'setup', 'review', 'inbox', 'show', 'run', 'release', 'withhold', 'link', ...SET_ACTIONS];
+const NO_REQ_ID_ACTIONS = ['pair-init', 'pair-finish', 'rules', 'setup', 'inbox', 'review', 'link'];
 
 async function main() {
   if (!VALID_ACTIONS.includes(action) || (!NO_REQ_ID_ACTIONS.includes(action) && !/^[a-f0-9]{64}$/.test(requestId || '')))
-    fail('Use pair-init, pair-finish, rules, inbox, show <request>, run <request> --pin <pin>, release <request>, withhold <request>, review or setup. For a set of requests: show-set <set>, run-set <set> --pin <pin>, release-set <set>, decline-set <set>.');
+    fail('Use pair-init, pair-finish, rules, inbox, show <request>, run <request> --pin <pin>, release <request>, withhold <request>, review or setup. For a set of requests: show-set <set>, run-set <set> --pin <pin>, release-set <set>, decline-set <set>. To link the sessions proposed for notes: link --note <note> [--note <note>...].');
   if (action === 'review' && requestId && !/^[a-f0-9]{64}$/.test(requestId))
     fail('Request ID must be 64 hex characters.');
   if (action === 'run' && !/^[a-f0-9]{64}$/.test(v.pin || ''))
@@ -89,6 +90,27 @@ async function main() {
   // While a set is run, the lines of each run after the first are gathered and only its outcome is printed.
   let gathered = null;
   const say = text => { if (gathered) gathered.push(String(text)); else console.log(text); };
+
+  // link: bind the sessions the capture script proposed for these notes, when no Router receipt named them (see run).
+  // Only the note IDs pass the command line; the capture script binds exactly the lines it showed, or refuses. Local only.
+  if (action === 'link') {
+    const notes = [...new Set(v.note || [])];
+    if (!notes.length || notes.some(n => !/^[\w-]{1,160}$/.test(n))) fail('Name each note to link with --note <note ID>, as the proposal listed them.');
+    const out = spawnSync(process.execPath, [CAPTURE, ...notes.flatMap(n => ['--bind-proposed', n]),
+      ...(v['capture-state'] ? ['--state', v['capture-state']] : []), ...(v.rules ? ['--rules', v.rules] : [])],
+      { encoding: 'utf8', timeout: 15 * 60_000, windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
+    let summary = null;
+    try { summary = JSON.parse(out.stdout); } catch { /* reported below */ }
+    if (!summary) fail(`Could not link: ${visible((out.stderr || '').trim().split('\n').slice(-3).join(' ') || `the capture script exited ${out.status}`)}`);
+    for (const n of notes) {
+      const t = summary.traces?.find(x => x.entry === n);
+      say(t?.error ? `  note ${n}: not linked. ${visible(t.error)}`
+        : `  note ${n}: linked to ${visible(String(t?.log))}, lines ${visible(String(t?.lines))}${t?.withheld ? `; withheld by your rules (${visible(t.withheld)})` : ''}`);
+    }
+    if (summary.binds_refused) fail('Not every note was linked (above). Nothing was uploaded.');
+    say('Nothing was uploaded. Approve the run again, or run the set again, to upload and run them.');
+    return;
+  }
 
   const statePath = v['capture-state'] || join(homedir(), '.router', 'traces', 'state.json');
   const stateDir = dirname(statePath);
@@ -375,20 +397,19 @@ async function main() {
         : '  ok  it was uploaded before');
       return;
     }
-    if (result.item?.proposed) fail(`${proposalText([result.item])}\nIf it is, link it, then approve the run again:\n  ${linkCommand([result.item])}\nNothing was uploaded or run.`);
+    if (result.item?.proposed) fail(`${proposalText([result.item])}\nIf it is, link it with this tool, then approve the run again:\n  ${linkCommand([result.item])}\nNothing was uploaded or run.`);
     fail(`Could not upload the trace from this machine: ${visible(result.why)}\nNothing ran.`);
   }
 
   /** What the capture script proposes for notes that no Router receipt in a session names: the write that carried each
    *  one's text. Nothing is uploaded until the person confirms, because a note gets one trace, written once. */
   const proposalText = items => [
-    `${items.length === 1 ? 'No Router receipt for this note is' : `No Router receipt for these ${items.length} notes is`} in this machine's session logs: ${items.length === 1 ? 'it was' : 'they were'} probably written through another Router connection that passed ${items.length === 1 ? 'it' : 'them'} on to Router later. A write in a session carried ${items.length === 1 ? 'its' : 'each one\'s'} text:`,
+    `${items.length === 1 ? 'This note is' : `These ${items.length} notes are`} not linked to a session on this machine: the automatic search found no receipt it recognises for ${items.length === 1 ? 'it' : 'them'}, probably because ${items.length === 1 ? 'it was' : 'they were'} written through another Router connection. A write in a session matches ${items.length === 1 ? 'it' : 'each'}:`,
     ...items.map(t => { const p = t.proposed; return `  note ${visible(String(t.entry))}: ${visible(String(p.log))}, lines ${p.from_line}-${p.to_line}, ${visible(String(p.tool))} at ${visible(String(p.written_at))}; ${p.how === 'id' ? 'Router\'s receipt for the note answers it' : `${p.chars} characters of the note's text, word for word`}${p.excerpt ? `: "${visible(String(p.excerpt))}..."` : ''}`; }),
     `A note gets one trace, written once, so ${items.length === 1 ? 'it is' : 'they are'} not uploaded until you confirm that ${items.length === 1 ? 'this is the session' : 'each is the session'} that led to ${items.length === 1 ? 'it' : 'its note'}.`,
   ].join('\n');
-  /** One command that links every proposed session (the capture script's --bind, repeated). */
-  const linkCommand = items => [`node "${CAPTURE}"`, ...(v['capture-state'] ? [`--state "${v['capture-state']}"`] : []), ...(v.rules ? [`--rules "${v.rules}"`] : []),
-    ...items.map(t => String(t.proposed.bind).replace(/^capture-traces\.mjs /, ''))].join(' ');
+  /** This tool's command that links every proposed session: note IDs only, so no path passes through a shell. */
+  const linkCommand = items => `link ${items.map(t => `--note ${t.entry}`).join(' ')}${v['capture-state'] || v.rules ? ' (with the same --capture-state and --rules as this command)' : ''}`;
 
   /** Uploads the traces of several notes in one pass over this machine's session logs, back to the oldest note's day.
    *  Returns, for each note, null when its trace was uploaded (or was before) and otherwise why it was not. */
@@ -405,7 +426,7 @@ async function main() {
     const whole = summary ? null : out.error?.code === 'ETIMEDOUT' ? 'looking through this machine\'s session logs took over an hour and was stopped; nothing ran for this note'
       : ((out.stderr || '').trim().split('\n').slice(-3).join(' ') || `the capture script exited ${out.status}`);
     const proposals = (summary?.traces || []).filter(t => t.proposed && entryIds.includes(t.entry));
-    if (proposals.length) say(`${proposalText(proposals)}\nIf ${proposals.length === 1 ? 'it is' : 'each is'}, link ${proposals.length === 1 ? 'it' : 'them all'}, then run the set again:\n  ${linkCommand(proposals)}`);
+    if (proposals.length) say(`${proposalText(proposals)}\nIf ${proposals.length === 1 ? 'it is' : 'each is'}, link ${proposals.length === 1 ? 'it' : 'them all'} with this tool, then run the set again:\n  ${linkCommand(proposals)}`);
     return new Map(entryIds.map(id => {
       const item = summary?.traces?.find(t => t.entry === id);
       if (whole) return [id, whole];
