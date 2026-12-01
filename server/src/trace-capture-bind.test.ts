@@ -394,28 +394,28 @@ describe('capture-traces.mjs --list-sessions', () => {
 
 // ── A post written through another Router connection ──────────────────────────────────────
 
-const SIMULCAST = 'mcp__router-simulcast__router_write';
+const COPYING = 'mcp__router-copies__router_write';
 /** An entry ID as Router makes one, for a time on 2026-10-01 (UTC). */
 const idAt = (hour: number, minute: number, suffix: string) => `${Date.UTC(2026, 9, 1, hour, minute).toString(36)}-${suffix}`;
 /** A sweep that reaches back to 2026-10-01, where these sessions and posts are. */
 const reachBack = () => String(Math.ceil((Date.now() - Date.UTC(2026, 9, 1)) / 86_400_000) + 3);
-const summary = 'capdel now vaults an API key and delegates audited access to it, without any agent seeing the key.';
-const title = 'capdel: an audited powerbox for model keys';
-const body = 'The broker injects the key at the moment of each call, so a holder only ever sees a short token. '.repeat(3)
-  + 'A blind helper with only that token finished real work through it, then wrote a harsh review that led to five fixes.';
+const summary = 'The nightly build now reuses its dependency cache, so a clean run finishes in four minutes instead of twenty.';
+const title = 'Build cache: from twenty minutes to four';
+const body = 'The cache key now covers the lockfile and the compiler version, so a change to either rebuilds what it must. '.repeat(3)
+  + 'A cold run on a fresh machine still takes twenty minutes; every later run reuses what it can and checks the rest.';
 /** The post as a connection that copies it on might pass it to Router: its parts joined into one text. */
 const copied = `${summary}\n\n# ${title}\n\n${body}`;
 /** A session that posts once through the plugin, then the post above through a connection that copies it on. */
 function copyingSession(session: string, answer = JSON.stringify({ ok: true, primary: { id: 'primary-host-id' } })) {
   const c = claude(session);
   return [
-    c.user('make a demo of the vault'),                                             // 1
-    c.use('t1', 'Bash', { command: 'capdel vault zai' }),                           // 2
+    c.user('make the nightly build faster'),                                             // 1
+    c.use('t1', 'Bash', { command: 'npm run build' }),                           // 2
     c.result('t1', 'stored'),                                                        // 3
     c.use(`w0-${session}`, WRITE, { entry: 'An earlier note from this session.' }), // 4
     c.result(`w0-${session}`, receipt(`earlier-${session}`)),                        // 5
     c.say('Posting the demo.'),                                                      // 6
-    c.use(`s1-${session}`, SIMULCAST, { summary, oneliner: title, entry: body }),   // 7
+    c.use(`s1-${session}`, COPYING, { summary, oneliner: title, entry: body }),   // 7
     c.result(`s1-${session}`, answer),                                               // 8
     c.user('thanks'),                                                                // 9
   ];
@@ -425,14 +425,14 @@ describe('Finding a post by the write that carried it', () => {
   it('counts the text a write carried word for word, whitespace aside, and nothing under the threshold', () => {
     expect(textCarried(copied, { summary, oneliner: title, entry: body })).toBe(body.replace(/\s+/g, ' ').trim().length);
     expect(textCarried(copied.replace(/\n\n/g, '\n \n'), { entry: body.replace(/ /g, '\n') })).toBeGreaterThan(200);
-    const short = 'A short note about the vault, under two hundred characters but whole.';
+    const short = 'A short note about the build cache, under two hundred characters but whole.';
     expect(textCarried(short, { entry: `Draft: ${short} (sent)` })).toBe(short.length);
     expect(textCarried(body, { entry: body.slice(0, 150) })).toBe(0);
     expect(textCarried(copied, { entry: 'An unrelated note about something else entirely, long enough to count.' })).toBe(0);
   });
 
   it('proposes the write answered with the post\'s receipt, or one that carried clearly more of its text than any in another log', () => {
-    const w = (path: string, how: string, chars: number, callId: string, mtimeMs = 1, lastLine = 5) => ({ path, how, chars, callId, mtimeMs, firstLine: 0, lastLine, tool: SIMULCAST, at: null });
+    const w = (path: string, how: string, chars: number, callId: string, mtimeMs = 1, lastLine = 5) => ({ path, how, chars, callId, mtimeMs, firstLine: 0, lastLine, tool: COPYING, at: null });
     expect(chooseCarrier([w('a', 'text', 900, 'c1'), w('b', 'id', 0, 'c2')]).write.path).toBe('b');
     expect(chooseCarrier([w('a', 'text', 900, 'c1'), w('b', 'text', 400, 'c2')]).write.path).toBe('a');
     expect(chooseCarrier([w('a', 'text', 900, 'c1'), w('b', 'text', 700, 'c2')]).closest.map((x: any) => x.path)).toEqual(['a', 'b']);
@@ -446,7 +446,7 @@ describe('Finding a post by the write that carried it', () => {
   it('counts a receipt for the post, not a passing mention of its ID, and nothing whose time cannot be read', () => {
     const c = claude('receipt-session');
     const id = (line: string) => `${Date.parse(JSON.parse(line).timestamp).toString(36)}-r${line.length % 10}`;
-    const lines = [c.use('a', SIMULCAST, { entry: 'short' }), c.result('a', 'PLACEHOLDER'), c.use('b', SIMULCAST, { entry: 'short' }), c.result('b', 'PLACEHOLDER')];
+    const lines = [c.use('a', COPYING, { entry: 'short' }), c.result('a', 'PLACEHOLDER'), c.use('b', COPYING, { entry: 'short' }), c.result('b', 'PLACEHOLDER')];
     const receiptId = id(lines[1]), mentionedId = id(lines[3]);
     lines[1] = lines[1].replace('PLACEHOLDER', receipt(receiptId).replace(/"/g, '\\"'));
     lines[3] = lines[3].replace('PLACEHOLDER', `Posted, in reply to ${mentionedId}.`);
@@ -461,11 +461,11 @@ describe('Finding a post by the write that carried it', () => {
   it('reads a Codex call and its answer from one record, and skips a write that failed', () => {
     const id = idAt(11, 30, 'codex1');
     const codex = (n: number, item: Record<string, unknown>) => JSON.stringify({ timestamp: `2026-10-01T10:0${n}:00Z`, type: 'event_msg',
-      payload: { type: 'item_completed', thread_id: 't', item: { type: 'McpToolCall', server: 'simulcast', tool: 'router_write', arguments: JSON.stringify({ entry: body }), ...item } } });
+      payload: { type: 'item_completed', thread_id: 't', item: { type: 'McpToolCall', server: 'copies', tool: 'router_write', arguments: JSON.stringify({ entry: body }), ...item } } });
     const finder = carrierFinder([{ entryId: id, text: copied }]);
     [codex(1, { id: 'm1', status: 'failed', error: 'refused' }), codex(2, { id: 'm2', status: 'completed', result: { content: [{ type: 'text', text: 'ok' }] } })]
       .forEach((line, i) => finder.push(line, i));
-    expect(finder.result().get(id)).toEqual([{ how: 'text', chars: body.length, excerpt: body.slice(0, 160), tool: 'mcp__simulcast__router_write', callId: 'm2',
+    expect(finder.result().get(id)).toEqual([{ how: 'text', chars: body.length, excerpt: body.slice(0, 160), tool: 'mcp__copies__router_write', callId: 'm2',
       at: '2026-10-01T10:02:00Z', firstLine: 0, lastLine: 1 }]);
   });
 });
@@ -481,7 +481,7 @@ describe('capture-traces.mjs --upload, for a post written through another Router
       expect(r.code).toBe(1);
       expect(r.json).toMatchObject({ uploaded: 0, proposed: 1 });
       const item = r.json.traces.find((t: any) => t.entry === id);
-      expect(item.proposed).toEqual({ how: 'text', log: path, from_line: 6, to_line: 8, tool: SIMULCAST, written_at: JSON.parse(lines[7]).timestamp,
+      expect(item.proposed).toEqual({ how: 'text', log: path, from_line: 6, to_line: 8, tool: COPYING, written_at: JSON.parse(lines[7]).timestamp,
         chars: body.length, excerpt: body.slice(0, 160), bind: `capture-traces.mjs --bind ${id} --log "${path}" --from-line 6 --to-line 8` });
       expect(item.error).toContain('Nothing was uploaded');
       expect(item.error).not.toContain('No session log on this machine is indexed');

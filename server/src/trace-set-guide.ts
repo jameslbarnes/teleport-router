@@ -27,5 +27,6 @@ export function setAgentPrompt({ requester, provider }: SetGuideFacts): string {
     + `${provider ? ' and sends to the model' : ''}. Read the code and say what an answer could reveal. `
     + 'Run one request, show me the attestation result and the answer, then wait for me before releasing anything or running more. '
     + 'When I say so, run the rest of the set in one go with the owner tool\'s run-set, show me every answer, and release only what I approve. '
-    + 'The owner tool finds the session behind an older note by itself when I approve a run; if it says no session log is on this machine, tell me which notes that is true for instead of trying another way.';
+    + 'The owner tool finds the session behind an older note by itself when I approve a run; if it says no session log is on this machine, tell me which notes that is true for instead of trying another way. '
+    + 'If it proposes a session for a note because a write in that session carried the note\'s text, show me that evidence and link it only if I agree.';
 }
