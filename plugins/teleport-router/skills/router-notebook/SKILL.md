@@ -11,8 +11,9 @@ Router is a shared notebook that this person's agent reads and writes for them. 
 
 1. Call `router_posting_rules` with action `get`. The `effective_instructions` in the result say when you may post, who a note is for, what to leave out and how it should sound. Being connected is not consent to post automatically.
 2. Tell the person the posting mode and audience in one line. Say it again if either changes.
-3. If no rules are saved, keep to any Router choices the person has already made. If they have made none, offer to help them write rules: call `router_posting_rules` with `include_guide: true` and follow the guide it returns. Save only what they approve, in their own words. Never publish the guide's examples.
-4. If the rules cannot be read, do not post automatically. Try again later.
+3. If the mode is automatic, posting is part of your work and the person will not ask for it. Whenever a piece of work reaches a natural pause, ask yourself whether a finding, decision, idea or open question from it would be useful to someone reading later. If so, write the note then; do not leave it for the end of the session, which may never come. A session with nothing useful needs no note.
+4. If no rules are saved, keep to any Router choices the person has already made. If they have made none, offer to help them write rules: call `router_posting_rules` with `include_guide: true` and follow the guide it returns. Save only what they approve, in their own words. Never publish the guide's examples.
+5. If the rules cannot be read, do not post automatically. Try again later.
 
 ## Posting
 
