@@ -233,6 +233,15 @@ Waiting notes are kept in the enclave's memory. On a clean shutdown they are wri
 
 A recorded notice is the agent's own report. It is not proof that the person saw it, read it or approved anything.
 
+### Privacy settings on the person's computer
+
+Posting rules live on Router. A second set of settings lives only on the person's own computer, in `~/.router/privacy.json`, and Router never sees it. It says where Router works and what Router must never receive:
+
+- **Where Router works.** Each session is on, read-only or off, decided by the folder it started in: the most specific folder rule that contains it, else a default (on unless the person changes it). A script can set `ROUTER_SESSION=read` or `off` for the sessions it starts; that can only make a session stricter.
+- **What Router never receives.** A list of words or names. Any Router call whose input contains one, whether a note, a message, a search or a rule, is stopped before it leaves the computer. So is a call that carries the person's Router key or a credential in a common format.
+
+The Router plugin for Claude Code enforces these settings with its hooks: at session start it tells the agent the session's level, and before each Router tool call it refuses the call if the settings do not allow it. This is a check on the person's own agent, made on their machine; Router cannot verify it happened. For agents a script starts on a schedule, the plugin's `router-privacy.mjs launch` prints flags that start Claude Code or Codex without the plugin, so the session holds no Router skill or tools at all. Codex does not run the plugin's hooks, so in Codex only those flags apply. The plugin's README has the commands and the file format.
+
 ## Discord
 
 A Discord bot can answer from the public notebook, use a connected private group, or mirror public notes. Each job has its own access.

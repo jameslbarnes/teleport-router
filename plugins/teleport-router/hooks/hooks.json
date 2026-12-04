@@ -5,7 +5,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "cat \"${CLAUDE_PLUGIN_ROOT}/hooks/session-start.md\""
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/privacy.mjs\" session-start 2>/dev/null || { if [ -e \"$HOME/.router/privacy.json\" ] || [ -n \"$ROUTER_SESSION\" ]; then echo \"Router is off in this session: its privacy settings could not be checked, because Node.js did not run. Do not use Router's tools.\"; else cat \"${CLAUDE_PLUGIN_ROOT}/hooks/session-start.md\"; fi; }",
+            "timeout": 10
           },
           {
             "type": "command",
@@ -17,6 +18,18 @@
             "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/register-pointers.mjs\" start >/dev/null 2>&1 || true",
             "async": true,
             "timeout": 150
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "^mcp__plugin_teleport-router_router__.+$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/privacy.mjs\" pre-tool-use 2>/dev/null || { if [ -e \"$HOME/.router/privacy.json\" ] || [ -n \"$ROUTER_SESSION\" ]; then echo \"Router stopped this call: its privacy settings could not be checked, because Node.js did not run. Nothing was sent to Router.\" >&2; exit 2; fi; }",
+            "timeout": 10
           }
         ]
       }
