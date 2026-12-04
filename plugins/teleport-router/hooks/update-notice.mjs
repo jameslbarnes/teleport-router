@@ -6,12 +6,15 @@
 // nothing else from the answer reaches the agent. When the versions match, Router is older, the request fails or takes
 // longer than two seconds, or the answer is anything else, it prints nothing. It never fails the session.
 //
+// In a session the person's privacy settings switch Router off (hooks/privacy.mjs), it asks nothing and prints nothing.
+//
 // Codex does not run plugin hooks, so Codex sessions get no notice; Codex refreshes its marketplaces itself.
 
 import { readFile } from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { sessionDecision, sessionFolders } from './privacy.mjs';
 
 export const ROUTER = 'https://router.teleport.computer';
 export const TIMEOUT_MS = 2_000;
@@ -89,5 +92,8 @@ if (isEntry()) {
   setTimeout(quit, TIMEOUT_MS + 1_000).unref();
   process.on('uncaughtException', quit);
   process.on('unhandledRejection', quit);
-  updateNotice().then(text => { if (text) process.stdout.write(text + '\n', quit); else quit(); }, quit);
+  let off = true;
+  try { off = sessionDecision({ folders: sessionFolders({ cwd: process.cwd() }) }).level === 'off'; } catch { /* stays off */ }
+  if (off) quit();
+  else updateNotice().then(text => { if (text) process.stdout.write(text + '\n', quit); else quit(); }, quit);
 }

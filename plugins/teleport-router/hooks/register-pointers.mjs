@@ -23,12 +23,14 @@
 // Code's session folders; anything else falls back to a scan of Claude Code's folders. The Router key is the one you gave the
 // plugin, which Claude Code hands this hook as CLAUDE_PLUGIN_OPTION_ROUTER_KEY; without a key it does nothing.
 // "pointers": false in ~/.router/traces/rules.json stops the registering; the local index and copy are still kept.
+// In a session the person's privacy settings make read-only or off (hooks/privacy.mjs), it does nothing at all.
 import { spawn } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { sessionDecision, sessionFolders } from './privacy.mjs';
 
 const LIMIT_MS = 120_000;
 const SCRIPT_HEAP_MB = 512;
@@ -120,9 +122,16 @@ async function readInput() {
   try { return JSON.parse(text) || {}; } catch { return {}; }
 }
 
+/** True when the person's privacy settings let this session write to Router. A failed check counts as no. */
+export function writesAllowed(input = {}, env = process.env) {
+  try { return sessionDecision({ folders: sessionFolders({ cwd: process.cwd(), ...input }, env), env }).level === 'on'; } catch { return false; }
+}
+
 async function main() {
   if (!process.env.CLAUDE_PLUGIN_OPTION_ROUTER_KEY && !process.env.ROUTER_KEY) return;
-  const args = await plan(process.argv[2], await readInput());
+  const input = await readInput();
+  if (!writesAllowed(input)) return;
+  const args = await plan(process.argv[2], input);
   if (args) await capture(args);
 }
 
