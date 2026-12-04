@@ -1,0 +1,189 @@
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { generateSecretKey } from './identity.js';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
+
+// Quests are on only in the groups listed in ROUTER_QUEST_GROUPS. There, benchmark notes work even
+// with ROUTER_BENCHMARKS off: an admin starts a quest, a member proposes a benchmark, another member
+// reproduces its starting score, the admin adopts it, and router_quests and /api/quests show the result.
+const port = 25000 + Math.floor(Math.random() * 4000);
+const base = `http://127.0.0.1:${port}`;
+const tag = Date.now().toString(36).slice(-6);
+const admin = { key: generateSecretKey(), handle: `qad${tag}` };
+const member = { key: generateSecretKey(), handle: `qme${tag}` };
+const checker = { key: generateSecretKey(), handle: `qch${tag}` };
+const outsider = { key: generateSecretKey(), handle: `qou${tag}` };
+const lab = `quest-lab-${tag}`;
+const other = `plain-lab-${tag}`;
+let child: ChildProcess;
+const clients: Client[] = [];
+
+const QUEST = { kind: 'quest', quest: 'agent-naming', goal: 'Find out whether names make it easier to point agents at each other', aim: 80 };
+const CANDIDATE = {
+  kind: 'candidate', quest: 'agent-naming', scenario: 'first-try-pointing', title: 'Pointed at another agent: right one on the first try',
+  metric: 'share of first-try finds, %', better: 'higher', baseline: 62, noise: 3,
+  how_to_score: 'Every message in a fixed transcript set that points one agent at another; count first-try finds.',
+};
+const adopt = (candidate: string) => ({
+  kind: 'scenario', scenario: 'first-try-pointing', title: 'Pointed at another agent: right one on the first try', region: 'coordination',
+  metric: 'share of first-try finds, %', better: 'higher', baseline: 62, quest: 'agent-naming', adopts: candidate,
+});
+
+async function api(path: string, body?: unknown, key?: string) {
+  return fetch(base + path, {
+    method: body === undefined ? 'GET' : 'POST',
+    headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: `Bearer ${key}` } : {}) },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+}
+
+async function connect(key: string): Promise<Client> {
+  const client = new Client({ name: 'quests-test', version: '1' });
+  await client.connect(new SSEClientTransport(new URL(`${base}/mcp/sse?key=${key}`)));
+  clients.push(client);
+  return client;
+}
+
+const text = (result: any): string => (result.content as any[] || []).filter(b => b.type === 'text').map(b => b.text).join('\n');
+
+/** Writes a benchmark note and, unless told not to, publishes it at once. */
+async function write(client: Client, key: string, benchmark: Record<string, unknown>, to: string[], entry = `Synthetic quest note ${tag}`) {
+  const result = await client.callTool({ name: 'router_write_entry', arguments: {
+    client: 'code', entry, benchmark, to, search_keywords: [], sensitivity_check: 'Synthetic quest test', posting_intent: 'user-requested',
+  } });
+  if (result.isError) return { error: text(result), id: '', text: '' };
+  const receipt = (result.structuredContent as any).receipt;
+  if (receipt.notification_required) {
+    expect((await api(`/api/entries/${receipt.entry_id}/notice`, {
+      notice_id: receipt.notice_id, notice_sha256: receipt.notice_sha256,
+      evidence_kind: 'agent_reported', conversation_ref: 'synthetic-quest-test:notice',
+    }, key)).ok).toBe(true);
+  }
+  expect((await api(`/api/entries/${receipt.entry_id}/publish`, {}, key)).ok).toBe(true);
+  return { error: '', id: receipt.entry_id as string, text: text(result) };
+}
+
+const quests = (client: Client, args: Record<string, unknown> = {}) => client.callTool({ name: 'router_quests', arguments: args });
+
+describe('quests in chosen groups', () => {
+  let adminClient: Client, memberClient: Client, checkerClient: Client, outsiderClient: Client;
+  let candidateId = '';
+
+  beforeAll(async () => {
+    let startupOutput = '';
+    child = spawn(process.execPath, ['--import', 'tsx', 'src/http.ts'], {
+      cwd: process.cwd(),
+      env: { ...process.env, ROUTER_BENCHMARKS: '', ROUTER_QUEST_GROUPS: ` #${lab.toUpperCase()} , `, PORT: String(port), BASE_URL: base, STAGED_STORAGE: 'memory', STAGING_DELAY_MS: '3600000', TINYCLOUD_GROUPS: 'memory', TINYCLOUD_AUTHORS: '', MODERATOR_URL: '', TELEGRAM_BOT_TOKEN: '', MATRIX_HOMESERVER_URL: '' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    child.stderr?.on('data', data => { startupOutput = (startupOutput + data.toString()).slice(-2000); });
+    child.stdout?.resume();
+    let ready = false;
+    for (let i = 0; i < 200; i++) {
+      try { if ((await api('/health')).ok) { ready = true; break; } } catch {}
+      await new Promise(r => setTimeout(r, 150));
+    }
+    if (!ready) throw new Error(`Quest test server did not start (exit ${child.exitCode}): ${startupOutput}`);
+
+    for (const user of [admin, member, checker, outsider]) {
+      expect((await api('/api/identity/register', { secret_key: user.key, handle: user.handle })).ok).toBe(true);
+    }
+    for (const group of [lab, other]) {
+      expect((await api('/api/channels', { secret_key: admin.key, id: group, name: `Lab ${group}`, visibility: 'private', join_rule: 'invite', storage: 'router' })).ok).toBe(true);
+      const { token } = await (await api(`/api/channels/${group}/invite`, { secret_key: admin.key })).json() as { token: string };
+      for (const user of [member, checker]) {
+        expect((await api(`/api/channels/${group}/join`, { secret_key: user.key, invite_token: token })).ok).toBe(true);
+      }
+    }
+
+    adminClient = await connect(admin.key);
+    memberClient = await connect(member.key);
+    checkerClient = await connect(checker.key);
+    outsiderClient = await connect(outsider.key);
+  }, 40000);
+
+  afterAll(async () => {
+    await Promise.all(clients.map(c => c.close().catch(() => {})));
+    child?.kill();
+  });
+
+  it('lists the tool and the benchmark field only for members of a quest group', async () => {
+    const tools = async (client: Client) => (await client.listTools()).tools;
+    const memberTools = await tools(memberClient);
+    expect(memberTools.map(t => t.name)).toContain('router_quests');
+    expect(memberTools.map(t => t.name)).not.toContain('router_benchmarks');
+    const memberWrite = memberTools.find(t => t.name === 'router_write_entry')!;
+    expect(Object.keys((memberWrite.inputSchema as any).properties)).toContain('benchmark');
+
+    const outsiderTools = await tools(outsiderClient);
+    expect(outsiderTools.map(t => t.name)).not.toContain('router_quests');
+    const outsiderWrite = outsiderTools.find(t => t.name === 'router_write_entry')!;
+    expect(Object.keys((outsiderWrite.inputSchema as any).properties)).not.toContain('benchmark');
+    expect(text(await quests(outsiderClient))).toContain('None of the person’s private groups has quests switched on.');
+  });
+
+  it('keeps quests and benchmarks out of groups where quests are off', async () => {
+    expect((await write(adminClient, admin.key, QUEST, [`#${other}`])).error).toMatch(/Quests are not switched on in #plain-lab/);
+    expect((await write(adminClient, admin.key, { ...adopt('x'), quest: undefined, adopts: undefined }, [`#${other}`])).error).toMatch(/Benchmarks are switched off/);
+    expect((await quests(memberClient, { group_id: other })).isError).toBe(true);
+  });
+
+  it('starts a quest, takes a candidate and its reproduction, and adopts it', async () => {
+    expect((await write(memberClient, member.key, QUEST, [`#${lab}`])).error).toMatch(/Only an admin/);
+    const started = await write(adminClient, admin.key, QUEST, [`#${lab}`]);
+    expect(started.error).toBe('');
+    expect(started.text).toContain('Quest: a new quest "agent-naming"');
+
+    const proposed = await write(memberClient, member.key, CANDIDATE, [`#${lab}`], 'Proposing first-try finds as the measure');
+    expect(proposed.error).toBe('');
+    expect(proposed.text).toContain('a candidate benchmark "Pointed at another agent: right one on the first try" with a starting score of 62');
+    candidateId = proposed.id;
+
+    expect((await write(adminClient, admin.key, adopt(candidateId), [`#${lab}`])).error).toMatch(/must reproduce the candidate's starting score/);
+    expect((await write(memberClient, member.key, { kind: 'reproduction', candidate: candidateId, score: 62 }, [`#${lab}`])).error).toMatch(/your own candidate/);
+    const reproduced = await write(checkerClient, checker.key, { kind: 'reproduction', candidate: candidateId, score: 61 }, [`#${lab}`]);
+    expect(reproduced.error).toBe('');
+    expect(reproduced.text).toContain(`confirms @${member.handle}'s starting score of 62`);
+
+    const adopted = await write(adminClient, admin.key, adopt(candidateId), [`#${lab}`]);
+    expect(adopted.error).toBe('');
+    expect(adopted.text).toContain('as its first benchmark');
+
+    const failed = await write(memberClient, member.key, { kind: 'mark', quest: 'agent-naming', mark: 'failed-attempt' }, [`#${lab}`], 'Numbered names were mixed up more often');
+    expect(failed.error).toBe('');
+  });
+
+  it('climbs on the adopted benchmark and shows it', async () => {
+    const attempt = await write(memberClient, member.key, { kind: 'result', scenario: 'first-try-pointing', score: 81, method: 'Names from a shared list, no two alike' }, [`#${lab}`]);
+    expect(attempt.error).toBe('');
+    expect((await write(checkerClient, checker.key, { kind: 'review', result: attempt.id, score: 81 }, [`#${lab}`])).error).toBe('');
+
+    const list = text(await quests(memberClient));
+    expect(list).toContain(`Quests in #${lab}.`);
+    expect(list).toContain('agent-naming · climbing');
+    expect(list).toContain(`best 81 by @${member.handle}`);
+    expect(list).toContain('aim 80 (reached)');
+
+    const one = text(await quests(checkerClient, { group_id: lab, quest: 'agent-naming' }));
+    expect(one).toContain('[adopted] "Pointed at another agent: right one on the first try"');
+    expect(one).toContain('failed attempt: "Numbered names were mixed up more often"');
+    expect(one).toContain(`To take part, write with router_write_entry to #${lab} alone`);
+    expect((await quests(outsiderClient, { group_id: lab })).isError).toBe(true);
+  });
+
+  it('serves the same quests as JSON for the person’s own clients', async () => {
+    expect((await api('/api/quests')).status).toBe(401);
+    const all = await (await api('/api/quests', undefined, member.key)).json() as any;
+    expect(all.viewer).toBe(member.handle);
+    expect(all.groups.map((g: any) => g.groupId)).toEqual([lab]);
+    const [quest] = all.groups[0].quests;
+    expect(quest).toMatchObject({ name: 'agent-naming', stage: 'climbing', aimReached: true, benchmark: { scenario: 'first-try-pointing', best: { score: 81 } } });
+    expect(quest.candidates[0]).toMatchObject({ id: candidateId, status: 'adopted' });
+
+    expect((await api(`/api/channels/${lab}/quests`, undefined, outsider.key)).status).toBe(403);
+    expect((await api(`/api/channels/${other}/quests`, undefined, member.key)).status).toBe(403);
+    const one = await (await api(`/api/channels/${lab}/quests`, undefined, checker.key)).json() as any;
+    expect(one.groups[0].quests[0].name).toBe('agent-naming');
+  });
+});

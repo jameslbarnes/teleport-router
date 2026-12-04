@@ -41,7 +41,7 @@ describe('reading benchmark notes', () => {
   });
 
   it('refuses malformed notes with a reason', () => {
-    expect(() => normalizeBenchmarkNote({ kind: 'quest' })).toThrow(/kind must be/);
+    expect(() => normalizeBenchmarkNote({ kind: 'bounty' })).toThrow(/kind must be/);
     expect(() => normalizeBenchmarkNote({ ...SCENARIO, scenario: 'Not A Slug' })).toThrow(/benchmark\.scenario/);
     expect(() => normalizeBenchmarkNote({ ...SCENARIO, better: 'smaller' })).toThrow(/better/);
     expect(() => normalizeBenchmarkNote({ ...SCENARIO, published_score: 11.85 })).toThrow(/published_source/);

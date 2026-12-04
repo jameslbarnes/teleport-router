@@ -162,7 +162,8 @@ function markKind(entry: JournalEntry): MapMarkKind {
   if (entry.mark && MARK_KINDS.includes(entry.mark)) return entry.mark;
   if (entry.skill) return 'skill';
   const note = benchmarkOf(entry);
-  return note ? note.kind : 'note';
+  // Quest notes (quest, candidate, reproduction, mark) sit on a map as plain notes.
+  return note && (note.kind === 'scenario' || note.kind === 'result' || note.kind === 'review' || note.kind === 'replication') ? note.kind : 'note';
 }
 
 /**
