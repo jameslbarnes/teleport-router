@@ -85,7 +85,12 @@ const QUEST_ONLY_PROPERTIES = ['quest', 'goal', 'aim', 'guards', 'budget', 'stat
 export function writeSchemaFor(schema: Record<string, any>, opts: { benchmarkAllowed?: boolean; questKinds?: boolean } = {}): Record<string, any> {
   const off = switchedOffWriteFields(opts);
   const benchmark = schema.properties?.benchmark;
-  const stripQuests = !opts.questKinds && benchmark && !off.some(o => o.field === 'benchmark');
+  // Only when there is something of quests in the field to take out; otherwise the schema stays as it is.
+  const hasQuestParts = !!benchmark && (
+    (Array.isArray(benchmark.properties?.kind?.enum) && benchmark.properties.kind.enum.some((k: string) => QUEST_KINDS.includes(k)))
+    || QUEST_ONLY_PROPERTIES.some(name => benchmark.properties?.[name] !== undefined)
+    || (typeof benchmark.description === 'string' && benchmark.description.includes(QUEST_KINDS_DESCRIPTION)));
+  const stripQuests = !opts.questKinds && hasQuestParts && !off.some(o => o.field === 'benchmark');
   if (off.length === 0 && !stripQuests) return schema;
   const properties = { ...(schema.properties || {}) };
   for (const { field } of off) delete properties[field];
