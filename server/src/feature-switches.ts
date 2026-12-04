@@ -71,12 +71,30 @@ export function switchedOffWriteFields(opts: { benchmarkAllowed?: boolean } = {}
   return off;
 }
 
-/** The write schema without the fields of switched-off features. The schema passed in is not changed. */
-export function writeSchemaFor(schema: Record<string, any>, opts: { benchmarkAllowed?: boolean } = {}): Record<string, any> {
+/** The part of the `benchmark` field's description that only members of a quest group read. */
+export const QUEST_KINDS_DESCRIPTION = ' In groups with quests (see router_quests): kind "quest": a group admin starts or changes a quest. "candidate": you propose a benchmark for a quest, with your starting score. '
+  + '"reproduction": you measured someone else’s candidate again. "mark": a finding, failed attempt, direction, question or prior art for a quest. A group admin adopts a candidate with a "scenario" that names the quest and the candidate.';
+const QUEST_KINDS = ['quest', 'candidate', 'reproduction', 'mark'];
+const QUEST_ONLY_PROPERTIES = ['quest', 'goal', 'aim', 'guards', 'budget', 'status', 'adopts', 'why', 'cost', 'noise', 'could_mislead',
+  'stands_in_for_judgment', 'agreement', 'candidate', 'mark'];
+
+/**
+ * The write schema without the fields of switched-off features, and without the quest kinds of the
+ * `benchmark` field unless `questKinds` is set. The schema passed in is not changed.
+ */
+export function writeSchemaFor(schema: Record<string, any>, opts: { benchmarkAllowed?: boolean; questKinds?: boolean } = {}): Record<string, any> {
   const off = switchedOffWriteFields(opts);
-  if (off.length === 0) return schema;
+  const benchmark = schema.properties?.benchmark;
+  const stripQuests = !opts.questKinds && benchmark && !off.some(o => o.field === 'benchmark');
+  if (off.length === 0 && !stripQuests) return schema;
   const properties = { ...(schema.properties || {}) };
   for (const { field } of off) delete properties[field];
+  if (stripQuests) {
+    const inner = { ...(benchmark.properties || {}) };
+    for (const name of QUEST_ONLY_PROPERTIES) delete inner[name];
+    if (Array.isArray(inner.kind?.enum)) inner.kind = { ...inner.kind, enum: inner.kind.enum.filter((k: string) => !QUEST_KINDS.includes(k)) };
+    properties.benchmark = { ...benchmark, description: String(benchmark.description || '').replace(QUEST_KINDS_DESCRIPTION, ''), properties: inner };
+  }
   const removed = new Set(off.map(o => o.field));
   return { ...schema, properties, ...(Array.isArray(schema.required) ? { required: schema.required.filter((r: string) => !removed.has(r)) } : {}) };
 }

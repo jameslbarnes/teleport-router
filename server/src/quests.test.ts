@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import type { JournalEntry } from './storage.js';
 import { normalizeBenchmarkNote, computeBoard, isQuestKind, touchesQuest } from './benchmarks.js';
 import { computeQuests, questWriteProblem, previewQuestNote, renderQuests, QUEST_POINTS } from './quests.js';
+import { writeSchemaFor, QUEST_KINDS_DESCRIPTION } from './feature-switches.js';
 
 let clock = 0;
 let seq = 0;
@@ -20,9 +21,10 @@ const CANDIDATE = {
   metric: 'share of first-try finds, %', better: 'higher', baseline: 62, noise: 3,
   how_to_score: 'Every message in the fixed transcript set that points one agent at another; count first-try finds.',
 };
+/** An admin's adopting scenario: it repeats the candidate's metric, direction, baseline and scoring. */
 const adopt = (candidate: string, extra: Record<string, unknown> = {}) => ({
   kind: 'scenario', scenario: 'first-try-pointing', title: 'Pointed at another agent: right one on the first try', region: 'coordination',
-  metric: 'share of first-try finds, %', better: 'higher', baseline: 62, quest: 'agent-naming', adopts: candidate, ...extra,
+  metric: CANDIDATE.metric, better: 'higher', baseline: 62, how_to_score: CANDIDATE.how_to_score, quest: 'agent-naming', adopts: candidate, ...extra,
 });
 const reproduce = (candidate: string, score: number) => ({ kind: 'reproduction', candidate, score });
 const mark = (kind: string) => ({ kind: 'mark', quest: 'agent-naming', mark: kind });
@@ -93,13 +95,17 @@ describe('working out quests', () => {
     const first = note('mia', CANDIDATE);
     entries.push(first);
     // Adopting before anyone reproduced it does nothing, even once a reproduction arrives later.
-    entries.push(note('james', adopt(first.id)), note('kofi', reproduce(first.id, 61)));
+    entries.push(note('james', adopt(first.id, { scenario: 'too-early' })), note('kofi', reproduce(first.id, 61)));
     let [quest] = computeQuests(entries, ADMINS);
     expect(quest.stage).toBe('searching');
     expect(quest.candidates[0].status).toBe('reproduced');
 
-    // A non-admin can't adopt; a mismatched direction doesn't adopt either.
-    entries.push(note('kofi', adopt(first.id)), note('james', adopt(first.id, { better: 'lower' })));
+    // A non-admin can't adopt, and a scenario that scores something else than what was reproduced doesn't adopt either.
+    entries.push(note('kofi', adopt(first.id, { scenario: 'by-a-member' })),
+      note('james', adopt(first.id, { scenario: 'other-direction', better: 'lower' })),
+      note('james', adopt(first.id, { scenario: 'other-baseline', baseline: 50 })),
+      note('james', adopt(first.id, { scenario: 'other-scoring', how_to_score: 'Something else' })),
+      note('james', adopt(first.id, { scenario: 'other-test-set', test_set_sha256: 'b'.repeat(64) })));
     expect(computeQuests(entries, ADMINS)[0].stage).toBe('searching');
 
     entries.push(note('james', adopt(first.id)));
@@ -115,10 +121,41 @@ describe('working out quests', () => {
     expect(quest.benchmark?.scenario).toBe('first-try-pointing-v2');
   });
 
+  it('judges an adoption on what had been measured by then, so a later measurement can\'t undo it', () => {
+    const entries = [note('james', QUEST)];
+    const candidate = note('mia', CANDIDATE);
+    entries.push(candidate, note('kofi', reproduce(candidate.id, 61)), note('james', adopt(candidate.id)));
+    // Kofi measures again after the adoption, once in range and once out of it.
+    entries.push(note('kofi', reproduce(candidate.id, 62.5)));
+    expect(computeQuests(entries, ADMINS)[0]).toMatchObject({ stage: 'climbing', versions: [{ candidate: candidate.id }] });
+    entries.push(note('kofi', reproduce(candidate.id, 80)));
+    const [quest] = computeQuests(entries, ADMINS);
+    expect(quest.stage).toBe('climbing');
+    // The candidate shows Kofi's latest measurement.
+    expect(quest.candidates[0].reproductions).toMatchObject([{ handle: 'kofi', score: 80, confirms: false }]);
+  });
+
+  it('keeps each adopted version on a board of its own', () => {
+    const entries = [note('james', QUEST)];
+    // A scenario already defined under the name can't become the quest's benchmark.
+    entries.push(note('james', { kind: 'scenario', scenario: 'first-try-pointing', title: 'An older board', region: 'coordination', metric: 'x', better: 'higher' }));
+    const candidate = note('mia', CANDIDATE);
+    entries.push(candidate, note('kofi', reproduce(candidate.id, 62)), note('james', adopt(candidate.id)));
+    expect(computeQuests(entries, ADMINS)[0].stage).toBe('searching');
+
+    // Redefining an adopted scenario later takes that version out, rather than rescoring it.
+    const fresh = [note('james', QUEST)];
+    const c2 = note('mia', CANDIDATE);
+    fresh.push(c2, note('kofi', reproduce(c2.id, 62)), note('james', adopt(c2.id)));
+    expect(computeQuests(fresh, ADMINS)[0].stage).toBe('climbing');
+    fresh.push(note('james', { kind: 'scenario', scenario: 'first-try-pointing', title: 'Changed', region: 'coordination', metric: 'y', better: 'higher' }));
+    expect(computeQuests(fresh, ADMINS)[0].stage).toBe('searching');
+  });
+
   it('needs a stated agreement before adopting a candidate that stands in for a person\'s judgment', () => {
     const entries = [note('james', QUEST)];
     const judged = note('mia', { ...CANDIDATE, stands_in_for_judgment: true });
-    entries.push(judged, note('kofi', reproduce(judged.id, 62)), note('james', adopt(judged.id)));
+    entries.push(judged, note('kofi', reproduce(judged.id, 62)), note('james', adopt(judged.id, { scenario: 'judged-without-agreement' })));
     expect(computeQuests(entries, ADMINS)[0].stage).toBe('searching');
     const stated = note('mia', { ...CANDIDATE, stands_in_for_judgment: true, agreement: '81% agreement with members\' calls on 60 unseen cases' });
     entries.push(stated, note('kofi', reproduce(stated.id, 62)), note('james', adopt(stated.id)));
@@ -189,6 +226,19 @@ describe('writing quest notes', () => {
     expect(problem('james', adopt('missing'), entries)).toMatch(/must be a candidate for the quest/);
   });
 
+  it('binds an adoption to what was reproduced, under a new name, and keeps it from being changed', () => {
+    const entries = [note('james', QUEST)];
+    const candidate = note('mia', CANDIDATE);
+    entries.push(candidate, note('kofi', reproduce(candidate.id, 62)));
+    expect(problem('james', adopt(candidate.id, { baseline: 50, how_to_score: 'Something else' }), entries)).toMatch(/baseline, how_to_score must match the candidate's/);
+    entries.push(note('james', { kind: 'scenario', scenario: 'taken-name', title: 'Taken', region: 'coordination', metric: 'x', better: 'higher' }));
+    expect(problem('james', adopt(candidate.id, { scenario: 'taken-name' }), entries)).toMatch(/already used in this group/);
+    entries.push(note('james', adopt(candidate.id)));
+    const redefine = { kind: 'scenario', scenario: 'first-try-pointing', title: 'Changed', region: 'coordination', metric: 'y', better: 'higher' };
+    expect(problem('james', redefine, entries)).toMatch(/is a benchmark of the quest "agent-naming", so it can't be changed/);
+    expect(problem('james', { ...redefine, scenario: 'unrelated' }, entries)).toBeUndefined();
+  });
+
   it('refuses new candidates for a quest that is done', () => {
     const entries = [note('james', QUEST), note('james', { ...QUEST, status: 'done' })];
     expect(problem('mia', CANDIDATE, entries)).toMatch(/is done/);
@@ -208,6 +258,34 @@ describe('writing quest notes', () => {
     entries.push(note('kofi', reproduce(candidate.id, 62)));
     expect(preview('james', adopt(candidate.id))).toMatch(/adopts @mia's candidate .* as its first benchmark/);
     expect(preview('mia', mark('failed-attempt'))).toBe('Quest "agent-naming": a failed attempt, shown on the quest once it publishes.');
+  });
+});
+
+describe('the write schema', () => {
+  const schema = {
+    type: 'object',
+    properties: {
+      entry: { type: 'string' },
+      benchmark: {
+        type: 'object', description: `Base.${QUEST_KINDS_DESCRIPTION}`,
+        properties: {
+          kind: { type: 'string', enum: ['scenario', 'result', 'review', 'replication', 'quest', 'candidate', 'reproduction', 'mark'] },
+          quest: { type: 'string' }, candidate: { type: 'string' }, score: { type: 'number' },
+        },
+      },
+    },
+  };
+
+  it('shows the quest kinds only to members of a quest group, and the field only where benchmarks may go', () => {
+    expect(writeSchemaFor(schema).properties.benchmark).toBeUndefined();
+    const plain = writeSchemaFor(schema, { benchmarkAllowed: true });
+    expect(plain.properties.benchmark.properties.kind.enum).toEqual(['scenario', 'result', 'review', 'replication']);
+    expect(Object.keys(plain.properties.benchmark.properties)).toEqual(['kind', 'score']);
+    expect(plain.properties.benchmark.description).toBe('Base.');
+    const member = writeSchemaFor(schema, { benchmarkAllowed: true, questKinds: true });
+    expect(member.properties.benchmark).toEqual(schema.properties.benchmark);
+    // The schema passed in is not changed.
+    expect(schema.properties.benchmark.properties.quest).toBeDefined();
   });
 });
 

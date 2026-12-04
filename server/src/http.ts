@@ -64,11 +64,11 @@ import { normalizeSkillNote, currentSkills, isSkillNote, skillKey, renderSkillIn
   type SkillNote, type SkillUse, type SkillIndexItem } from './skill-notes.js';
 import { normalizeBenchmarkNote, computeBoard, renderBoard, benchmarkWriteProblem, previewBenchmarkNote, isQuestKind, touchesQuest,
   type BenchmarkNote } from './benchmarks.js';
-import { computeQuests, renderQuests, questWriteProblem, previewQuestNote, type QuestView } from './quests.js';
+import { computeQuests, renderQuests, questWriteProblem, previewQuestNote, QUEST_HISTORY_LIMIT, type QuestView } from './quests.js';
 import { normalizeTerritoryNote, normalizePlaceRef, normalizeMark, computeMaps, renderMaps, placeWriteProblem,
   type TerritoryNote, type MarkKind, type MapView } from './research-map.js';
 import { skillNotesOn, benchmarksOn, researchMapsOn, switchedOffTool, switchedOffWriteFields, switchedOffFieldMessage, writeSchemaFor,
-  questsOnAnywhere, questsOnIn, RESEARCH_MAPS_OFF_MESSAGE, QUESTS_OFF_MESSAGE } from './feature-switches.js';
+  questsOnAnywhere, questsOnIn, QUEST_KINDS_DESCRIPTION, RESEARCH_MAPS_OFF_MESSAGE, QUESTS_OFF_MESSAGE } from './feature-switches.js';
 import { scrapeConversation, detectPlatform, isValidShareUrl, ScrapeError } from './scraper.js';
 import { createNotificationService, createSendGridClient, verifyUnsubscribeToken, verifyEmailToken, type NotificationService } from './notifications.js';
 import { deliverEntry, getDefaultVisibility, canViewEntry, canView, normalizeEntry, isDefaultAiOnly, isEntryAiOnly, type DeliveryConfig } from './delivery.js';
@@ -339,8 +339,8 @@ export const SYSTEM_SKILLS: Skill[] = [
         },
         benchmark: {
           type: 'object',
-          description: 'Only for a benchmark or quest note in a private group, addressed to that group alone (see router_benchmarks and router_quests). kind "scenario": a group admin defines what is measured. "result": a score against a scenario. "review": you re-scored someone else’s saved outputs. "replication": you re-ran their method. '
-            + 'In groups with quests: "quest": a group admin starts or changes a quest. "candidate": you propose a benchmark for a quest, with your starting score. "reproduction": you measured someone else’s candidate again. "mark": a finding, failed attempt, direction, question or prior art for a quest. Describe the work in `entry` as usual.',
+          description: 'Only for a benchmark note in a private group, addressed to that group alone (see router_benchmarks). kind "scenario": a group admin defines what is measured. "result": a score against a scenario. "review": you re-scored someone else’s saved outputs. "replication": you re-ran their method. Describe the work in `entry` as usual.'
+            + QUEST_KINDS_DESCRIPTION,
           properties: {
             kind: { type: 'string', enum: ['scenario', 'result', 'review', 'replication', 'quest', 'candidate', 'reproduction', 'mark'] },
             quest: { type: 'string', description: 'For a quest: its stable name, lowercase with hyphens, e.g. "agent-naming". For a candidate or mark: which quest. For a scenario that adopts a candidate: the quest it becomes the benchmark of.' },
@@ -2234,7 +2234,8 @@ async function groupQuestData(handle: string, rawGroupId?: string): Promise<{ gr
       continue;
     }
     if (!questsOnIn(groupId)) return { error: `Quests are not switched on in #${groupId}.` };
-    const entries = (await storage.getChannelEntries(groupId, 500)).filter(e => !storage.isPending(e.id));
+    // The whole history, not the latest 500 notes: a quest must not drop out of view behind conversation.
+    const entries = (await storage.getChannelEntries(groupId, QUEST_HISTORY_LIMIT)).filter(e => !storage.isPending(e.id));
     // Re-read membership after storage access, which can await a remote author store.
     const current = await storage.getChannel(groupId);
     if (!current?.subscribers.some(s => s.handle === handle)) {
@@ -2633,7 +2634,7 @@ async function createMCPServer(secretKey: string) {
           ...toolAnnotations(skill.name),
           description,
           // Fields of switched-off features are left out of the write schema.
-          inputSchema: skill.name === 'router_write_entry' ? writeSchemaFor(skill.inputSchema!, { benchmarkAllowed: questMember }) : skill.inputSchema,
+          inputSchema: skill.name === 'router_write_entry' ? writeSchemaFor(skill.inputSchema!, { benchmarkAllowed: questMember, questKinds: questMember }) : skill.inputSchema,
           ...(['router_write_entry', 'router_record_sharing_notice'].includes(skill.name) ? { outputSchema: {
             type: 'object' as const, properties: { receipt: { type: 'object' as const } }, required: ['receipt'],
           } } : {}),
@@ -3089,7 +3090,8 @@ async function createMCPServer(secretKey: string) {
         }
         const admins = group.subscribers.filter(s => s.role === 'admin').map(s => s.handle);
         if (territoryNote && !admins.includes(currentHandle)) return fail('Only an admin of the group can post its map.');
-        const entries = (await storage.getChannelEntries(groupId, 500)).filter(e => !storage.isPending(e.id));
+        // In a quest group, check against the whole history, as router_quests reads it.
+        const entries = (await storage.getChannelEntries(groupId, questsOnIn(groupId) ? QUEST_HISTORY_LIMIT : 500)).filter(e => !storage.isPending(e.id));
         const problem = (benchmarkNote && benchmarkWriteProblem(benchmarkNote, currentHandle, entries, admins))
           || (benchmarkNote && questWriteProblem(benchmarkNote, currentHandle, entries, admins))
           || (placeRef && placeWriteProblem(placeRef, entries, admins));
@@ -3887,8 +3889,15 @@ async function createMCPServer(secretKey: string) {
       const userSkills = skillsUser.skills || [];
 
       if (action === 'list') {
+        // Quests are listed only for members of a private group where they are on, as in the tool list.
+        let questMember = false;
+        if (skillsUser.handle && questsOnAnywhere()) {
+          try { questMember = (await storage.getSubscribedChannels(skillsUser.handle)).some(c => questsOnIn(c.id) && isInviteOnlyGroup(c)); }
+          catch { questMember = false; }
+        }
         const systemSkillsList = SYSTEM_SKILLS
           .filter(s => s.handlerType === 'builtin' && !switchedOffTool(s.name)) // switched-off features are not listed
+          .filter(s => s.name !== 'router_quests' || questMember)
           .map(s => {
             const hasOverride = skillOverrides[s.name];
             const status = hasOverride ? ' [CUSTOMIZED]' : '';

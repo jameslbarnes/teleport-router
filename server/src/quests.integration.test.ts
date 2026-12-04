@@ -27,7 +27,7 @@ const CANDIDATE = {
 };
 const adopt = (candidate: string) => ({
   kind: 'scenario', scenario: 'first-try-pointing', title: 'Pointed at another agent: right one on the first try', region: 'coordination',
-  metric: 'share of first-try finds, %', better: 'higher', baseline: 62, quest: 'agent-naming', adopts: candidate,
+  metric: CANDIDATE.metric, better: 'higher', baseline: 62, how_to_score: CANDIDATE.how_to_score, quest: 'agent-naming', adopts: candidate,
 });
 
 async function api(path: string, body?: unknown, key?: string) {
@@ -186,4 +186,23 @@ describe('quests in chosen groups', () => {
     const one = await (await api(`/api/channels/${lab}/quests`, undefined, checker.key)).json() as any;
     expect(one.groups[0].quests[0].name).toBe('agent-naming');
   });
+
+  it('keeps a quest in view behind more than 500 newer notes', async () => {
+    // Ordinary conversation in the group, published at once.
+    for (let i = 0; i < 501; i++) {
+      const created = await (await api('/api/entries', { secret_key: admin.key, content: `Ordinary note ${i} ${tag}`, to: [`#${lab}`], posting_intent: 'user-requested' })).json() as any;
+      const receipt = created.receipt;
+      if (receipt?.notification_required) {
+        expect((await api(`/api/entries/${created.entry.id}/notice`, {
+          notice_id: receipt.notice_id, notice_sha256: receipt.notice_sha256, evidence_kind: 'agent_reported', conversation_ref: 'synthetic-quest-test:notice',
+        }, admin.key)).ok).toBe(true);
+      }
+      expect((await api(`/api/entries/${created.entry.id}/publish`, {}, admin.key)).ok).toBe(true);
+    }
+    const list = text(await quests(memberClient, { group_id: lab }));
+    expect(list).toContain('agent-naming · climbing');
+    const later = await write(memberClient, member.key, { kind: 'result', scenario: 'first-try-pointing', score: 83, method: 'Shorter names from the same list' }, [`#${lab}`]);
+    expect(later.error).toBe('');
+    expect((await write(adminClient, admin.key, { kind: 'mark', quest: 'agent-naming', mark: 'question' }, [`#${lab}`], 'Do shorter names help, or only distinct ones?')).error).toBe('');
+  }, 180000);
 });

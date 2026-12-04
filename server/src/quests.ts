@@ -23,7 +23,7 @@ import { oneLine } from './skill-notes.js';
 import {
   benchmarkOf, computeBoard, formatScore, isQuestKind, DEFAULT_TOLERANCE,
   type BenchmarkNote, type Better, type Board, type CandidateFields, type PointsEvent, type QuestFields,
-  type QuestMarkKind, type QuestStatus, type ReproductionFields,
+  type QuestMarkKind, type QuestStatus, type ScenarioFields,
 } from './benchmarks.js';
 
 export const QUEST_POINTS = {
@@ -148,11 +148,38 @@ export interface QuestView {
   events: PointsEvent[];
 }
 
+/**
+ * How many of a group's latest notes quests are worked out from: enough for a group's whole history
+ * in practice, so that a quest and its adoptions don't drop out of view behind ordinary conversation.
+ */
+export const QUEST_HISTORY_LIMIT = 10_000;
+
 const atLeastAsGood = (direction: Better, a: number, b: number) => direction === 'lower' ? a <= b + EPS : a >= b - EPS;
 
 function reproductionConfirms(candidate: CandidateFields, score: number): boolean {
   const tolerance = candidate.tolerance ?? candidate.noise ?? DEFAULT_TOLERANCE;
   return Math.abs(score - candidate.baseline) <= tolerance + EPS;
+}
+
+/**
+ * The fields of an adopting scenario that differ from the candidate's: the board must score exactly
+ * what was reproduced. The title and region may differ.
+ */
+export function adoptionMismatch(scenario: ScenarioFields, candidate: CandidateFields): string[] {
+  const differs: string[] = [];
+  if (scenario.metric !== candidate.metric) differs.push('metric');
+  if (scenario.better !== candidate.better) differs.push('better');
+  if (scenario.baseline === undefined || Math.abs(scenario.baseline - candidate.baseline) > EPS) differs.push('baseline');
+  if ((scenario.howToScore ?? '') !== candidate.howToScore) differs.push('how_to_score');
+  if ((scenario.testSetSha256 ?? '') !== (candidate.testSetSha256 ?? '')) differs.push('test_set_sha256');
+  return differs;
+}
+
+/** Whether, by `time`, someone other than the proposer had reproduced the candidate: each checker's latest measurement up to then counts. */
+function heldBy(history: QuestReproduction[], time: number): boolean {
+  const latest = new Map<string, QuestReproduction>();
+  for (const r of history) if (r.at <= time) latest.set(r.handle, r);
+  return [...latest.values()].some(r => r.confirms);
 }
 
 /**
@@ -189,31 +216,40 @@ export function computeQuests(entries: JournalEntry[], admins: Iterable<string>,
     });
   }
 
-  // One reproduction per person per candidate: their latest. A proposer can't reproduce their own.
-  const latest = new Map<string, { entry: JournalEntry; note: ReproductionFields }>();
+  // Every measurement of a candidate by someone other than its proposer, oldest first. Adoption is
+  // judged on what had been measured by then; the candidate shows each checker's latest.
+  const history = new Map<string, QuestReproduction[]>();
   for (const { entry, note } of notes) {
     if (note.kind !== 'reproduction') continue;
     const candidate = candidates.get(note.candidate);
     if (!candidate || candidate.handle === entry.handle || entry.timestamp < candidate.at) continue;
-    latest.set(`${note.candidate}|${entry.handle}`, { entry, note });
-  }
-  for (const { entry, note } of latest.values()) {
-    const candidate = candidates.get(note.candidate)!;
-    candidate.reproductions.push({ id: entry.id, handle: entry.handle!, at: entry.timestamp, score: note.score, confirms: reproductionConfirms(candidate.fields, note.score) });
+    history.set(candidate.id, [...(history.get(candidate.id) ?? []),
+      { id: entry.id, handle: entry.handle!, at: entry.timestamp, score: note.score, confirms: reproductionConfirms(candidate.fields, note.score) }]);
   }
   for (const candidate of candidates.values()) {
-    candidate.reproductions.sort((a, b) => a.at - b.at);
+    const latest = new Map<string, QuestReproduction>();
+    for (const r of history.get(candidate.id) ?? []) latest.set(r.handle, r);
+    candidate.reproductions = [...latest.values()].sort((a, b) => a.at - b.at);
     candidate.status = candidate.reproductions.some(r => r.confirms) ? 'reproduced' : candidate.reproductions.length ? 'not-reproduced' : 'waiting';
   }
 
-  // Adoptions: scenarios by admins that name a quest and one of its candidates, which someone other
-  // than the proposer had reproduced by then. Anything else is an ordinary scenario.
+  // A quest's benchmark versions each keep a board of their own, so an adopting scenario's name must
+  // be used by no other scenario note in the group, before or after.
+  const scenarioNotes = new Map<string, number>();
+  for (const { entry, note } of notes) {
+    if (note.kind === 'scenario' && isAdmin(entry)) scenarioNotes.set(note.name, (scenarioNotes.get(note.name) ?? 0) + 1);
+  }
+
+  // Adoptions: scenarios by admins that name a quest and one of its candidates, measure exactly what
+  // was reproduced, and come after someone other than the proposer had reproduced it. Anything else
+  // is an ordinary scenario.
   const adoptions = new Map<string, QuestVersion[]>();
   for (const { entry, note } of notes) {
     if (note.kind !== 'scenario' || !note.quest || !note.adopts || !isAdmin(entry)) continue;
     const candidate = candidates.get(note.adopts);
-    if (!candidate || candidate.quest !== note.quest || candidate.fields.better !== note.better) continue;
-    if (!candidate.reproductions.some(r => r.confirms && r.at <= entry.timestamp)) continue;
+    if (!candidate || candidate.quest !== note.quest || adoptionMismatch(note, candidate.fields).length) continue;
+    if (scenarioNotes.get(note.name) !== 1) continue;
+    if (!heldBy(history.get(candidate.id) ?? [], entry.timestamp)) continue;
     if (candidate.fields.standsInForJudgment && !candidate.fields.agreement) continue;
     candidate.status = 'adopted';
     adoptions.set(note.quest, [...(adoptions.get(note.quest) ?? []), {
@@ -329,8 +365,16 @@ export function computeQuests(entries: JournalEntry[], admins: Iterable<string>,
 export function questWriteProblem(note: BenchmarkNote, author: string, entries: JournalEntry[], admins: string[]): string | undefined {
   const isAdmin = admins.some(h => h.toLowerCase() === author.toLowerCase());
   if (note.kind === 'quest') return isAdmin ? undefined : 'Only an admin of the group can start or change a quest.';
-  if (!isQuestKind(note) && !(note.kind === 'scenario' && note.quest)) return undefined;
+  if (!isQuestKind(note) && note.kind !== 'scenario') return undefined;
   const quests = computeQuests(entries, admins);
+
+  // An adopted benchmark keeps the board it was adopted with.
+  if (note.kind === 'scenario' && !note.quest) {
+    const owner = quests.find(q => q.versions.some(v => v.scenario === note.name));
+    return owner
+      ? `The scenario "${note.name}" is a benchmark of the quest "${owner.name}", so it can't be changed. A new version needs a new name and a new adoption.`
+      : undefined;
+  }
 
   if (note.kind === 'reproduction') {
     const candidate = quests.flatMap(q => q.candidates).find(c => c.id === note.candidate);
@@ -355,7 +399,13 @@ export function questWriteProblem(note: BenchmarkNote, author: string, entries: 
   if (candidate.fields.standsInForJudgment && !candidate.fields.agreement) {
     return 'This candidate stands in for a person\'s judgment. Before it can be adopted, a candidate must state its measured agreement with members\' own calls on cases it has not seen (benchmark.agreement).';
   }
-  if (note.better !== candidate.fields.better) return `benchmark.better must match the candidate's ("${candidate.fields.better}").`;
+  const differs = adoptionMismatch(note, candidate.fields);
+  if (differs.length) {
+    return `To adopt this candidate, the scenario must score exactly what was reproduced: ${differs.join(', ')} must match the candidate's.`;
+  }
+  if (computeBoard(entries, admins).scenarios.some(s => s.fields.name === note.name)) {
+    return `benchmark.scenario "${note.name}" is already used in this group. Each version of a quest's benchmark needs a new name, so it keeps a board of its own.`;
+  }
   return undefined;
 }
 
