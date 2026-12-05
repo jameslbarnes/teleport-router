@@ -62,12 +62,13 @@ import { hasPublicAudience, isPublicNotebookEntry, channelView } from './public-
 import { normalizeRepo, normalizeTags, labelFilter, matchesLabels } from './note-labels.js';
 import { normalizeSkillNote, currentSkills, isSkillNote, skillKey, renderSkillIndex, renderSkillBody, renderSkillHint, recordSkillUse, isMuted, oneLine,
   type SkillNote, type SkillUse, type SkillIndexItem } from './skill-notes.js';
-import { normalizeBenchmarkNote, computeBoard, renderBoard, benchmarkWriteProblem, previewBenchmarkNote,
+import { normalizeBenchmarkNote, computeBoard, renderBoard, benchmarkWriteProblem, previewBenchmarkNote, isQuestKind, touchesQuest,
   type BenchmarkNote } from './benchmarks.js';
+import { computeQuests, renderQuests, questWriteProblem, previewQuestNote, QUEST_HISTORY_LIMIT, type QuestView } from './quests.js';
 import { normalizeTerritoryNote, normalizePlaceRef, normalizeMark, computeMaps, renderMaps, placeWriteProblem,
   type TerritoryNote, type MarkKind, type MapView } from './research-map.js';
 import { skillNotesOn, benchmarksOn, researchMapsOn, switchedOffTool, switchedOffWriteFields, switchedOffFieldMessage, writeSchemaFor,
-  RESEARCH_MAPS_OFF_MESSAGE } from './feature-switches.js';
+  questsOnAnywhere, questsOnIn, QUEST_KINDS_DESCRIPTION, RESEARCH_MAPS_OFF_MESSAGE, QUESTS_OFF_MESSAGE } from './feature-switches.js';
 import { scrapeConversation, detectPlatform, isValidShareUrl, ScrapeError } from './scraper.js';
 import { createNotificationService, createSendGridClient, verifyUnsubscribeToken, verifyEmailToken, type NotificationService } from './notifications.js';
 import { deliverEntry, getDefaultVisibility, canViewEntry, canView, normalizeEntry, isDefaultAiOnly, isEntryAiOnly, type DeliveryConfig } from './delivery.js';
@@ -338,28 +339,44 @@ export const SYSTEM_SKILLS: Skill[] = [
         },
         benchmark: {
           type: 'object',
-          description: 'Only for a benchmark note in a private group, addressed to that group alone (see router_benchmarks). kind "scenario": a group admin defines what is measured. "result": a score against a scenario. "review": you re-scored someone else’s saved outputs. "replication": you re-ran their method. Describe the work in `entry` as usual.',
+          description: 'Only for a benchmark note in a private group, addressed to that group alone (see router_benchmarks). kind "scenario": a group admin defines what is measured. "result": a score against a scenario. "review": you re-scored someone else’s saved outputs. "replication": you re-ran their method. Describe the work in `entry` as usual.'
+            + QUEST_KINDS_DESCRIPTION,
           properties: {
-            kind: { type: 'string', enum: ['scenario', 'result', 'review', 'replication'] },
-            scenario: { type: 'string', description: 'For a scenario, its stable name; for a result, which scenario. Lowercase with hyphens, e.g. "held-out-sentences".' },
-            score: { type: 'number', description: 'For a result: the score. For a review or replication: the score you got.' },
+            kind: { type: 'string', enum: ['scenario', 'result', 'review', 'replication', 'quest', 'candidate', 'reproduction', 'mark'] },
+            quest: { type: 'string', description: 'For a quest: its stable name, lowercase with hyphens, e.g. "agent-naming". For a candidate or mark: which quest. For a scenario that adopts a candidate: the quest it becomes the benchmark of.' },
+            goal: { type: 'string', description: 'For a quest: the goal in words, one line.' },
+            aim: { type: 'number', description: 'For a quest: the score it is trying to reach, in its benchmark’s units.' },
+            guards: { type: 'array', items: { type: 'string' }, description: 'For a quest: names of scenarios whose numbers must not get worse.' },
+            budget: { type: 'string', description: 'For a quest: what members may spend on it, and the cap, one line.' },
+            status: { type: 'string', enum: ['open', 'done', 'stopped'], description: 'For a quest: open unless it is done or stopped.' },
+            adopts: { type: 'string', description: 'For a scenario, with quest: the candidate note it adopts. Someone other than the candidate’s proposer must have reproduced its starting score.' },
+            why: { type: 'string', description: 'For a candidate: why this number stands for the quest’s goal.' },
+            cost: { type: 'string', description: 'For a candidate: what one run costs (time, tokens or money).' },
+            noise: { type: 'number', description: 'For a candidate: run-to-run noise in the metric’s units, if measured.' },
+            could_mislead: { type: 'string', description: 'For a candidate: how the number could mislead or be gamed.' },
+            stands_in_for_judgment: { type: 'boolean', description: 'For a candidate: true when the score stands in for a person’s judgment, such as a model rating pictures.' },
+            agreement: { type: 'string', description: 'For a candidate that stands in for a person’s judgment: its measured agreement with members’ own calls on cases it has not seen. Needed before it can be adopted.' },
+            candidate: { type: 'string', description: 'For a reproduction: the candidate note’s ID.' },
+            mark: { type: 'string', enum: ['finding', 'failed-attempt', 'direction', 'question', 'prior-art'], description: 'For a mark: what the note is.' },
+            scenario: { type: 'string', description: 'For a scenario, its stable name; for a candidate, the name it would take; for a result, which scenario. Lowercase with hyphens, e.g. "held-out-sentences".' },
+            score: { type: 'number', description: 'For a result: the score. For a review, replication or reproduction: the score you got.' },
             method: { type: 'string', description: 'For a result: one line on what was done.' },
             run: { type: 'string', description: 'For a result: one line on how to re-run it (command, model, code version).' },
             outputs_sha256: { type: 'string', description: 'For a result or review: SHA-256 of the saved outputs that were scored.' },
             revises: { type: 'string', description: 'For a result: ID of your own earlier result on the same scenario that this corrects or replaces.' },
             builds_on: { type: 'string', description: 'For a result: ID of someone else’s result whose method this extends.' },
             result: { type: 'string', description: 'For a review or replication: the result note’s ID.' },
-            title: { type: 'string', description: 'For a scenario: one line people read.' },
+            title: { type: 'string', description: 'For a scenario or candidate: one line people read.' },
             region: { type: 'string', description: 'For a scenario: the part of the field, lowercase with hyphens. Levels are kept per region.' },
-            metric: { type: 'string', description: 'For a scenario: what is measured, with units.' },
-            better: { type: 'string', enum: ['lower', 'higher'], description: 'For a scenario: which way is better.' },
+            metric: { type: 'string', description: 'For a scenario or candidate: what is measured, with units.' },
+            better: { type: 'string', enum: ['lower', 'higher'], description: 'For a scenario or candidate: which way is better.' },
             points_per_unit: { type: 'number', description: 'For a scenario: points per unit gained. Default 100.' },
-            tolerance: { type: 'number', description: 'For a scenario: how far a check may differ and still confirm. Default 0.01.' },
-            baseline: { type: 'number', description: 'For a scenario: the score to beat before anyone posts.' },
+            tolerance: { type: 'number', description: 'For a scenario: how far a check may differ and still confirm. For a candidate: how far a reproduction may differ from the starting score; default its noise, else 0.01.' },
+            baseline: { type: 'number', description: 'For a scenario: the score to beat before anyone posts. For a candidate: the starting score you measured.' },
             published_score: { type: 'number', description: 'For a scenario: the best published score on a comparable setup. Leave it out when none is comparable.' },
             published_source: { type: 'string', description: 'For a scenario with published_score: where it was published.' },
             published_date: { type: 'string', description: 'For a scenario: YYYY-MM-DD of that publication.' },
-            how_to_score: { type: 'string', description: 'For a scenario: one line on the data, split and scoring, so others can review.' },
+            how_to_score: { type: 'string', description: 'For a scenario or candidate: one line on the data, split and scoring, so others can review or reproduce it.' },
             min_gain: { type: 'number', description: 'For a scenario: the smallest gain that moves the best, set from the measured noise. Smaller gains go on the board without moving it.' },
             test_set_sha256: { type: 'string', description: 'For a scenario: SHA-256 of the file that fixes its test set. For a result: the test set you scored; it must match the scenario’s.' },
           },
@@ -598,6 +615,24 @@ export const SYSTEM_SKILLS: Skill[] = [
         place: { type: 'string', description: 'Optional. "<map>/<place>" for everything attached there.' },
       },
       required: ['group_id'],
+    },
+    createdAt: 0,
+  },
+  {
+    id: 'system_router_quests',
+    name: 'router_quests',
+    description: 'Quests in the person’s private groups: goals a group works toward, each with a benchmark once it has one, worked out from the group’s notes each time. '
+      + 'A quest is searching until a group admin adopts a candidate benchmark whose starting score someone other than its proposer has reproduced; then it climbs, and an attempt counts once another member re-scores or re-runs it. '
+      + 'Look before working on a quest, to see its goal, its benchmark, the attempts that failed and what is still open, and show the person what it returns. '
+      + 'Reading one quest also says how to take part.',
+    instructions: '',
+    handlerType: 'builtin',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        group_id: { type: 'string', description: 'Optional. One private group, for example "lab-notes". Leave it out for every group of the person’s that has quests.' },
+        quest: { type: 'string', description: 'Optional, with group_id. One quest’s name, for its candidates, attempts, findings and how to take part.' },
+      },
     },
     createdAt: 0,
   },
@@ -1149,6 +1184,7 @@ export const TOOL_EFFECTS: Record<string, [title: string, effect: ToolEffect]> =
   router_use_skill: ['Read, rate, mute or turn on shared skills', 'write'],
   router_benchmarks: ['Read benchmark leaderboards and points', 'read'],
   router_map: ['Read a group research map', 'read'],
+  router_quests: ['Read quests in a group', 'read'],
   router_delete_entry: ['Delete a note', 'destructive'],
   router_label_entry: ['Label a note', 'write'],
   router_settings: ['Read or change settings', 'write'],
@@ -2174,6 +2210,44 @@ async function groupMapData(rawGroupId: string, handle: string): Promise<{ group
   return { groupId, maps: computeMaps(entries, admins, benchmarksOn() ? computeBoard(entries, admins) : undefined) };
 }
 
+type GroupQuests = { groupId: string; name: string; quests: QuestView[] };
+
+/**
+ * Quests worked out for a current member: in one private group, or, with no group named, in every
+ * private group of theirs where quests are on. Membership is checked before anything else is said
+ * about a named group.
+ */
+async function groupQuestData(handle: string, rawGroupId?: string): Promise<{ groups: GroupQuests[] } | { error: string }> {
+  const named = rawGroupId !== undefined;
+  const ids = named
+    ? [rawGroupId!.trim().toLowerCase().replace(/^#/, '')]
+    : (await storage.getSubscribedChannels(handle)).map(c => c.id).filter(id => questsOnIn(id));
+  const groups: GroupQuests[] = [];
+  for (const groupId of ids) {
+    const group = isValidChannelId(groupId) ? await storage.getChannel(groupId) : null;
+    if (!group || !group.subscribers.some(s => s.handle === handle)) {
+      if (named) return { error: 'The person must be a current member of that group.' };
+      continue;
+    }
+    if (!isInviteOnlyGroup(group)) {
+      if (named) return { error: `#${groupId} is an open group, which anyone can join. Quests are kept only in private groups.` };
+      continue;
+    }
+    if (!questsOnIn(groupId)) return { error: `Quests are not switched on in #${groupId}.` };
+    // The whole history, not the latest 500 notes: a quest must not drop out of view behind conversation.
+    const entries = (await storage.getChannelEntries(groupId, QUEST_HISTORY_LIMIT)).filter(e => !storage.isPending(e.id));
+    // Re-read membership after storage access, which can await a remote author store.
+    const current = await storage.getChannel(groupId);
+    if (!current?.subscribers.some(s => s.handle === handle)) {
+      if (named) return { error: 'The person’s group membership changed. Nothing was returned.' };
+      continue;
+    }
+    const admins = current.subscribers.filter(s => s.role === 'admin').map(s => s.handle);
+    groups.push({ groupId, name: current.name, quests: computeQuests(entries, admins) });
+  }
+  return { groups };
+}
+
 type SkillEntry = JournalEntry & { skill: SkillNote; handle: string };
 interface VisibleSkills {
   /** The current version of each skill, for the list. */
@@ -2491,11 +2565,19 @@ async function createMCPServer(secretKey: string) {
       dynamicDescription += `\n\nSkills with a trigger (only when the person's posting rules permit; read router_posting_rules first)\n${triggerText}\nWhen one of these conditions is met, use the matching skill_* tool.`;
     }
 
+    // Quests, and the benchmark field they climb on, are listed only for members of a private group where quests are on.
+    let questMember = false;
+    if (handle && questsOnAnywhere()) {
+      try { questMember = (await storage.getSubscribedChannels(handle)).some(c => questsOnIn(c.id) && isInviteOnlyGroup(c)); }
+      catch { questMember = false; }
+    }
+
     // Generate tools from SYSTEM_SKILLS array
     const tools = SYSTEM_SKILLS
       .filter(skill => {
         if (skill.handlerType !== 'builtin') return false;
         if (switchedOffTool(skill.name)) return false;
+        if (skill.name === 'router_quests' && !questMember) return false;
         if (skill.name === 'router_daily_question') {
           if (!user) return false;
           const last = user.lastDailyQuestionAt;
@@ -2552,7 +2634,7 @@ async function createMCPServer(secretKey: string) {
           ...toolAnnotations(skill.name),
           description,
           // Fields of switched-off features are left out of the write schema.
-          inputSchema: skill.name === 'router_write_entry' ? writeSchemaFor(skill.inputSchema!) : skill.inputSchema,
+          inputSchema: skill.name === 'router_write_entry' ? writeSchemaFor(skill.inputSchema!, { benchmarkAllowed: questMember, questKinds: questMember }) : skill.inputSchema,
           ...(['router_write_entry', 'router_record_sharing_notice'].includes(skill.name) ? { outputSchema: {
             type: 'object' as const, properties: { receipt: { type: 'object' as const } }, required: ['receipt'],
           } } : {}),
@@ -2904,7 +2986,8 @@ async function createMCPServer(secretKey: string) {
       const repo = normalizeRepo((args as { repo?: unknown })?.repo);
       const tags = normalizeTags((args as { tags?: unknown })?.tags);
       // A field of a switched-off feature is refused, not dropped: the note would otherwise publish as something its author did not mean.
-      for (const { field, feature } of switchedOffWriteFields()) {
+      // While benchmarks are off, a benchmark note can still go to a quest group; the group check below says where.
+      for (const { field, feature } of switchedOffWriteFields({ benchmarkAllowed: questsOnAnywhere() })) {
         const sent = (args as Record<string, unknown> | undefined)?.[field];
         // Absent, null and an empty string all mean "not sent", as they do for these fields when the feature is on.
         if (sent !== undefined && sent !== null && sent !== '') {
@@ -3001,10 +3084,16 @@ async function createMCPServer(secretKey: string) {
         if (!group || !isInviteOnlyGroup(group) || !group.subscribers.some(s => s.handle === currentHandle)) {
           return fail(`${what} goes to exactly one private group the person belongs to, and nowhere else: set \`to\` to ["#group"].`);
         }
+        if (benchmarkNote && !questsOnIn(groupId)) {
+          if (touchesQuest(benchmarkNote)) return fail(`Quests are not switched on in #${groupId}. Nothing was posted.`);
+          if (!benchmarksOn()) return fail(switchedOffFieldMessage('Benchmarks', 'benchmark'));
+        }
         const admins = group.subscribers.filter(s => s.role === 'admin').map(s => s.handle);
         if (territoryNote && !admins.includes(currentHandle)) return fail('Only an admin of the group can post its map.');
-        const entries = (await storage.getChannelEntries(groupId, 500)).filter(e => !storage.isPending(e.id));
+        // In a quest group, check against the whole history, as router_quests reads it.
+        const entries = (await storage.getChannelEntries(groupId, questsOnIn(groupId) ? QUEST_HISTORY_LIMIT : 500)).filter(e => !storage.isPending(e.id));
         const problem = (benchmarkNote && benchmarkWriteProblem(benchmarkNote, currentHandle, entries, admins))
+          || (benchmarkNote && questWriteProblem(benchmarkNote, currentHandle, entries, admins))
           || (placeRef && placeWriteProblem(placeRef, entries, admins));
         if (problem) return fail(problem);
         benchmarkGroup = { admins, entries };
@@ -3152,8 +3241,12 @@ async function createMCPServer(secretKey: string) {
       let benchmarkLine: string | undefined;
       let mapLine: string | undefined;
       if (benchmarkNote && benchmarkGroup && currentHandle) {
-        benchmarkLine = previewBenchmarkNote(benchmarkNote, currentHandle, benchmarkGroup.entries, benchmarkGroup.admins);
-        responseText += `\n\n${benchmarkLine}`;
+        benchmarkLine = [
+          isQuestKind(benchmarkNote) ? '' : previewBenchmarkNote(benchmarkNote, currentHandle, benchmarkGroup.entries, benchmarkGroup.admins),
+          touchesQuest(benchmarkNote) ? previewQuestNote(benchmarkNote, currentHandle, benchmarkGroup.entries, benchmarkGroup.admins) : '',
+        ].filter(Boolean).join(' ');
+        if (benchmarkLine) responseText += `\n\n${benchmarkLine}`;
+        else benchmarkLine = undefined;
       }
       if (territoryNote) {
         const statused = territoryNote.places.filter(p => p.status).length;
@@ -3298,6 +3391,21 @@ async function createMCPServer(secretKey: string) {
       const handle = typeof a.handle === 'string' && a.handle.trim() ? a.handle.trim().toLowerCase().replace(/^@/, '') : undefined;
       // Text only: clients that prefer a structured result would show it instead of the board.
       return { content: [{ type: 'text' as const, text: renderBoard(board, { group: groupId, viewer: viewer.handle, scenario, handle }) }] };
+    }
+
+    if (name === 'router_quests') {
+      const a = (args || {}) as { group_id?: string; quest?: string };
+      const say = (text: string, isError = false) => ({ content: [{ type: 'text' as const, text }], ...(isError ? { isError: true } : {}) });
+      const viewer = await storage.getUserByKeyHash(keyHash);
+      if (!viewer?.handle) return say(`Quests are kept in private groups, which need a handle. The person can choose one at ${BASE_URL}/join.`, true);
+      const groupId = typeof a.group_id === 'string' && a.group_id.trim() ? a.group_id : undefined;
+      const quest = typeof a.quest === 'string' && a.quest.trim() ? a.quest.trim().toLowerCase() : undefined;
+      if (quest && !groupId) return say('Name the group as well: group_id and quest.', true);
+      const loaded = await groupQuestData(viewer.handle, groupId);
+      if ('error' in loaded) return say(loaded.error, true);
+      if (loaded.groups.length === 0) return say('None of the person’s private groups has quests switched on.');
+      // Text only, like the board and the map.
+      return { content: [{ type: 'text' as const, text: loaded.groups.map(g => renderQuests(g.quests, { group: g.groupId, quest })).join('\n\n') }] };
     }
 
     if (name === 'router_use_skill') {
@@ -3781,8 +3889,15 @@ async function createMCPServer(secretKey: string) {
       const userSkills = skillsUser.skills || [];
 
       if (action === 'list') {
+        // Quests are listed only for members of a private group where they are on, as in the tool list.
+        let questMember = false;
+        if (skillsUser.handle && questsOnAnywhere()) {
+          try { questMember = (await storage.getSubscribedChannels(skillsUser.handle)).some(c => questsOnIn(c.id) && isInviteOnlyGroup(c)); }
+          catch { questMember = false; }
+        }
         const systemSkillsList = SYSTEM_SKILLS
           .filter(s => s.handlerType === 'builtin' && !switchedOffTool(s.name)) // switched-off features are not listed
+          .filter(s => s.name !== 'router_quests' || questMember)
           .map(s => {
             const hasOverride = skillOverrides[s.name];
             const status = hasOverride ? ' [CUSTOMIZED]' : '';
@@ -8055,6 +8170,40 @@ const server = createServer(async (req, res) => {
       res.writeHead(200, { 'Cache-Control': 'no-store' });
       // `boards: false` tells the map page to leave benchmark boards out of its legend while they are switched off.
       res.end(JSON.stringify({ group: loaded.groupId, viewer: viewer.handle, maps: loaded.maps, ...(benchmarksOn() ? {} : { boards: false }) }));
+      return;
+    }
+
+    // GET /api/quests, and /api/channels/:id/quests for one group: quests in the person's private
+    // groups, for clients such as the Router column in a desktop agent app (key in the Authorization header)
+    if (req.method === 'GET' && (url.pathname === '/api/quests' || /^\/api\/channels\/[^/]+\/quests$/.test(url.pathname))) {
+      if (!questsOnAnywhere()) {
+        res.writeHead(404);
+        res.end(JSON.stringify({ error: QUESTS_OFF_MESSAGE }));
+        return;
+      }
+      const auth = req.headers.authorization || '';
+      const key = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+      const viewer = key && isValidSecretKey(key) ? await storage.getUserByKeyHash(hashSecretKey(key)) : null;
+      if (!viewer?.handle) {
+        res.writeHead(401);
+        res.end(JSON.stringify({ error: 'Sign in with your Router key to see quests.' }));
+        return;
+      }
+      let groupId: string | undefined;
+      try { groupId = url.pathname === '/api/quests' ? undefined : decodeURIComponent(url.pathname.split('/')[3]); }
+      catch {
+        res.writeHead(400);
+        res.end(JSON.stringify({ error: 'That group ID could not be read.' }));
+        return;
+      }
+      const loaded = await groupQuestData(viewer.handle, groupId);
+      if ('error' in loaded) {
+        res.writeHead(403);
+        res.end(JSON.stringify({ error: loaded.error }));
+        return;
+      }
+      res.writeHead(200, { 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ viewer: viewer.handle, groups: loaded.groups }));
       return;
     }
 

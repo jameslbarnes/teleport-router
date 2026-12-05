@@ -271,7 +271,7 @@ export function startMessage(decision) {
 // The tools Router itself marks as changing nothing (TOOL_EFFECTS in server/src/http.ts; a test keeps the two in step).
 export const READ_TOOLS = new Set([
   'router_search', 'router_search_matrix', 'router_search_sparks', 'router_get_entry', 'router_benchmarks', 'router_map',
-  'router_skills_browse', 'router_poll_events', 'router_review_staged', 'router_connection_graph',
+  'router_quests', 'router_skills_browse', 'router_poll_events', 'router_review_staged', 'router_connection_graph',
 ]);
 // Tools that can change things, with the actions that only read. A call without an action counts as the tool's own
 // default where Router has one, and is refused where it has none.
