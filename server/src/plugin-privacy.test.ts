@@ -17,6 +17,7 @@ import { run, folderKey, pluginId, DEFAULT_PLUGIN } from '../../plugins/teleport
 const {
   checkSettings, loadSettings, absoluteFolder, comparable, folderContains, folderLevel, sessionDecision, sessionFolders,
   isReadCall, READ_TOOLS, READ_ACTIONS, findLeak, checkCall, sessionStart, preToolUse, startMessage, PREFIX, displayPath,
+  attendedBy,
 } = privacy as any;
 
 const W = (tool: string) => `${PREFIX}${tool}`;
@@ -417,5 +418,69 @@ describe('the settings command', () => {
     expect(pluginId('/home/pat/.claude/plugins/cache/my-market/teleport-router/0.6.18/scripts/router-privacy.mjs')).toBe('teleport-router@my-market');
     expect(pluginId('C:\\Users\\Pat\\.claude\\plugins\\cache\\teleport-router\\teleport-router\\0.6.18\\scripts\\router-privacy.mjs')).toBe('teleport-router@teleport-router');
     expect(pluginId('/src/teleport-router/plugins/teleport-router/scripts/router-privacy.mjs')).toBe(DEFAULT_PLUGIN);
+  });
+});
+
+describe('sessions a person is using', () => {
+  it('knows one from Claude Code, or from a mark the app that started it sets', () => {
+    expect(attendedBy({ CLAUDE_CODE_SESSION_ATTENDED: '1' })).toBe('claude');
+    expect(attendedBy({ CLAUDE_CODE_SESSION_ATTENDED: '0' })).toBeNull();
+    expect(attendedBy({ ROUTER_SESSION: ' Attended ' })).toBe('marker');
+    expect(attendedBy({ ROUTER_SESSION: 'on' })).toBeNull();
+    expect(attendedBy({})).toBeNull();
+  });
+
+  it('keeps Router to them where a rule says attended, and lets ROUTER_SESSION still make one stricter', () => {
+    const home = setup({ folders: { [join(dir, 'thesis')]: 'attended' } });
+    const at = (env: Record<string, string>) => sessionDecision({ folders: [join(dir, 'thesis', 'daily')], env, home });
+    expect(at({}).level).toBe('off');
+    expect(at({}).why).toMatch(/^the rule for .* keeps Router to sessions a person is using, and nothing marks this one as such$/);
+    expect(at({ CLAUDE_CODE_SESSION_ATTENDED: '0' }).level).toBe('off');
+    expect(at({ CLAUDE_CODE_SESSION_ATTENDED: '1' }).level).toBe('on');
+    expect(at({ ROUTER_SESSION: 'attended' }).level).toBe('on');
+    expect(at({ CLAUDE_CODE_SESSION_ATTENDED: '1', ROUTER_SESSION: 'read' }).level).toBe('read');
+    expect(at({ CLAUDE_CODE_SESSION_ATTENDED: '1', ROUTER_SESSION: 'off' }).level).toBe('off');
+    expect(sessionDecision({ folders: [join(dir, 'elsewhere')], env: {}, home }).level).toBe('on');
+  });
+
+  it('can be the default, and a folder rule still decides inside its folder', () => {
+    const home = setup({ default: 'attended', folders: { [join(dir, 'open')]: 'on', [join(dir, 'closed')]: 'off' } });
+    const at = (folder: string, env: Record<string, string>) => sessionDecision({ folders: [join(dir, folder)], env, home }).level;
+    expect(at('anywhere', {})).toBe('off');
+    expect(at('anywhere', { CLAUDE_CODE_SESSION_ATTENDED: '1' })).toBe('on');
+    expect(at('open', {})).toBe('on');
+    expect(at('closed', { CLAUDE_CODE_SESSION_ATTENDED: '1', ROUTER_SESSION: 'attended' })).toBe('off');
+  });
+
+  it('treats the mark as a value Router knows, which changes nothing where no rule says attended', () => {
+    expect(sessionDecision({ folders: ['/x'], env: { ROUTER_SESSION: 'attended' }, home: setup() }).level).toBe('on');
+    expect(sessionDecision({ folders: ['/x'], env: { ROUTER_SESSION: 'attended' }, home: setup({ default: 'read' }) }).level).toBe('read');
+    expect(sessionDecision({ folders: ['/x'], env: { ROUTER_SESSION: 'attended' }, home: setup({ default: 'off' }) }).level).toBe('off');
+    expect(checkSettings({ default: 'attended', folders: { '~/a': 'attended' } }).settings).toMatchObject({ default: 'attended', folders: { '~/a': 'attended' } });
+  });
+
+  it('tells a session nobody is using that Router is off, and stops its calls', () => {
+    const home = setup({ default: 'attended' });
+    const call = { tool_name: W('router_search'), tool_input: { query: 'x' }, cwd: dir };
+    expect(sessionStart({ cwd: dir }, { env: {}, home })).toMatch(/^Router is off in this session: the default in .* keeps Router to sessions a person is using/);
+    expect(sessionStart({ cwd: dir }, { env: { CLAUDE_CODE_SESSION_ATTENDED: '1' }, home })).toBe(readFileSync(plugin('hooks/session-start.md'), 'utf8'));
+    expect(JSON.parse(preToolUse(call, { env: {}, home })).hookSpecificOutput.permissionDecision).toBe('deny');
+    expect(preToolUse(call, { env: { ROUTER_SESSION: 'attended' }, home })).toBe('');
+    expect(preToolUse(call, { env: { CLAUDE_CODE_SESSION_ATTENDED: '1' }, home })).toBe('');
+  });
+
+  it('is offered by the settings command, which takes back a Claude Code switch it wrote for the folder', () => {
+    const home = setup();
+    const cli = (args: string[]) => run(args, { home, cwd: dir, env: {}, plugin: DEFAULT_PLUGIN });
+    const thesis = join(home, 'thesis');
+    mkdirSync(thesis);
+    cli(['set', thesis, 'off']);
+    expect(existsSync(join(thesis, '.claude', 'settings.local.json'))).toBe(true);
+    expect(cli(['set', thesis, 'attended'])).toContain('Router now works only in sessions a person is using');
+    expect(existsSync(join(thesis, '.claude', 'settings.local.json'))).toBe(false);
+    expect(JSON.parse(readFileSync(join(home, '.router', 'privacy.json'), 'utf8')).folders).toEqual({ '~/thesis': 'attended' });
+    expect(cli(['show', join(thesis, 'daily')])).toContain('Router works if a person is using it and is off otherwise, because of the rule for ~/thesis');
+    expect(cli(['default', 'attended'])).toContain('Scheduled runs, `claude -p` and other sessions nobody marks get Router off');
+    expect(() => cli(['set', thesis, 'sometimes'])).toThrow(/on, read, off or attended/);
   });
 });

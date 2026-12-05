@@ -10,9 +10,12 @@
 //
 // Each session is on (Router as usual), read (search and read only) or off (Router stays out). The folder a session
 // started in decides: the most specific folder rule that contains it, else "default", and without the file every
-// session is on. "default": "off" lets Router in only where a folder rule says so. A launch script can set
-// ROUTER_SESSION=read or off for the sessions it starts; that can only make a session stricter, never looser. A file
-// that cannot be read turns Router off until it is fixed, since the person's exclusions are then unknown.
+// session is on. "default": "off" lets Router in only where a folder rule says so. A rule can also say "attended":
+// Router is then on in a session a person is using and off in any other, such as a scheduled run (see attendedBy).
+// A launch script can set ROUTER_SESSION=read or off for the sessions it starts; that can only make a session
+// stricter, never looser. ROUTER_SESSION=attended marks a session as one a person is using, which matters only where
+// a rule says "attended". A file that cannot be read turns Router off until it is fixed, since the person's exclusions
+// are then unknown.
 //
 // Claude Code runs this file as two hooks:
 //
@@ -49,8 +52,12 @@ export function stricter(a, b) {
 }
 
 export const isLevel = value => typeof value === 'string' && LEVELS.includes(value);
+// A rule can also say "attended": on in a session a person is attending, off in any other (see attendedBy).
+export const ATTENDED = 'attended';
+export const isRuleValue = value => isLevel(value) || value === ATTENDED;
 const plainObject = value => !!value && typeof value === 'object' && !Array.isArray(value);
 const emptySettings = (level = 'on') => ({ default: level, folders: {}, never_send: [], check_credentials: true });
+const RULE_VALUES = '"on", "read", "off" or "attended"';
 
 /**
  * Check a parsed settings file. Returns { settings } or { error } with a plain reason. Keys this version does not know
@@ -60,13 +67,13 @@ export function checkSettings(raw) {
   if (!plainObject(raw)) return { error: 'it is not a JSON object' };
   const settings = emptySettings();
   if (raw.default !== undefined) {
-    if (!isLevel(raw.default)) return { error: '"default" must be "on", "read" or "off"' };
+    if (!isRuleValue(raw.default)) return { error: `"default" must be ${RULE_VALUES}` };
     settings.default = raw.default;
   }
   if (raw.folders !== undefined) {
-    if (!plainObject(raw.folders)) return { error: '"folders" must map each folder to "on", "read" or "off"' };
+    if (!plainObject(raw.folders)) return { error: `"folders" must map each folder to ${RULE_VALUES}` };
     for (const [folder, level] of Object.entries(raw.folders)) {
-      if (!isLevel(level)) return { error: `the folder ${folder} must be set to "on", "read" or "off"` };
+      if (!isRuleValue(level)) return { error: `the folder ${folder} must be set to ${RULE_VALUES}` };
       settings.folders[folder] = level;
     }
   }
@@ -180,8 +187,22 @@ export function folderLevel(folder, settings, { home = homedir(), platform = pro
 // ── The session ───────────────────────────────────────────────────────────────────────────
 
 /**
- * This session's level, and why, from the settings file, the folders the session runs in, and ROUTER_SESSION. The
- * strictest answer counts. `configured` is false when neither the file nor the variable exists.
+ * Who says a person is attending this session, or null. Claude Code sets CLAUDE_CODE_SESSION_ATTENDED=1 for the hooks
+ * of an interactive session (a terminal, for one) and 0 for `claude -p` and for apps that drive it in the background,
+ * such as a chat app or a scheduler. Such an app can mark the sessions a person is chatting in with
+ * ROUTER_SESSION=attended. A session started from inside a marked one inherits the mark with the rest of its
+ * environment.
+ */
+export function attendedBy(env = process.env) {
+  if (String(env.CLAUDE_CODE_SESSION_ATTENDED || '').trim() === '1') return 'claude';
+  if (String(env[ENV_NAME] || '').trim().toLowerCase() === ATTENDED) return 'marker';
+  return null;
+}
+
+/**
+ * This session's level, and why, from the settings file, the folders the session runs in, and ROUTER_SESSION. A rule
+ * that says "attended" gives on when a person is attending the session and off when not. The strictest answer counts.
+ * `configured` is false when neither the file nor the variable exists.
  */
 export function sessionDecision({ folders = [], env = process.env, home = homedir(), platform = process.platform,
   file = settingsPath(home), read, realpath = realpathSync.native } = {}) {
@@ -193,23 +214,29 @@ export function sessionDecision({ folders = [], env = process.env, home = homedi
   }
   const { settings } = loaded;
   const anyRules = Object.keys(settings.folders).length > 0;
-  const byDefault = loaded.exists
-    ? `the default in ${shown} says so${anyRules ? ', and no folder rule there covers this folder' : ''}`
-    : 'no privacy setting limits Router here';
-  let level = settings.default, why = byDefault;
-  const seen = [...new Set(folders.filter(f => typeof f === 'string' && f))];
-  seen.forEach((folder, i) => {
+  const where = rule => (rule ? `the rule for ${rule} in ${shown}`
+    : `the default in ${shown}${anyRules ? ' (no folder rule there covers this folder)' : ''}`);
+  // One folder's answer, with a rule of "attended" settled for this session.
+  const settle = (value, rule) => {
+    if (!loaded.exists) return { level: 'on', why: 'no privacy setting limits Router here' };
+    if (value !== ATTENDED) return { level: value, why: `${where(rule)} says so` };
+    const by = attendedBy(env);
+    if (by === 'claude') return { level: 'on', why: `a person is using this session, and ${where(rule)} keeps Router to such sessions` };
+    if (by === 'marker') return { level: 'on', why: `${ENV_NAME}=attended marks this session as one a person is using` };
+    return { level: 'off', why: `${where(rule)} keeps Router to sessions a person is using, and nothing marks this one as such` };
+  };
+  let decided = settle(settings.default, null);
+  [...new Set(folders.filter(f => typeof f === 'string' && f))].forEach((folder, i) => {
     const found = folderLevel(folder, settings, { home, platform, realpath });
-    if (i === 0 || LEVELS.indexOf(found.level) > LEVELS.indexOf(level)) {
-      level = found.level;
-      why = found.rule ? `the rule for ${found.rule} in ${shown} says so` : byDefault;
-    }
+    const answer = settle(found.level, found.rule);
+    if (i === 0 || LEVELS.indexOf(answer.level) > LEVELS.indexOf(decided.level)) decided = answer;
   });
+  let { level, why } = decided;
   const asked = typeof env[ENV_NAME] === 'string' ? env[ENV_NAME].trim().toLowerCase() : '';
-  if (asked && !isLevel(asked)) {
+  if (asked && !isRuleValue(asked)) {
     level = 'off';
-    why = `${ENV_NAME} is set to a value Router does not know (it knows on, read and off), so Router stays off`;
-  } else if (asked && LEVELS.indexOf(asked) > LEVELS.indexOf(level)) {
+    why = `${ENV_NAME} is set to a value Router does not know (it knows on, read, off and attended), so Router stays off`;
+  } else if (asked && isLevel(asked) && LEVELS.indexOf(asked) > LEVELS.indexOf(level)) {
     level = asked;
     why = `${ENV_NAME}=${asked} is set for this session`;
   }

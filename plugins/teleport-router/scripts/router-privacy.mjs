@@ -4,9 +4,12 @@
 // hooks/privacy.mjs. Nothing here talks to Router.
 //
 //   node router-privacy.mjs show [<folder>] [--words]       what applies in a folder (default: this one) and the settings
-//   node router-privacy.mjs set <folder> on|read|off         a rule for that folder and everything in it
+//   node router-privacy.mjs set <folder> on|read|off|attended  a rule for that folder and everything in it
 //   node router-privacy.mjs forget <folder>                  remove the folder's rule
-//   node router-privacy.mjs default on|read|off              what applies where no rule does
+//   node router-privacy.mjs default on|read|off|attended     what applies where no rule does
+//
+// "attended" means Router works in sessions a person is using and is off in every other, such as a scheduled run:
+// see attendedBy in hooks/privacy.mjs for how a session counts as one a person is using.
 //   node router-privacy.mjs never-send add|remove <text>...  words or names Router must never receive
 //   node router-privacy.mjs credentials on|off               the check that stops credentials reaching Router
 //   node router-privacy.mjs launch                           how to start one run with no Router in it at all
@@ -24,9 +27,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import {
-  ENV_NAME, LEVELS, absoluteFolder, checkSettings, comparable, displayPath, folderLevel, isLevel, sessionDecision,
+  ATTENDED, ENV_NAME, absoluteFolder, checkSettings, comparable, displayPath, folderLevel, isRuleValue, sessionDecision,
   settingsPath,
 } from '../hooks/privacy.mjs';
+
+const RULE_VALUES = 'on, read, off or attended';
+const ATTENDED_MEANS = 'sessions a person is using (a Claude Code session in a terminal, or one whose app sets ' +
+  `${ENV_NAME}=attended)`;
 
 export const DEFAULT_PLUGIN = 'teleport-router@teleport-router';
 
@@ -161,21 +168,29 @@ export function run(argv, { home = homedir(), cwd = process.cwd(), env = process
       lines.push('  Folder rules (the most specific one that contains a session\'s starting folder decides):');
       const ownedList = owned(raw);
       for (const [k, level] of folders.sort(([a], [b]) => a.localeCompare(b))) {
-        lines.push(`    ${level.padEnd(4)}  ${k}${ownedList.includes(k) ? '  (Claude Code is also set not to load Router in sessions started there)' : ''}`);
+        lines.push(`    ${level.padEnd(8)}  ${k}${ownedList.includes(k) ? '  (Claude Code is also set not to load Router in sessions started there)' : ''}`);
       }
     } else lines.push('  Folder rules: none');
+    if ([settings.default, ...Object.values(settings.folders)].includes(ATTENDED)) lines.push(`  "attended": Router works only in ${ATTENDED_MEANS}, and is off in every other, such as a scheduled run.`);
     const words = settings.never_send;
     lines.push(`  Never sent to Router: ${words.length ? (values.words ? words.map(w => JSON.stringify(w)).join(', ') : `${words.length} word${words.length === 1 ? '' : 's'} or name${words.length === 1 ? '' : 's'} (add --words to list them)`) : 'nothing listed'}`);
     lines.push(`  Credential check: ${settings.check_credentials ? 'on' : 'off'}`);
-    const decision = sessionDecision({ folders: [where], env, home, platform, file });
-    lines.push('', `A session started in ${where} gets Router ${decision.level === 'on' ? 'as usual' : decision.level === 'read' ? 'read-only' : 'off'}: ${decision.why}.`);
+    const rule = exists ? folderLevel(where, settings, opts) : null;
+    if (rule && rule.level === ATTENDED) {
+      const how = rule.rule ? `the rule for ${rule.rule}` : 'the default';
+      lines.push('', `In a session started in ${where}, Router works if a person is using it and is off otherwise, because of ${how}.`);
+      lines.push(`A session counts as one a person is using when Claude Code runs it in a terminal, or when the app that starts it sets ${ENV_NAME}=attended.`);
+    } else {
+      const decision = sessionDecision({ folders: [where], env, home, platform, file });
+      lines.push('', `A session started in ${where} gets Router ${decision.level === 'on' ? 'as usual' : decision.level === 'read' ? 'read-only' : 'off'}: ${decision.why}.`);
+    }
     lines.push(env[ENV_NAME] ? `${ENV_NAME}=${env[ENV_NAME]} is set in this shell, which counts above.` : `${ENV_NAME} is not set in this shell.`);
     return lines.join('\n');
   }
 
   if (command === 'set') {
     const [folder, level] = rest;
-    if (!isLevel(level)) throw new Error(`Say what Router should be in that folder: ${LEVELS.join(', ')}.`);
+    if (!isRuleValue(level)) throw new Error(`Say what Router should be in that folder: ${RULE_VALUES}.`);
     const { key, abs } = folderArg(folder);
     const { raw } = load();
     raw.folders = raw.folders && typeof raw.folders === 'object' ? raw.folders : {};
@@ -188,8 +203,10 @@ export function run(argv, { home = homedir(), cwd = process.cwd(), env = process
     if (level === 'off' && !values['no-claude-code']) notes.push(claudeOff(abs, plugin, ownedList, key));
     if (level !== 'off') { const undone = claudeOn(abs, plugin, ownedList, key); if (undone) notes.push(undone); }
     save(raw, ownedList);
-    const said = { on: 'Router works as usual', read: 'Router is read-only (search and read, never write)', off: 'Router is off' }[level];
-    return [`In ${key} and every folder inside it that has no rule of its own, ${said} for sessions started there.`, ...notes].join('\n');
+    const said = level === ATTENDED
+      ? `In ${key} and every folder inside it that has no rule of its own, Router now works only in ${ATTENDED_MEANS}. Scheduled runs and other sessions started there that nobody marks get Router off.`
+      : `In ${key} and every folder inside it that has no rule of its own, ${{ on: 'Router works as usual', read: 'Router is read-only (search and read, never write)', off: 'Router is off' }[level]} for sessions started there.`;
+    return [said, ...notes].join('\n');
   }
 
   if (command === 'forget') {
@@ -208,10 +225,11 @@ export function run(argv, { home = homedir(), cwd = process.cwd(), env = process
 
   if (command === 'default') {
     const [level] = rest;
-    if (!isLevel(level)) throw new Error(`Say what Router should be where no folder rule applies: ${LEVELS.join(', ')}.`);
+    if (!isRuleValue(level)) throw new Error(`Say what Router should be where no folder rule applies: ${RULE_VALUES}.`);
     const { raw } = load();
     raw.default = level;
     save(raw, owned(raw));
+    if (level === ATTENDED) return `Where no folder rule applies, Router now works only in ${ATTENDED_MEANS}. Scheduled runs, \`claude -p\` and other sessions nobody marks get Router off.`;
     return level === 'off'
       ? 'Router is now off wherever no folder rule turns it on. Add rules such as `set ~/src on` for the folders where you want it.'
       : `Where no folder rule applies, Router is now ${level === 'on' ? 'on as usual' : 'read-only'}.`;
@@ -272,14 +290,16 @@ export function usage() {
   return [
     'Router privacy settings on this computer (~/.router/privacy.json):',
     '  show [<folder>] [--words]        what applies in a folder (default: this one), and the settings',
-    '  set <folder> on|read|off         a rule for that folder and everything in it; off also switches the plugin',
+    '  set <folder> on|read|off|attended  a rule for that folder and everything in it; off also switches the plugin',
     '                                   off in Claude Code for sessions started there (--no-claude-code to skip)',
     '  forget <folder>                  remove the folder\'s rule',
-    '  default on|read|off              what applies where no folder rule does',
+    '  default on|read|off|attended     what applies where no folder rule does',
+    '  ("attended": Router only in sessions a person is using; off in scheduled runs and other unmarked sessions)',
     '  never-send add|remove <text>...  words or names Router must never receive',
     '  credentials on|off               the check that stops credentials reaching Router',
     '  launch                           how to start one run with no Router in it at all',
-    `ROUTER_SESSION=read or off in a session's environment makes it stricter, never looser.`,
+    `ROUTER_SESSION=read or off in a session's environment makes it stricter, never looser; ROUTER_SESSION=attended marks`,
+    'a session as one a person is using, which matters only where a rule says attended.',
   ].join('\n');
 }
 
