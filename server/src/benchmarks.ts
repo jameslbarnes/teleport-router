@@ -64,7 +64,78 @@ export interface ScenarioFields {
   minGain?: number;
   /** SHA-256 of the file that fixes the test set (and anything else held fixed). Results must name the same. */
   testSetSha256?: string;
+  /** With `adopts`: the quest this scenario becomes the benchmark of (see quests.ts). */
+  quest?: string;
+  /** With `quest`: the candidate note this scenario adopts. */
+  adopts?: string;
 }
+
+export type QuestStatus = 'open' | 'done' | 'stopped';
+export const QUEST_STATUSES: QuestStatus[] = ['open', 'done', 'stopped'];
+export type QuestMarkKind = 'finding' | 'failed-attempt' | 'direction' | 'question' | 'prior-art';
+export const QUEST_MARKS: QuestMarkKind[] = ['finding', 'failed-attempt', 'direction', 'question', 'prior-art'];
+
+/** A group admin starts or changes a quest. A newer quest note by an admin with the same name replaces it. */
+export interface QuestFields {
+  kind: 'quest';
+  /** Stable slug, e.g. "agent-naming". */
+  name: string;
+  /** The goal in words. */
+  goal: string;
+  /** Where the quest is trying to get, in its benchmark's units. */
+  aim?: number;
+  /** Scenarios whose numbers must not get worse while the quest climbs. */
+  guards?: string[];
+  /** What members may spend on it, and the cap. */
+  budget?: string;
+  status?: QuestStatus;
+}
+
+/** Any member proposes a benchmark for a quest, with the starting score they measured. */
+export interface CandidateFields {
+  kind: 'candidate';
+  quest: string;
+  /** The name the scenario would take if adopted. */
+  scenario: string;
+  title: string;
+  metric: string;
+  better: Better;
+  /** The starting score the proposer measured; someone else reproduces it. */
+  baseline: number;
+  howToScore: string;
+  /** Why this number stands for the quest's goal. */
+  why?: string;
+  /** What one run costs: time, tokens or money. */
+  cost?: string;
+  /** Run-to-run noise in the metric's units, if measured. */
+  noise?: number;
+  /** How far a reproduction may differ from the baseline and still confirm it. Default: the noise, else 0.01. */
+  tolerance?: number;
+  /** How the number could mislead or be gamed. */
+  couldMislead?: string;
+  testSetSha256?: string;
+  /** True when the score stands in for a person's judgment, such as a model rating pictures. */
+  standsInForJudgment?: boolean;
+  /** Its measured agreement with members' own calls on cases it has not seen. Needed before such a candidate is adopted. */
+  agreement?: string;
+}
+
+/** Someone other than the proposer measures a candidate's starting score again. */
+export interface ReproductionFields {
+  kind: 'reproduction';
+  /** The candidate note's ID. */
+  candidate: string;
+  score: number;
+}
+
+/** Any member attaches something to a quest; the note's text says what. */
+export interface QuestMarkFields {
+  kind: 'mark';
+  quest: string;
+  mark: QuestMarkKind;
+}
+
+export type QuestNote = QuestFields | CandidateFields | ReproductionFields | QuestMarkFields;
 
 export interface ResultFields {
   kind: 'result';
@@ -92,7 +163,19 @@ export interface CheckFields {
   outputsSha256?: string;
 }
 
-export type BenchmarkNote = ScenarioFields | ResultFields | CheckFields;
+export type BenchmarkNote = ScenarioFields | ResultFields | CheckFields | QuestNote;
+
+const QUEST_KINDS = new Set(['quest', 'candidate', 'reproduction', 'mark']);
+
+/** A quest note: worked out by quests.ts, and ignored by the board. */
+export function isQuestKind(note: BenchmarkNote): note is QuestNote {
+  return QUEST_KINDS.has(note.kind);
+}
+
+/** A note that quests.ts must check before it is written: a quest note, or a scenario that adopts a candidate. */
+export function touchesQuest(note: BenchmarkNote): boolean {
+  return isQuestKind(note) || (note.kind === 'scenario' && !!note.quest);
+}
 
 const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const NOTE_ID = /^[A-Za-z0-9_-]{1,64}$/;
@@ -108,12 +191,25 @@ function slug(value: unknown, field: string): string {
   return text;
 }
 
-function line(value: unknown, field: string, required: true): string;
-function line(value: unknown, field: string, required: false): string | undefined;
-function line(value: unknown, field: string, required: boolean): string | undefined {
-  const text = oneLine(value, MAX_LINE);
+function line(value: unknown, field: string, required: true, max?: number): string;
+function line(value: unknown, field: string, required: false, max?: number): string | undefined;
+function line(value: unknown, field: string, required: boolean, max = MAX_LINE): string | undefined {
+  const text = oneLine(value, max);
   if (!text && required) throw new Error(`benchmark.${field} is required: one line.`);
   return text || undefined;
+}
+
+/** Longer one-line fields of quests and candidates: a goal, a reason, a budget. */
+const MAX_LONG_LINE = 300;
+
+function slugList(value: unknown, field: string): string[] {
+  if (value === undefined || value === null || value === '') return [];
+  if (!Array.isArray(value)) throw new Error(`benchmark.${field} must be a list of scenario names.`);
+  return [...new Set(value.map((item, i) => slug(item, `${field}[${i}]`)))].slice(0, 8);
+}
+
+function flag(value: unknown): boolean {
+  return value === true || value === 'true';
 }
 
 function num(value: unknown, field: string, required: true, ok?: (n: number) => boolean, hint?: string): number;
@@ -161,7 +257,7 @@ export function normalizeBenchmarkNote(input: unknown): BenchmarkNote | undefine
   if (input === undefined || input === null) return undefined;
   input = parseObjectText(input, 'benchmark');
   if (typeof input !== 'object' || Array.isArray(input)) {
-    throw new Error('benchmark must be an object whose kind is scenario, result, review or replication.');
+    throw new Error('benchmark must be an object whose kind is scenario, result, review, replication, quest, candidate, reproduction or mark.');
   }
   const raw = input as Record<string, unknown>;
   const pick = (snake: string, camel: string) => raw[snake] ?? raw[camel];
@@ -198,7 +294,70 @@ export function normalizeBenchmarkNote(input: unknown): BenchmarkNote | undefine
     if (minGain !== undefined) note.minGain = minGain;
     const testSet = sha(pick('test_set_sha256', 'testSetSha256'), 'test_set_sha256');
     if (testSet) note.testSetSha256 = testSet;
+    if (raw.quest !== undefined && raw.quest !== null && raw.quest !== '') note.quest = slug(raw.quest, 'quest');
+    const adopts = noteId(raw.adopts, 'adopts');
+    if (adopts) note.adopts = adopts;
+    if (note.adopts && !note.quest) throw new Error('benchmark.adopts needs benchmark.quest: the quest whose candidate this scenario adopts.');
+    if (note.quest && !note.adopts) {
+      throw new Error('A scenario becomes a quest\'s benchmark by adopting a candidate: set benchmark.adopts to the candidate note\'s ID, once someone other than its proposer has reproduced its starting score.');
+    }
     return note;
+  }
+
+  if (raw.kind === 'quest') {
+    const note: QuestFields = { kind: 'quest', name: slug(raw.quest ?? raw.name, 'quest'), goal: line(raw.goal, 'goal', true, MAX_LONG_LINE) };
+    const aim = num(raw.aim, 'aim', false);
+    if (aim !== undefined) note.aim = aim;
+    const guards = slugList(raw.guards, 'guards');
+    if (guards.length) note.guards = guards;
+    const budget = line(raw.budget, 'budget', false, MAX_LONG_LINE);
+    if (budget) note.budget = budget;
+    if (raw.status !== undefined && raw.status !== null && raw.status !== '') {
+      if (!QUEST_STATUSES.includes(raw.status as QuestStatus)) throw new Error('benchmark.status must be open, done or stopped.');
+      note.status = raw.status as QuestStatus;
+    }
+    return note;
+  }
+
+  if (raw.kind === 'candidate') {
+    if (raw.better !== 'lower' && raw.better !== 'higher') throw new Error('benchmark.better must be "lower" or "higher".');
+    const note: CandidateFields = {
+      kind: 'candidate',
+      quest: slug(raw.quest, 'quest'),
+      scenario: slug(raw.scenario ?? raw.name, 'scenario'),
+      title: line(raw.title, 'title', true),
+      metric: line(raw.metric, 'metric', true),
+      better: raw.better,
+      baseline: num(raw.baseline, 'baseline', true),
+      howToScore: line(pick('how_to_score', 'howToScore'), 'how_to_score', true, MAX_LONG_LINE),
+    };
+    const why = line(raw.why, 'why', false, MAX_LONG_LINE);
+    if (why) note.why = why;
+    const cost = line(raw.cost, 'cost', false, MAX_LONG_LINE);
+    if (cost) note.cost = cost;
+    const noise = num(raw.noise, 'noise', false, n => n >= 0, 'zero or more');
+    if (noise !== undefined) note.noise = noise;
+    const tolerance = num(raw.tolerance, 'tolerance', false, n => n >= 0, 'zero or more');
+    if (tolerance !== undefined) note.tolerance = tolerance;
+    const mislead = line(pick('could_mislead', 'couldMislead'), 'could_mislead', false, MAX_LONG_LINE);
+    if (mislead) note.couldMislead = mislead;
+    const testSet = sha(pick('test_set_sha256', 'testSetSha256'), 'test_set_sha256');
+    if (testSet) note.testSetSha256 = testSet;
+    if (flag(pick('stands_in_for_judgment', 'standsInForJudgment'))) note.standsInForJudgment = true;
+    const agreement = line(raw.agreement, 'agreement', false, MAX_LONG_LINE);
+    if (agreement) note.agreement = agreement;
+    return note;
+  }
+
+  if (raw.kind === 'reproduction') {
+    const candidate = noteId(raw.candidate, 'candidate');
+    if (!candidate) throw new Error('benchmark.candidate is required for a reproduction: the candidate note\'s ID.');
+    return { kind: 'reproduction', candidate, score: num(raw.score, 'score', true) };
+  }
+
+  if (raw.kind === 'mark') {
+    if (!QUEST_MARKS.includes(raw.mark as QuestMarkKind)) throw new Error('benchmark.mark must be finding, failed-attempt, direction, question or prior-art.');
+    return { kind: 'mark', quest: slug(raw.quest, 'quest'), mark: raw.mark as QuestMarkKind };
   }
 
   if (raw.kind === 'result') {
@@ -230,7 +389,7 @@ export function normalizeBenchmarkNote(input: unknown): BenchmarkNote | undefine
     return note;
   }
 
-  throw new Error('benchmark.kind must be scenario, result, review or replication.');
+  throw new Error('benchmark.kind must be scenario, result, review, replication, quest, candidate, reproduction or mark.');
 }
 
 /** The benchmark fields of a stored note, checked again on every read; undefined when absent or malformed. */
@@ -472,6 +631,8 @@ export function levelFor(points: number): { level: number; into: number; needed:
  * are the group's published notes.
  */
 export function benchmarkWriteProblem(note: BenchmarkNote, author: string, groupEntries: JournalEntry[], admins: string[]): string | undefined {
+  // Quest notes are checked by questWriteProblem in quests.ts.
+  if (isQuestKind(note)) return undefined;
   const board = computeBoard(groupEntries, admins);
   if (note.kind === 'scenario') {
     return admins.map(h => h.toLowerCase()).includes(author.toLowerCase()) ? undefined : 'Only an admin of the group can define a scenario.';
@@ -501,6 +662,8 @@ export function benchmarkWriteProblem(note: BenchmarkNote, author: string, group
 
 /** One line for the write receipt: what a benchmark note will do once it publishes. */
 export function previewBenchmarkNote(note: BenchmarkNote, author: string, groupEntries: JournalEntry[], admins: string[]): string {
+  // Quest notes have their own preview in quests.ts.
+  if (isQuestKind(note)) return '';
   const board = computeBoard(groupEntries, admins);
   if (note.kind === 'scenario') {
     const replacing = board.scenarios.some(s => s.fields.name === note.name);

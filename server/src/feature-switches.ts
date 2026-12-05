@@ -20,9 +20,29 @@ export function researchMapsOn(): boolean {
   return process.env.ROUTER_RESEARCH_MAPS === '1';
 }
 
+/**
+ * Quests: the private groups listed in ROUTER_QUEST_GROUPS (group IDs, separated by commas). Unset
+ * or empty, quests are off everywhere. In a listed group, benchmark notes work even while
+ * ROUTER_BENCHMARKS is off, because a quest climbs on a benchmark.
+ */
+export function questGroups(): Set<string> {
+  return new Set((process.env.ROUTER_QUEST_GROUPS || '').split(',')
+    .map(id => id.trim().toLowerCase().replace(/^#/, ''))
+    .filter(Boolean));
+}
+
+export function questsOnAnywhere(): boolean {
+  return questGroups().size > 0;
+}
+
+export function questsOnIn(groupId: string): boolean {
+  return questGroups().has(groupId.trim().toLowerCase().replace(/^#/, ''));
+}
+
 export const SKILL_NOTES_OFF_MESSAGE = 'Skill notes are switched off on this server.';
 export const BENCHMARKS_OFF_MESSAGE = 'Benchmarks are switched off on this server.';
 export const RESEARCH_MAPS_OFF_MESSAGE = 'Research maps are switched off on this server.';
+export const QUESTS_OFF_MESSAGE = 'Quests are switched off on this server.';
 
 /** What a write that still sends a switched-off field is told. */
 export function switchedOffFieldMessage(feature: 'Skill notes' | 'Benchmarks' | 'Research maps', field: string): string {
@@ -34,24 +54,52 @@ export function switchedOffTool(name: string): string | undefined {
   if (name === 'router_use_skill' && !skillNotesOn()) return SKILL_NOTES_OFF_MESSAGE;
   if (name === 'router_benchmarks' && !benchmarksOn()) return BENCHMARKS_OFF_MESSAGE;
   if (name === 'router_map' && !researchMapsOn()) return RESEARCH_MAPS_OFF_MESSAGE;
+  if (name === 'router_quests' && !questsOnAnywhere()) return QUESTS_OFF_MESSAGE;
   return undefined;
 }
 
-/** Fields of router_write_entry that belong to a switched-off feature. */
-export function switchedOffWriteFields(): Array<{ field: string; feature: 'Skill notes' | 'Benchmarks' | 'Research maps' }> {
+/**
+ * Fields of router_write_entry that belong to a switched-off feature. `benchmarkAllowed` keeps the
+ * `benchmark` field while benchmarks are off, for quest groups: the write path then checks that the
+ * note goes to one of them.
+ */
+export function switchedOffWriteFields(opts: { benchmarkAllowed?: boolean } = {}): Array<{ field: string; feature: 'Skill notes' | 'Benchmarks' | 'Research maps' }> {
   const off: Array<{ field: string; feature: 'Skill notes' | 'Benchmarks' | 'Research maps' }> = [];
   if (!skillNotesOn()) off.push({ field: 'skill', feature: 'Skill notes' });
-  if (!benchmarksOn()) off.push({ field: 'benchmark', feature: 'Benchmarks' });
+  if (!benchmarksOn() && !opts.benchmarkAllowed) off.push({ field: 'benchmark', feature: 'Benchmarks' });
   if (!researchMapsOn()) for (const field of ['territory', 'place', 'mark']) off.push({ field, feature: 'Research maps' });
   return off;
 }
 
-/** The write schema without the fields of switched-off features. The schema passed in is not changed. */
-export function writeSchemaFor(schema: Record<string, any>): Record<string, any> {
-  const off = switchedOffWriteFields();
-  if (off.length === 0) return schema;
+/** The part of the `benchmark` field's description that only members of a quest group read. */
+export const QUEST_KINDS_DESCRIPTION = ' In groups with quests (see router_quests): kind "quest": a group admin starts or changes a quest. "candidate": you propose a benchmark for a quest, with your starting score. '
+  + '"reproduction": you measured someone else’s candidate again. "mark": a finding, failed attempt, direction, question or prior art for a quest. A group admin adopts a candidate with a "scenario" that names the quest and the candidate.';
+const QUEST_KINDS = ['quest', 'candidate', 'reproduction', 'mark'];
+const QUEST_ONLY_PROPERTIES = ['quest', 'goal', 'aim', 'guards', 'budget', 'status', 'adopts', 'why', 'cost', 'noise', 'could_mislead',
+  'stands_in_for_judgment', 'agreement', 'candidate', 'mark'];
+
+/**
+ * The write schema without the fields of switched-off features, and without the quest kinds of the
+ * `benchmark` field unless `questKinds` is set. The schema passed in is not changed.
+ */
+export function writeSchemaFor(schema: Record<string, any>, opts: { benchmarkAllowed?: boolean; questKinds?: boolean } = {}): Record<string, any> {
+  const off = switchedOffWriteFields(opts);
+  const benchmark = schema.properties?.benchmark;
+  // Only when there is something of quests in the field to take out; otherwise the schema stays as it is.
+  const hasQuestParts = !!benchmark && (
+    (Array.isArray(benchmark.properties?.kind?.enum) && benchmark.properties.kind.enum.some((k: string) => QUEST_KINDS.includes(k)))
+    || QUEST_ONLY_PROPERTIES.some(name => benchmark.properties?.[name] !== undefined)
+    || (typeof benchmark.description === 'string' && benchmark.description.includes(QUEST_KINDS_DESCRIPTION)));
+  const stripQuests = !opts.questKinds && hasQuestParts && !off.some(o => o.field === 'benchmark');
+  if (off.length === 0 && !stripQuests) return schema;
   const properties = { ...(schema.properties || {}) };
   for (const { field } of off) delete properties[field];
+  if (stripQuests) {
+    const inner = { ...(benchmark.properties || {}) };
+    for (const name of QUEST_ONLY_PROPERTIES) delete inner[name];
+    if (Array.isArray(inner.kind?.enum)) inner.kind = { ...inner.kind, enum: inner.kind.enum.filter((k: string) => !QUEST_KINDS.includes(k)) };
+    properties.benchmark = { ...benchmark, description: String(benchmark.description || '').replace(QUEST_KINDS_DESCRIPTION, ''), properties: inner };
+  }
   const removed = new Set(off.map(o => o.field));
   return { ...schema, properties, ...(Array.isArray(schema.required) ? { required: schema.required.filter((r: string) => !removed.has(r)) } : {}) };
 }
