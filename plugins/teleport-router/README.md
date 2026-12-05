@@ -93,26 +93,34 @@ codex exec -c plugins.teleport-router@teleport-router.enabled=false -c mcp_serve
 
 In Codex, use the name you gave Router's server when you added it (`codex mcp list` shows it) in place of `router`. An agent started from your own code with the Claude Agent SDK can pass the same file as its settings. Router instructions you added to `CLAUDE.md` or `AGENTS.md` yourself still load; these switches cover only the plugin.
 
-**Rules by folder.** Each session gets one of three levels, from the folder it started in:
+**Rules by folder.** Each session gets one of these, from the folder it started in:
 
-| Level | In that session |
+| Rule | In that session |
 | --- | --- |
 | `on` | Router works as usual. |
 | `read` | The agent can search and read Router but not write notes, send messages or change anything there. |
 | `off` | The agent is told Router is off, and the plugin stops every Router call. |
+| `attended` | Router works if a person is using the session, and is off otherwise: in a scheduled run, say. |
 
 A rule covers its folder and every folder inside it, and the most specific rule wins, so `~/clients` can be off while `~/clients/our-site` is on. Where no rule applies, the default decides; it is `on` unless you change it, and setting it to `off` lets Router into only the folders you name. A rule is about where a session started, not about the files it reads: a session started elsewhere can still open a file in an excluded folder and write about it, which is what the never-send list below is for.
 
 ```
 node <plugin>/scripts/router-privacy.mjs set ~/agents/research off
 node <plugin>/scripts/router-privacy.mjs set ~/src/acme read
-node <plugin>/scripts/router-privacy.mjs default off
+node <plugin>/scripts/router-privacy.mjs set ~/thesis attended
+node <plugin>/scripts/router-privacy.mjs default attended
 node <plugin>/scripts/router-privacy.mjs show
 ```
 
-Setting a folder to `off` also turns the plugin off in Claude Code's own settings for sessions started in exactly that folder (`.claude/settings.local.json` there), so those sessions do not load Router at all. Sessions started in a folder inside it still load the plugin, which then keeps Router off. Setting the folder back to `on` or `read`, or `forget <folder>`, removes that Claude Code setting again, but only if this script wrote it. Add `--no-claude-code` to leave Claude Code's settings alone.
+**Only sessions a person is using.** With `attended`, a scheduled job you add next month is kept out without anyone remembering to set it up, even when your chats and your scheduled runs work in the same folder. A session counts as one a person is using in two cases. One is when Claude Code runs it in a terminal, which Claude Code itself reports to the plugin. The other is when the app that starts it marks it with `ROUTER_SESSION=attended`. Everything else gets Router off: `claude -p`, the Agent SDK, and apps that run Claude Code in the background. Those background apps include chat apps, so if you chat with Claude Code through one, it has to mark your chats. In Paseo, add `"ROUTER_SESSION": "attended"` to the `env` of the provider you chat with, in Paseo's config. Two cautions:
+- A schedule that an agent creates from a chat gets that chat's provider unless it names another. Give your schedules a provider without the mark.
+- A session that a marked session starts, such as a `claude -p` run from a chat's shell, inherits the mark.
 
-**For one script's sessions,** set `ROUTER_SESSION=read` or `ROUTER_SESSION=off` in their environment. It can only make a session stricter than its folder rule, never looser, and any value other than `on`, `read` or `off` counts as off. With this, the plugin still loads, so the session lists Router's skill and tools in its context while the plugin keeps it read-only or off. Use the launch flags above to keep them out of the context too.
+Claude Code's report has been checked in a terminal, not yet in the IDE extensions or the desktop app.
+
+Setting a folder to `off` also turns the plugin off in Claude Code's own settings for sessions started in exactly that folder (`.claude/settings.local.json` there), so those sessions do not load Router at all. Sessions started in a folder inside it still load the plugin, which then keeps Router off. Setting the folder to anything else, or `forget <folder>`, removes that Claude Code setting again, but only if this script wrote it. Add `--no-claude-code` to leave Claude Code's settings alone.
+
+**For one script's sessions,** set `ROUTER_SESSION=read` or `ROUTER_SESSION=off` in their environment. It can only make a session stricter than its folder rule, never looser. `ROUTER_SESSION=attended` matters only where a rule says `attended`, and any value other than `on`, `read`, `off` or `attended` counts as off. With this, the plugin still loads, so the session lists Router's skill and tools in its context while the plugin keeps it read-only or off. Use the launch flags above to keep them out of the context too.
 
 **Words Router must never receive.** Add names, codenames or anything else that must not reach Router, in any session:
 
@@ -129,7 +137,7 @@ The file itself, if you prefer to edit it by hand:
 ```json
 {
   "default": "on",
-  "folders": { "~/agents/research": "off", "~/clients": "off", "~/clients/our-site": "on", "~/src/acme": "read" },
+  "folders": { "~/agents/research": "off", "~/clients": "off", "~/clients/our-site": "on", "~/src/acme": "read", "~/thesis": "attended" },
   "never_send": ["Project Falcon", "Acme merger"]
 }
 ```
