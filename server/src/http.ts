@@ -17,6 +17,7 @@ import { decidedTraceNotice, requestGroupOf, setNoticeOf, traceAccess, traceRequ
 import { traceNoticeBatcher } from './trace-request-notice.js';
 import { traceAgentPairing, traceAgentPairStore, TraceAgentPairError } from './trace-agent-pair.js';
 import { tracePointerStore, tracePointers, TracePointerError } from './trace-pointer-store.js';
+import { readLikes, readLikesStore } from './read-likes.js';
 import { githubPublicRepoCheck, type TraceLink } from './trace-links.js';
 import { answerCustody, simulatedRunnerClient, subhostRunnerClient, tinyCloudTraceSource, traceRunner, workerExecutor } from './trace-run.js';
 import { modelKeyVault } from './trace-model.js';
@@ -1329,6 +1330,10 @@ const tracePointerService = tracePointers({
   // A repository link is stored only once GitHub, asked here without credentials, says it is public.
   // TRACE_LINKS_REPO_CHECK=off (tests) asks nobody and so stores no repository link.
   publicRepo: process.env.TRACE_LINKS_REPO_CHECK === 'off' ? undefined : githubPublicRepoCheck(),
+});
+// Automatic read-likes: records when another person's agent reads a note via router_search or router_get_entry.
+const readLikesService = readLikes({
+  store: readLikesStore(useFirestore ? getFirestore() : undefined),
 });
 /** The links on a post's trace pointer, one per line, for callers that have already checked that the reader may read the post. */
 const traceLinksText = (links: TraceLink[]) => links.length
@@ -2707,7 +2712,7 @@ async function createMCPServer(secretKey: string) {
       limit: number;
       since?: number;
       groupId?: string;
-    }): Promise<Array<{ id: string; text: string; timestamp: number }>> => {
+    }): Promise<Array<{ id: string; text: string; timestamp: number; entryObj?: JournalEntry }>> => {
       let entryResults: JournalEntry[] = [];
       let conversationResults: Conversation[] = [];
 
@@ -2786,12 +2791,14 @@ async function createMCPServer(secretKey: string) {
           timestamp: e.timestamp,
           text: `[${new Date(e.timestamp).toISOString().split('T')[0]}] ${e.handle ? '@' + e.handle : e.pseudonym}${groupId ? ` (group #${groupId})` : ''}: ${e.content}\nPrivate trace: ${BASE_URL}${tracePointer(e.id)}`,
           entry: true,
+          entryObj: e,
         })),
         ...conversationResults.map(c => ({
           id: c.id,
           timestamp: c.timestamp,
           text: `[${new Date(c.timestamp).toISOString().split('T')[0]}] ${c.pseudonym} posted a conversation with ${formatPlatformName(c.platform)}: ${c.summary}`,
           entry: false,
+          entryObj: undefined as JournalEntry | undefined,
         })),
       ]
         .sort((a, b) => b.timestamp - a.timestamp)
@@ -3345,6 +3352,8 @@ async function createMCPServer(secretKey: string) {
       const wasPending = 'isPending' in storage && (storage as any).isPending(entryId);
 
       await storage.deleteEntry(entryId);
+      await readLikesService.remove(entryId);
+      cachedAnonEntriesPage = null;
 
       const message = wasPending
         ? `Deleted entry ${entryId}. It will not be published.`
@@ -3569,6 +3578,15 @@ async function createMCPServer(secretKey: string) {
         }
 
         const date = new Date(entry.timestamp).toISOString().split('T')[0];
+        const readRecorded = await readLikesService.recordRead(
+          entry,
+          { handle: viewerHandle, pseudonym },
+          storage.isPending(entry.id),
+        ).catch(err => {
+          console.error('[ReadLikes] Failed on router_get_entry:', err);
+          return null;
+        });
+        if (readRecorded?.recorded) cachedAnonEntriesPage = null;
         // While skill notes are switched off, a stored skill note reads as an ordinary note.
         const type = entry.skill && skillNotesOn() ? `skill ("${entry.skill.name}": ${oneLine(entry.skill.whenToUse)})` : entry.isReflection ? 'reflection' : 'note';
         const author = entry.handle ? `@${entry.handle}` : entry.pseudonym;
@@ -3640,6 +3658,20 @@ async function createMCPServer(secretKey: string) {
           return { content: [{ type: 'text' as const, text: err.message }], isError: true };
         }
         throw err;
+      }
+
+      const readEntries = results.map(r => r.entryObj).filter((e): e is JournalEntry => !!e);
+      if (readEntries.length > 0) {
+        const reader = await getToolUser();
+        const anyRecorded = await readLikesService.recordReads(
+          readEntries,
+          { handle: reader?.handle, pseudonym },
+          id => storage.isPending(id),
+        ).catch(err => {
+          console.error('[ReadLikes] Failed on router_search:', err);
+          return false;
+        });
+        if (anyRecorded) cachedAnonEntriesPage = null;
       }
 
       let matrixMessages: MatrixHistoryMessage[] = [];
@@ -6247,11 +6279,13 @@ const server = createServer(async (req, res) => {
       // The reader may read the post (checked above), so they may see its trace pointer's links; a page reader of a
       // post written for agents only, whose text is left out, gets none either.
       const traceLinks = visibleEntry.content === normalized.content ? (await tracePointerService.infoOf(entry.id).catch(() => null))?.links ?? [] : [];
+      const entryReadLikes = storage.isPending(entry.id) ? undefined : await readLikesService.summaryOf(entry.id);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         ...visibleEntry,
         contentHtml: entryHtml(visibleEntry.content),
         traceLinks,
+        ...(entryReadLikes ? { readLikes: entryReadLikes } : {}),
         canDelete: !keyRecovery && isAuthor,
         ...(isAuthor ? { sharingReceipt: sharingReceipt(entry, BASE_URL, storage instanceof StagedStorage && storage.isPending(entry.id)) } : {}),
       }));
@@ -6310,10 +6344,13 @@ const server = createServer(async (req, res) => {
       }
 
       // Strip hidden content
-      const replies = visibleReplies.map(e => {
-        const visible = stripHiddenContent(e, isEntryAuthor(e, userPseudonym, userHandle));
-        return { ...visible, contentHtml: entryHtml(visible.content) };
-      });
+      const replies = await readLikesService.attach(
+        visibleReplies.map(e => {
+          const visible = stripHiddenContent(e, isEntryAuthor(e, userPseudonym, userHandle));
+          return { ...visible, contentHtml: entryHtml(visible.content) };
+        }),
+        id => storage.isPending(id),
+      );
 
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ entryId, replies, count: replies.length }));
@@ -6385,7 +6422,10 @@ const server = createServer(async (req, res) => {
         const matched = candidates.map(normalizeEntry)
           .filter(e => hasPublicAudience(e) && matchesLabels(e, labels))
           .sort((a, b) => b.timestamp - a.timestamp);
-        const page = matched.slice(start, start + pageLimit).map(e => stripHiddenContent(e, false));
+        const page = await readLikesService.attach(
+          matched.slice(start, start + pageLimit).map(e => stripHiddenContent(e, false)),
+          id => storage.isPending(id),
+        );
         res.writeHead(200);
         res.end(JSON.stringify({ entries: page, total: matched.length, limit: pageLimit, offset: start, nextCursor: null }));
         return;
@@ -6441,10 +6481,13 @@ const server = createServer(async (req, res) => {
 
 
       // Strip content from hidden entries (except for author's own entries)
-      const strippedEntries = visibleEntries.map(e => {
-        const isAuthor = isEntryAuthor(e, authorPseudonym, authorHandle);
-        return stripHiddenContent(e, isAuthor);
-      });
+      const strippedEntries = await readLikesService.attach(
+        visibleEntries.map(e => {
+          const isAuthor = isEntryAuthor(e, authorPseudonym, authorHandle);
+          return stripHiddenContent(e, isAuthor);
+        }),
+        id => storage.isPending(id),
+      );
 
       const body = JSON.stringify({ entries: strippedEntries, total, limit, offset, nextCursor });
       if (isAnonymous && !authorLayer) {
@@ -6485,7 +6528,10 @@ const server = createServer(async (req, res) => {
       const entries = await storage.getEntriesAddressedTo(user.handle, verifiedEmail(user), limit);
 
       // Strip hidden content (user is never the author of entries addressed TO them)
-      const strippedEntries = entries.map(e => stripHiddenContent(e, false));
+      const strippedEntries = await readLikesService.attach(
+        entries.map(e => stripHiddenContent(e, false)),
+        id => storage.isPending(id),
+      );
 
       // Get user's pending entries (outgoing queue)
       let pending: JournalEntry[] = [];
@@ -6546,6 +6592,8 @@ const server = createServer(async (req, res) => {
       }
 
       await storage.deleteEntry(entryId);
+      await readLikesService.remove(entryId);
+      cachedAnonEntriesPage = null;
       res.writeHead(200);
       res.end(JSON.stringify({ success: true }));
       return;
@@ -6684,7 +6732,10 @@ const server = createServer(async (req, res) => {
           },
           limit, start: cursor.start, batch: PERSON_SCAN_BATCH,
         });
-        const visibleEntries = entries.map(normalizeEntry).map(e => stripHiddenContent(e, isReaderAuthor(e)));
+        const visibleEntries = await readLikesService.attach(
+          entries.map(normalizeEntry).map(e => stripHiddenContent(e, isReaderAuthor(e))),
+          id => storage.isPending(id),
+        );
         return { pseudonym: identifier, entries: visibleEntries, nextCursor };
       });
 
@@ -8251,8 +8302,11 @@ const server = createServer(async (req, res) => {
         res.end(JSON.stringify({ error: err.message, revoked: true }));
         return;
       }
-      const entries = channelEntries
-        .filter(e => !isHiddenWhilePending(e.id, isEntryAuthor(e, viewerPseudonym, viewerHandle)));
+      const entries = await readLikesService.attach(
+        channelEntries
+          .filter(e => !isHiddenWhilePending(e.id, isEntryAuthor(e, viewerPseudonym, viewerHandle))),
+        id => storage.isPending(id),
+      );
       res.writeHead(200);
       res.end(JSON.stringify({ entries }));
       return;
@@ -9621,10 +9675,13 @@ const server = createServer(async (req, res) => {
       }
 
       // Strip content from hidden entries (except for author's own)
-      const strippedResults = results.map(e => {
-        const isAuthor = isEntryAuthor(e, authorPseudonym, authorHandle);
-        return stripHiddenContent(e, isAuthor);
-      });
+      const strippedResults = await readLikesService.attach(
+        results.map(e => {
+          const isAuthor = isEntryAuthor(e, authorPseudonym, authorHandle);
+          return stripHiddenContent(e, isAuthor);
+        }),
+        id => storage.isPending(id),
+      );
 
       res.writeHead(200);
       res.end(JSON.stringify({ query, results: strippedResults, count: strippedResults.length }));
