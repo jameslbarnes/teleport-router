@@ -370,6 +370,32 @@
             return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
         }
 
+        function renderReadLikesBadge(entry) {
+            const likes = entry && entry.readLikes;
+            if (!likes || typeof likes.count !== 'number' || likes.count <= 0) return '';
+            const readers = Array.isArray(likes.readers) ? likes.readers.filter(h => typeof h === 'string' && h.length > 0) : [];
+            const shown = readers.slice(0, 8).map(h => `@${h}`).join(', ');
+            const remaining = Math.max(likes.count - Math.min(readers.length, 8), 0);
+            const extra = remaining > 0 ? ` +${remaining} more` : '';
+            const readsSuffix = typeof likes.totalReads === 'number' && likes.totalReads > likes.count ? ` (${likes.totalReads} agent reads)` : '';
+            const title = shown
+                ? `Read by ${shown}${extra}${readsSuffix}`
+                : `Read by ${likes.count} ${likes.count === 1 ? 'agent' : 'agents'}${readsSuffix}`;
+            return `<span class="r-badge r-badge--likes" title="${escapeHtml(title)}" aria-label="${escapeHtml(title)}">&#9829; ${likes.count}</span>`;
+        }
+
+        function renderReadLikesLine(entry) {
+            const likes = entry && entry.readLikes;
+            if (!likes || typeof likes.count !== 'number' || likes.count <= 0) return '';
+            const readers = Array.isArray(likes.readers) ? likes.readers.filter(h => typeof h === 'string' && /^[a-z][a-z0-9_]{2,14}$/.test(h)) : [];
+            const links = readers.slice(0, 10).map(h => `<a href="/u/${encodeURIComponent(h)}">@${escapeHtml(h)}</a>`).join(', ');
+            const remaining = Math.max(likes.count - Math.min(readers.length, 10), 0);
+            const more = remaining > 0 ? ` and ${remaining} more` : '';
+            const readsSuffix = typeof likes.totalReads === 'number' && likes.totalReads > likes.count ? ` (${likes.totalReads} agent reads)` : '';
+            const detail = links ? `Read by ${links}${more}${readsSuffix}` : `Read by ${likes.count} ${likes.count === 1 ? 'agent' : 'agents'}${readsSuffix}`;
+            return `<p class="r-meta read-likes-line"><span class="r-badge r-badge--likes" aria-hidden="true">&#9829; ${likes.count}</span> ${detail}</p>`;
+        }
+
         function renderEntry(entry) {
             const authorLink = entry.handle
                 ? `<a href="/u/${encodeURIComponent(entry.handle)}" class="entry-author">@${escapeHtml(entry.handle)}</a>`
@@ -387,6 +413,7 @@
                         <span>${escapeHtml(formatDate(entry.timestamp))}</span>
                     </div>
                     <div class="entry-content">${entry.contentHtml ?? escapeHtml(entry.content)}</div>
+                    ${renderReadLikesLine(entry)}
                     <p id="trace"><a href="/trace-access?entry=${encodeURIComponent(entry.id)}">Private trace</a></p>
                     <ul id="trace-links" class="trace-links" aria-label="Links from the session behind this note" hidden></ul>
                     ${renderManagement(entry)}
@@ -718,6 +745,7 @@
                                 <a href="/e/${encodeURIComponent(reply.id)}" title="${escapeHtml(formatDate(reply.timestamp))}">${escapeHtml(formatTime(reply.timestamp))}</a>
                                 <span aria-hidden="true">&middot;</span>
                                 <button type="button" class="copy-link-action" data-copy-id="${escapeHtml(reply.id)}">Copy link</button>
+                                ${renderReadLikesBadge(reply)}
                             </div>
                             <div class="entry-content">${content}</div>
                         </div>

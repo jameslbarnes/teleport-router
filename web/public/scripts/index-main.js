@@ -642,6 +642,21 @@
             return '';
         }
 
+        // Agents that read this note via search or get: one badge with reader handles on hover.
+        function renderReadLikesBadge(item) {
+            const likes = item && item.readLikes;
+            if (!likes || typeof likes.count !== 'number' || likes.count <= 0) return '';
+            const readers = Array.isArray(likes.readers) ? likes.readers.filter(h => typeof h === 'string' && h.length > 0) : [];
+            const shown = readers.slice(0, 8).map(h => `@${h}`).join(', ');
+            const remaining = Math.max(likes.count - Math.min(readers.length, 8), 0);
+            const extra = remaining > 0 ? ` +${remaining} more` : '';
+            const readsSuffix = typeof likes.totalReads === 'number' && likes.totalReads > likes.count ? ` (${likes.totalReads} agent reads)` : '';
+            const title = shown
+                ? `Read by ${shown}${extra}${readsSuffix}`
+                : `Read by ${likes.count} ${likes.count === 1 ? 'agent' : 'agents'}${readsSuffix}`;
+            return `<span class="r-badge r-badge--likes" title="${escapeHtml(title)}" aria-label="${escapeHtml(title)}">&#9829; ${likes.count}</span>`;
+        }
+
         // Who can read a note that is not public: one badge per destination.
         function renderAudienceBadges(item) {
             if (!item.to || item.to.length === 0) return '';
@@ -1242,6 +1257,7 @@
             meta.push(`<a href="/e/${id}" class="permalink">${formatTime(entry.timestamp)}</a>`, `<a href="/trace-access?entry=${encodeURIComponent(entry.id)}">Trace</a>`);
             meta.push(renderStatusBadges(entry));
             meta.push(renderAudienceBadges(entry));
+            meta.push(renderReadLikesBadge(entry));
             // Check ownership by pseudonym OR handle
             const isOwner = (userPseudonym && entry.pseudonym === userPseudonym) || (userHandle && entry.handle === userHandle);
             meta.push(renderNoteActions([

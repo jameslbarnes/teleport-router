@@ -289,6 +289,7 @@ code, kbd, pre, samp { font-family: var(--font-mono); font-size: 0.9em; }
 .r-badge--held { background: var(--danger-soft); color: var(--danger); }
 .r-badge--private { background: var(--accent-soft); color: var(--accent); }
 .r-badge--ok { background: var(--success-soft); color: var(--success); }
+.r-badge--likes { background: var(--surface-sunk); color: var(--fg-muted); }
 
 /* A line of status text that scripts update. Give the element role="status". */
 .r-status { font-family: var(--font-ui); font-size: var(--t-sm); color: var(--fg-muted); min-height: 1.5em; overflow-wrap: anywhere; }
