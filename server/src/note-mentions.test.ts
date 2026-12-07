@@ -147,6 +147,17 @@ describe('Router answers a mention in a group note', () => {
     expect(complete).toHaveBeenCalledTimes(1);
   });
 
+  it('gives the model the current time and each note\'s time, so "today" means the last 24 hours', async () => {
+    const { note, complete, answerer } = await setup();
+    await note('bob', 'Lab note', { to: ['#lab'], timestamp: Date.UTC(2026, 11, 6, 23, 5) });
+    const question = await note('alice', '@router what happened today?', { to: ['#lab'] });
+    await answerer.answer(question.id);
+    const { system, user } = complete.mock.calls[0][0];
+    expect(user).toMatch(/^Current time: \d{4}-\d\d-\d\d \d\d:\d\d UTC/);
+    expect(user).toContain('@bob, 2026-12-06 23:05 UTC');
+    expect(system).toContain('last 24 hours');
+  });
+
   it('never mentions itself, so its reply cannot trigger another answer', async () => {
     const { storage, note, answerer } = await setup({ complete: async () => 'Ask @router again later.' });
     const question = await note('alice', '@router loop?', { to: ['#lab'] });
