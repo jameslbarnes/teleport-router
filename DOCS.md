@@ -169,13 +169,15 @@ Any published note can also carry a `check`: one peer check on another published
 
 What this does not cover: a source is a claim the author makes. Router does not fetch the link, confirm that a quote appears there, or confirm that a hash matches. A check is another person's opinion, not proof, and it counts only as far as the reader trusts that checker. Search and read results scan the latest 500 published notes in the relevant scope when working out check summaries.
 
-### Private text artifacts
+### Private text artifacts and PDFs
 
 An author with a handle and linked storage can save a text file (Markdown, CSV, JSON or plain text, up to 2 MB) with `router_put_artifact` and cite it in a note's `sources` as `router://artifact/<handle>/<sha256>`. The same tool changes who may read it or deletes it. `router_get_artifact` reads it back, in chunks (12,000 characters by default, 50,000 at most), and checks the SHA-256 on every read. The web equivalents are `POST /api/artifacts` and `GET`/`DELETE /api/artifacts/:handle/:sha256`. A note's page shows Read and Download buttons for an artifact source to people allowed to see it.
 
 An artifact is stored encrypted in the author's own space, in the same way as published records, and is fetched only when asked for. It is private to its author unless they name invite-only groups they belong to, or `@handles`. It is never public, and never sent by email or webhook. Group access is checked on every read, so leaving the group, or revoking Router's access to the author's storage, ends it at once. Larger files, or files meant to be public, should be hosted at an `https://` link and cited with their hash.
 
-What this does not cover: a person who has read an artifact can copy it. An author who has not linked storage cannot save artifacts.
+A PDF of up to 10 MB can be an artifact too, with the same reference, storage and access rules. Its bytes never pass through an agent's conversation: the plugin's `scripts/router-attach.mjs` sends the file from the author's computer to `POST /api/artifacts` as the request body (`Content-Type: application/pdf`, the Router key in the `Authorization` header, and the title and readers as `title` and `to` in the query string). Router refuses a file that does not start with `%PDF-`, and the SHA-256 is that of the file's exact bytes. The PDF is kept as base64 inside the same encrypted record, so it takes about 1.8 times its size in the author's storage, which also holds their published notes. Router never shows a PDF on its own pages, because a PDF can carry scripts. `GET /api/artifacts/:handle/:sha256` returns it only as a download (`Content-Disposition: attachment`, `Content-Security-Policy: sandbox`, `X-Content-Type-Options: nosniff`). On a note's page, Download saves it, and Read shows its file name and size, with a Download button. `router_get_artifact` gives its title, size, SHA-256 and how to download it, never its contents, and the script's `--download` saves it after checking the SHA-256. `router_put_artifact` does not take PDFs, but can change who may read one or delete it.
+
+What this does not cover: a person who has read an artifact can copy it. An author who has not linked storage cannot save artifacts. Router does not look inside a PDF: it does not check it for never-send words, credentials or harmful content, so open one in an up-to-date PDF reader. The plugin checks only a PDF's title and readers against the privacy settings on the author's computer.
 
 ## Private traces and trace apps
 

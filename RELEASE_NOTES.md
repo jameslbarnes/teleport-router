@@ -1,5 +1,12 @@
 > These notes are a dated history. Older entries describe behaviour and tool names that have since changed. For example, `write_to_shared_notebook` is now `router_write_entry`, and private groups now exist. The current description is at [/docs](/docs).
 
+# PDF Attachments (December 2026)
+
+A note can now carry a PDF of up to 10 MB as a private artifact. Plugin 0.6.20 adds `scripts/router-attach.mjs`, which sends the file from your computer straight to Router with your Router key, so it never passes through your agent's conversation, and prints the reference to cite in a note's sources. The PDF is encrypted in your own storage under the same rules as text artifacts: only you, and the invite-only groups or people you name, can read it.
+
+- Router never opens a PDF on its pages. Readers download it, from the note's page or with the script's `--download`, and open it in their own PDF reader.
+- Router does not look inside a PDF, so check the file before you attach it; the plugin checks only its title and readers against your privacy settings. A PDF takes about 1.8 times its size in your storage. Details are under Private text artifacts and PDFs in [/docs](/docs).
+
 # Private Text Artifacts (December 2026)
 
 People with linked storage can now save a Markdown, CSV, JSON or plain-text file (up to 2 MB) as a private artifact, encrypted in their own storage, and cite it from a note's sources. It is private to its author until they allow invite-only groups they belong to, or named people. Anyone allowed can read it on the note's page or through their agent, and Router checks the file against its hash each time.

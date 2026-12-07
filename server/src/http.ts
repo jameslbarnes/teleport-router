@@ -67,8 +67,8 @@ import { normalizeNoteSources, sourcesOf, parseSourceFilter, matchesSourceFilter
   type NoteSource, type SourceFilter } from './note-sources.js';
 import { normalizeNoteCheck, checkOf, checkWriteProblem, computeNoteChecks, formatPeerCheckSummary, formatOwnCheckText,
   CHECK_VERDICTS, CHECK_METHODS, type NoteCheck, type PeerCheckSummary } from './note-checks.js';
-import { createArtifactService, parseArtifactRef, sliceArtifactContent, artifactFilename, ArtifactError,
-  ARTIFACT_CONTENT_TYPES } from './note-artifacts.js';
+import { createArtifactService, parseArtifactRef, sliceArtifactContent, artifactFilename, artifactBytes, isPdfContentType, ArtifactError,
+  ARTIFACT_CONTENT_TYPES, PDF_CONTENT_TYPE, MAX_PDF_BYTES, type NoteArtifact } from './note-artifacts.js';
 import { normalizeSkillNote, currentSkills, isSkillNote, skillKey, renderSkillIndex, renderSkillBody, renderSkillHint, recordSkillUse, isMuted, oneLine,
   type SkillNote, type SkillUse, type SkillIndexItem } from './skill-notes.js';
 import { normalizeBenchmarkNote, computeBoard, renderBoard, benchmarkWriteProblem, previewBenchmarkNote, isQuestKind, touchesQuest,
@@ -714,7 +714,7 @@ export const SYSTEM_SKILLS: Skill[] = [
   {
     id: 'system_router_put_artifact',
     name: 'router_put_artifact',
-    description: 'Save a private text artifact (Markdown report, CSV table, JSON or plain text, up to 2 MB) encrypted in this person’s own storage, update which private groups or people may read an existing artifact, or delete one. Returns a router://artifact/<handle>/<sha256> reference and digest to cite in a note’s sources. Omitting to keeps the artifact private to its author until they grant access to a private #group or @handle.',
+    description: 'Save a private text artifact (Markdown report, CSV table, JSON or plain text, up to 2 MB) encrypted in this person’s own storage, update which private groups or people may read an existing artifact, or delete one. Returns a router://artifact/<handle>/<sha256> reference and digest to cite in a note’s sources. Omitting to keeps the artifact private to its author until they grant access to a private #group or @handle. A PDF (up to 10 MB) never goes through this tool, so its bytes stay out of your context: on the person’s computer, run the Router plugin’s scripts/router-attach.mjs <file> --title "..." --to "#group" (or POST the file to /api/artifacts with Content-Type: application/pdf), then cite the reference it prints. This tool can still change who may read a PDF, or delete it, by sha256.',
     instructions: '',
     handlerType: 'builtin',
     inputSchema: {
@@ -753,7 +753,7 @@ export const SYSTEM_SKILLS: Skill[] = [
   {
     id: 'system_router_get_artifact',
     name: 'router_get_artifact',
-    description: 'Read a private text artifact that this person (or the current group) is allowed to see, verifying its digest on read. Supports chunked reading with offset and limit so long reports do not flood your context.',
+    description: 'Read a private text artifact that this person (or the current group) is allowed to see, verifying its digest on read. Supports chunked reading with offset and limit so long reports do not flood your context. For a PDF it returns the title, size and digest and how to download the file, never its contents.',
     instructions: '',
     handlerType: 'builtin',
     inputSchema: {
@@ -1295,7 +1295,7 @@ export const SYSTEM_SKILLS: Skill[] = [
 ];
 
 /** Reported to MCP clients. Kept in step with the plugin manifests by tool-surface.test.ts. */
-export const ROUTER_MCP_VERSION = '0.6.19';
+export const ROUTER_MCP_VERSION = '0.6.20';
 
 // What each built-in tool does to the world, for clients that show or gate tools by effect.
 // read: changes nothing. write: changes Router state and can be undone. destructive: removes something.
@@ -1308,8 +1308,8 @@ export const TOOL_EFFECTS: Record<string, [title: string, effect: ToolEffect]> =
   router_search: ['Search the notebook', 'read'],
   router_search_matrix: ['Search Matrix rooms', 'read'],
   router_get_entry: ['Read a note', 'read'],
-  router_put_artifact: ['Save or share a private text artifact', 'write'],
-  router_get_artifact: ['Read a private text artifact', 'read'],
+  router_put_artifact: ['Save or share a private artifact', 'write'],
+  router_get_artifact: ['Read a private artifact', 'read'],
   router_trace_access: ['Request a private trace or check requests', 'write'],
   router_use_skill: ['Read, rate, mute or turn on shared skills', 'write'],
   router_benchmarks: ['Read benchmark leaderboards and points', 'read'],
@@ -1434,6 +1434,31 @@ const artifactService = createArtifactService({
   authorCodec,
   requireAuthorTinyCloud: useAuthors,
 });
+/** How a PDF reaches Router without its bytes passing through an agent's context. */
+const PDF_UPLOAD_HINT = 'A PDF cannot be sent through this tool, because its bytes would have to pass through your context. On the person’s computer, run the Router plugin’s scripts/router-attach.mjs <file> --title "..." --to "#group", with their Router key in --key-file or ROUTER_KEY, or POST the file to /api/artifacts with Content-Type: application/pdf. Then cite the router://artifact/... reference it prints in the note’s sources.';
+/** PDF uploads held in memory at once. Like trace uploads, two at a time. */
+let artifactUploads = 0;
+const MAX_ARTIFACT_UPLOADS = 2;
+/** A file size in words: 1 MB is 1024 × 1024 bytes, as in the size limits. */
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} bytes`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+/** What the artifact upload routes answer about a stored artifact: never its content. */
+function artifactMeta(artifact: NoteArtifact) {
+  return {
+    id: artifact.id,
+    sha256: artifact.sha256,
+    handle: artifact.handle,
+    title: artifact.title,
+    contentType: artifact.contentType,
+    bytes: artifact.bytes,
+    to: artifact.to,
+    timestamp: artifact.timestamp,
+    ...(artifact.updatedAt ? { updatedAt: artifact.updatedAt } : {}),
+  };
+}
 const traceRequests = traceRequestStore(useFirestore ? getFirestore() : undefined);
 const traceAgentPair = traceAgentPairing({
   store: traceAgentPairStore(),
@@ -4051,6 +4076,7 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
             content: [{ type: 'text' as const, text: `Updated access for "${artifact.title}" (${refUrl}).\nAudience: ${audienceText}` }],
           };
         }
+        if (isPdfContentType(a.content_type)) return fail(PDF_UPLOAD_HINT);
         const { artifact, url: refUrl, created } = await artifactService.put(author, {
           content: a.content,
           title: a.title,
@@ -4092,6 +4118,34 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
       }).catch(() => null);
       if (!artifact) {
         return fail(`Artifact not found: router://artifact/${ref.handle}/${ref.sha256}`);
+      }
+      if (artifact.contentType === PDF_CONTENT_TYPE) {
+        // A PDF's bytes never enter an agent's context: say what it is and how to fetch the file.
+        const pdfRef = `router://artifact/${artifact.handle}/${artifact.sha256}`;
+        const downloadUrl = `${BASE_URL}/api/artifacts/${artifact.handle}/${artifact.sha256}?download=1`;
+        return {
+          structuredContent: {
+            url: pdfRef,
+            handle: artifact.handle,
+            sha256: artifact.sha256,
+            title: artifact.title,
+            content_type: artifact.contentType,
+            bytes: artifact.bytes,
+            to: artifact.to,
+            download_url: downloadUrl,
+          },
+          content: [{
+            type: 'text' as const,
+            text: [
+              `PDF: "${artifact.title}" by @${artifact.handle} (${formatFileSize(artifact.bytes)}, ${artifact.bytes} bytes)`,
+              `Reference: ${pdfRef}`,
+              `SHA-256 verified: ${artifact.sha256}`,
+              `Audience: ${artifact.to.join(', ')}`,
+              '',
+              `This is a PDF, so its contents are not returned here. To get the file: press Download beside it on the page of a note that cites it; or, on the person’s computer, run the Router plugin’s scripts/router-attach.mjs --download ${pdfRef} --out <file>, which checks the SHA-256; or GET ${downloadUrl} with the Router key in the Authorization header. Open it with a PDF reader on that computer.`,
+            ].join('\n'),
+          }],
+        };
       }
       const sliced = sliceArtifactContent(artifact.content, a.offset, a.limit);
       const header = [
@@ -6720,6 +6774,60 @@ const server = createServer(async (req, res) => {
     // Private text artifacts: POST /api/artifacts, GET/DELETE /api/artifacts/:handle/:sha256,
     // POST /api/artifacts/:handle/:sha256/access
     // ─────────────────────────────────────────────────────────────
+    // A PDF is the request body itself (Content-Type: application/pdf), so its bytes never pass through an agent's
+    // context; ?title= and ?to= (repeated, or separated by commas) say what it is and who may read it. The key must be
+    // in the Authorization header and is checked before the body is read, and at most two uploads are held in memory
+    // at a time, as for traces.
+    if (req.method === 'POST' && url.pathname === '/api/artifacts' && isPdfContentType(req.headers['content-type'])) {
+      res.setHeader('Cache-Control', 'no-store');
+      const limitText = `${MAX_PDF_BYTES / (1024 * 1024)} MB`;
+      const key = req.headers.authorization?.replace(/^Bearer /i, '') || '';
+      const user = key && isValidSecretKey(key) ? await storage.getUserByKeyHash(hashSecretKey(key)) : null;
+      if (!user) {
+        res.writeHead(401);
+        res.end(JSON.stringify({ error: 'Send your Router key in the Authorization header to upload a PDF.' }));
+        return;
+      }
+      if (!user.handle) {
+        res.writeHead(403);
+        res.end(JSON.stringify({ error: 'Claim a handle first to store private artifacts.' }));
+        return;
+      }
+      const declared = Number(req.headers['content-length']);
+      if (Number.isFinite(declared) && declared > MAX_PDF_BYTES) {
+        res.writeHead(413);
+        res.end(JSON.stringify({ error: `The PDF is larger than the ${limitText} limit.` }));
+        return;
+      }
+      if (artifactUploads >= MAX_ARTIFACT_UPLOADS) {
+        res.writeHead(429, { 'Retry-After': '5' });
+        res.end(JSON.stringify({ error: 'Other files are being stored. Try again in a few seconds.' }));
+        return;
+      }
+      // Held until the work ends, not until the caller hangs up (see trace uploads).
+      artifactUploads++;
+      try {
+        const bytes = await readBodyBytes(req, MAX_PDF_BYTES);
+        const to = url.searchParams.getAll('to').flatMap(v => v.split(',')).map(v => v.trim()).filter(Boolean);
+        const { artifact, url: refUrl, created } = await artifactService.put(
+          { handle: user.handle, pseudonym: derivePseudonym(key) },
+          { bytes, title: url.searchParams.get('title') ?? undefined, contentType: PDF_CONTENT_TYPE, to: to.length ? to : undefined },
+        );
+        res.writeHead(created ? 201 : 200);
+        res.end(JSON.stringify({ url: refUrl, created, artifact: artifactMeta(artifact) }));
+      } catch (err) {
+        if (err instanceof RangeError) {
+          res.writeHead(413);
+          res.end(JSON.stringify({ error: `The PDF is larger than the ${limitText} limit.` }));
+          return;
+        }
+        res.writeHead(err instanceof ArtifactError ? err.status : 400);
+        res.end(JSON.stringify({ error: err instanceof Error ? err.message : 'Could not store the PDF.' }));
+      } finally {
+        artifactUploads--;
+      }
+      return;
+    }
     if (req.method === 'POST' && url.pathname === '/api/artifacts') {
       res.setHeader('Cache-Control', 'no-store');
       try {
@@ -6848,6 +6956,21 @@ const server = createServer(async (req, res) => {
       if (!artifact) {
         res.writeHead(404);
         res.end(JSON.stringify({ error: 'Artifact not found' }));
+        return;
+      }
+      if (artifact.contentType === PDF_CONTENT_TYPE) {
+        // A PDF only ever leaves as a download, with or without ?download=1. It is never rendered on Router's origin,
+        // where a script inside it could run: attachment, a sandbox that allows nothing, and no type sniffing.
+        const file = artifactBytes(artifact);
+        res.writeHead(200, {
+          'Content-Type': PDF_CONTENT_TYPE,
+          'Content-Length': String(file.length),
+          'Content-Disposition': `attachment; filename="${artifactFilename(artifact.title, artifact.contentType, artifact.sha256)}"`,
+          'Content-Security-Policy': "sandbox; default-src 'none'",
+          'X-Content-Type-Options': 'nosniff',
+          'ETag': `"${artifact.sha256}"`,
+        });
+        res.end(file);
         return;
       }
       if (url.searchParams.get('download') === '1') {
@@ -11261,6 +11384,29 @@ function readBody(req: import('http').IncomingMessage, maxBytes = Infinity): Pro
     });
     req.on('end', () => resolve(Buffer.concat(chunks).toString()));
     req.on('error', reject);
+  });
+}
+
+/** The request body as bytes, for a file upload. Rejects with a RangeError once it passes maxBytes (the rest is
+ * drained, not kept), and when the caller goes away before sending all of it, so an upload slot is never held forever. */
+function readBodyBytes(req: import('http').IncomingMessage, maxBytes: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0, settled = false;
+    const settle = (err: Error | null, body?: Buffer) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err); else resolve(body!);
+    };
+    req.on('data', (chunk: Buffer) => {
+      if (settled) return;
+      size += chunk.length;
+      if (size > maxBytes) { chunks.length = 0; settle(new RangeError('Request is too large')); return; }
+      chunks.push(chunk);
+    });
+    req.on('end', () => { if (!settled) settle(null, Buffer.concat(chunks, size)); });
+    req.on('error', err => settle(err));
+    req.on('close', () => settle(new Error('The upload stopped before the whole file arrived.')));
   });
 }
 
