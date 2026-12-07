@@ -7,8 +7,8 @@ import { MODEL_LIMITS } from './trace-model.js';
 /** SHA-256 of the trace-only pairing tool description and schema with no model providers enabled.
  *  Changed on Nov 29, 2026 for sets of requests (objective, role and the sent action), and again the same day when
  *  a set became final, made at once with request_set and a message to the author, and once more when that
- *  message became the agent's own summary of the set. */
-const MASTER_TOOL_SHA256 = '43a9d3f9dc1a5f1a6df4ad8cd2702956fb5b55573e5e1adfd30822b856a81cd5';
+ *  message became the agent's own summary of the set. Updated Dec 7, 2026 for optional quest and quest_group fields. */
+const MASTER_TOOL_SHA256 = '30f60d67dbcad359fde1184efc711955077bed49738c32e7d237fa1aabdc7f79';
 const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
 
 describe('router_trace_access as agents read it', () => {
