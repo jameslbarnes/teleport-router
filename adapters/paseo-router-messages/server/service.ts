@@ -1,7 +1,7 @@
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type {
-  Alert, Conversation, ConversationKey, Home, Live, Message, MessageState, OpenConversation, Thread,
-  deleteMessage, findPeople, markConversationRead, messageShown, publishMessage, sendMessage, syncMessages, undoMessage,
+  Alert, Conversation, ConversationKey, Home, Live, Message, MessageState, OpenConversation, QuestsPayload, QuestGroup, QuestView, Thread,
+  deleteMessage, findPeople, markConversationRead, messageShown, publishMessage, sendMessage, sendQuestNote, syncMessages, undoMessage,
 } from "../shared/contracts";
 import { KEY_PATTERN, KeyProblem, defaultKeyLoader, savedBaseUrl, type KeyLoader } from "./key";
 import {
@@ -83,6 +83,8 @@ export interface ServiceOptions {
   warmMs?: number;
   /** How often groups and the person's own notes are read again. */
   coolMs?: number;
+  /** How often quests are read while the column is open. */
+  questsMs?: number;
   /** How long after a client's last call reading continues. */
   activeMs?: number;
   /** How far back the feed is read when the plugin starts. */
@@ -101,6 +103,7 @@ export class RouterMessages {
   private readonly hotMs: number;
   private readonly warmMs: number;
   private readonly coolMs: number;
+  private readonly questsMs: number;
   private readonly activeMs: number;
   private readonly historyDays: number;
   private readonly pauseMs: number;
@@ -157,6 +160,11 @@ export class RouterMessages {
   private hot: { at: number; running: Promise<void> | null } = { at: 0, running: null };
   private warm: { at: number; running: Promise<void> | null } = { at: 0, running: null };
   private cool: { at: number; running: Promise<void> | null } = { at: 0, running: null };
+  private questsSlot: { at: number; running: Promise<void> | null } = { at: 0, running: null };
+  private questsState: QuestsPayload | null = null;
+  private questsOff = false;
+  private questOpened = new Map<string, number>();
+  private questNoteIds = new Set<string>();
   private notices: string[] = [];
   private answer: { version: number; signature: string; value: RpcOutput<typeof syncMessages> } | null = null;
 
@@ -169,6 +177,7 @@ export class RouterMessages {
     this.hotMs = options.hotMs ?? 8 * SECOND;
     this.warmMs = options.warmMs ?? 20 * SECOND;
     this.coolMs = options.coolMs ?? 5 * MINUTE;
+    this.questsMs = options.questsMs ?? 30 * SECOND;
     this.activeMs = options.activeMs ?? 45 * SECOND;
     this.historyDays = options.historyDays ?? 30;
     this.pauseMs = options.pauseMs ?? 200;
@@ -189,7 +198,7 @@ export class RouterMessages {
     try {
       this.lastAsked = this.now();
       if (input.pace !== "background") this.lastOpen = this.now();
-      const first = this.tick(input.thread);
+      const first = this.tick(input.thread, input.quest);
       // The very first answer waits briefly for the Router; after that answers come from what is held.
       if (!this.loaded && first) await within(first, 4 * SECOND);
       const live = this.live();
@@ -201,7 +210,7 @@ export class RouterMessages {
       const chats = this.chatRevisionNow();
       if (chats !== this.chatRevision) { this.chatRevision = chats; this.bump(); }
       // A changed setting (such as counting public notes) changes the answer without a new note.
-      const signature = JSON.stringify([input.open ?? null, input.thread ?? null, input.limit, !!input.home, await this.settings()]);
+      const signature = JSON.stringify([input.open ?? null, input.thread ?? null, input.limit, !!input.home, input.quest ?? null, await this.settings()]);
       if (this.answer && this.answer.version === this.version && this.answer.signature === signature && "conversations" in this.answer.value) {
         return input.known === this.version ? { ok: true, unchanged: true, version: this.version, live } : { ...this.answer.value, live };
       }
@@ -220,7 +229,26 @@ export class RouterMessages {
     const open = input.open ? this.openConversation(input.open, buckets, conversations, input.limit) : undefined;
     const thread = input.thread ? this.thread(input.thread) : undefined;
     const home = input.home ? this.home(buckets, conversations, !!settings.publicInBadge) : undefined;
-    return { ...base, ...(open ? { open } : {}), ...(thread ? { thread } : {}), ...(home ? { home } : {}) };
+    const quests = this.questsForClient();
+    return { ...base, ...(open ? { open } : {}), ...(thread ? { thread } : {}), ...(home ? { home } : {}), ...(quests ? { quests } : {}) };
+  }
+
+  /** Quests with local running Paseo agents matched onto each quest's `workingNow`. */
+  private questsForClient(): QuestsPayload | undefined {
+    if (!this.questsState) return undefined;
+    const running = this.chats?.runningAgents?.() ?? [];
+    const groups: QuestGroup[] = this.questsState.groups.map(group => {
+      const localGroup = this.groups.get(group.groupId);
+      return {
+        ...group,
+        ...(group.memberCount === undefined && localGroup?.members ? { memberCount: localGroup.members } : {}),
+        quests: group.quests.map(quest => {
+          const matched = matchQuestAgents(quest.name, running);
+          return matched.length ? { ...quest, workingNow: matched } : quest;
+        }),
+      };
+    });
+    return { groups, capabilities: this.questsState.capabilities };
   }
 
   /** The home screen's three parts; see `homeSchema`. */
@@ -620,6 +648,50 @@ export class RouterMessages {
     } catch (error) { return failed(error); }
   }
 
+  /** Posts a validated quest/benchmark note to a private group and triggers a quest refresh once published. */
+  async questNote(input: RpcInput<typeof sendQuestNote>): Promise<RpcOutput<typeof sendQuestNote>> {
+    try {
+      const me = await this.ready();
+      const text = input.text.trim();
+      if (!text) throw problem("invalid", "Write something before posting.");
+      const groupId = input.groupId.trim().toLowerCase().replace(/^#/, "");
+      const conversation = `group:${groupId}` as ConversationKey;
+      const target = targetOf(conversation, me, this.groups);
+      if (!target.canPost) throw problem("refused", target.note ?? "You can't post in this group.");
+      const previous = this.sends.get(input.clientId);
+      if (previous) {
+        const entry = this.entries.get(previous.entryId);
+        if (entry) return this.sent(entry, conversation);
+      }
+      const key = await this.getKey();
+      let body: Raw;
+      try {
+        body = await this.call("POST", "/api/entries", {
+          auth: false,
+          body: { content: text, secret_key: key, to: [`#${groupId}`], posting_intent: "user-requested", benchmark: input.benchmark },
+        });
+      } catch (error) {
+        if (error instanceof HttpStatus && error.status < 500) throw problem("refused", error.detail ?? `The Router refused the quest note (HTTP ${error.status}). Nothing was posted.`);
+        throw problem("unreachable", "No answer from the Router. Check the group before posting again.");
+      }
+      const entry = toEntry(body.entry);
+      if (!entry || !isMine(entry, me)) throw problem("unreachable", "The Router's answer didn't include the note.");
+      const receipt = body.receipt && typeof body.receipt === "object" ? body.receipt as Raw : {};
+      if (!entry.notice && typeof receipt.notice_id === "string" && typeof receipt.notice_sha256 === "string" && /^[a-f0-9]{64}$/.test(receipt.notice_sha256)) {
+        entry.notice = { id: receipt.notice_id, sha256: receipt.notice_sha256, recorded: !!receipt.notification_evidence };
+      }
+      if (receipt.state === "held") entry.held = true;
+      if (receipt.state === "awaiting_notice" || receipt.state === "pending" || receipt.state === "held") this.pendingIds.add(entry.id);
+      this.entries.set(entry.id, entry);
+      this.questNoteIds.add(entry.id);
+      this.sends.set(input.clientId, { entryId: entry.id, at: this.now() });
+      this.bump();
+      const sent = this.sent(entry, conversation);
+      const preview = typeof body.benchmarkPreview === "string" && body.benchmarkPreview.trim() ? body.benchmarkPreview.trim().slice(0, 300) : undefined;
+      return { ...sent, ...(preview ? { preview } : {}) };
+    } catch (error) { return failed(error); }
+  }
+
   // ── Writes to the Router ───────────────────────────────────────────────────
 
   private async recordNotice(entry: Entry, conversationRef: string) {
@@ -664,6 +736,10 @@ export class RouterMessages {
     }
     this.pendingIds.delete(entry.id);
     delete entry.publishAt;
+    if (this.questNoteIds.delete(entry.id) && !this.questsOff) {
+      this.questsSlot.at = 0;
+      void this.loadQuests().catch(() => {});
+    }
     this.bump();
   }
 
@@ -688,7 +764,7 @@ export class RouterMessages {
   // ── Reading the Router ─────────────────────────────────────────────────────
 
   /** Starts whatever reading is due. Returns the first load while it runs. */
-  private tick(thread?: string): Promise<void> | null {
+  private tick(thread?: string, quest?: { groupId: string; name: string }): Promise<void> | null {
     if (this.stop.signal.aborted) return null;
     if (!this.loaded) {
       if (!this.loading && (!this.keyProblem || this.now() - this.keyProblem.at >= KEY_RETRY_MS) && (!this.lastProblem || this.now() - (this.hot.at || 0) >= 15 * SECOND)) {
@@ -710,6 +786,13 @@ export class RouterMessages {
     if (!this.hot.running && now - this.hot.at >= hotMs) this.hot.running = this.run(this.hot, () => this.loadFeedHead());
     if (!this.warm.running && now - this.warm.at >= warmMs) this.warm.running = this.run(this.warm, () => this.loadInbox());
     if (!this.cool.running && now - this.cool.at >= this.coolMs) this.cool.running = this.run(this.cool, () => this.loadCool());
+    // Quests poll gently (~30s while open) and once when a quest is opened.
+    const questKey = quest ? `${quest.groupId}:${quest.name}` : undefined;
+    const openedDue = !!questKey && now - (this.questOpened.get(questKey) ?? 0) >= 5 * SECOND && now - this.questsSlot.at >= 2 * SECOND;
+    if (!this.questsOff && !this.questsSlot.running && ((open && now - this.questsSlot.at >= this.questsMs) || openedDue)) {
+      if (questKey) this.questOpened.set(questKey, now);
+      this.questsSlot.running = this.run(this.questsSlot, () => this.loadQuests());
+    }
     if (thread && !this.threadsLoading.has(thread) && (!this.threads.has(thread) || now - this.threads.get(thread)! >= 10 * SECOND)) {
       this.threads.set(thread, this.threads.get(thread) ?? 0);
       this.threadsLoading.add(thread);
@@ -734,10 +817,10 @@ export class RouterMessages {
   private async loadFirst() {
     const key = await this.getKey();
     await this.identify(key);
-    await Promise.all([this.loadGroups(), this.loadInbox(), this.loadFeedHead()]);
+    await Promise.all([this.loadGroups(), this.loadInbox(), this.loadFeedHead(), this.loadQuests().catch(() => {})]);
     this.updatedAt = this.now();
     const now = this.now();
-    this.hot.at = now; this.warm.at = now; this.cool.at = now;
+    this.hot.at = now; this.warm.at = now; this.cool.at = now; this.questsSlot.at = now;
   }
 
   private startDeep() {
@@ -761,6 +844,28 @@ export class RouterMessages {
     await this.loadGroups();
     await eachLimited([...this.groups.keys()], 3, id => this.loadGroupEntries(id, 50).catch(() => {}));
     await this.loadOwn(50);
+    // Re-check quests periodically even if they were previously off (404), in case the server enabled them.
+    if (this.questsOff) { this.questsOff = false; await this.loadQuests().catch(() => {}); }
+  }
+
+  private async loadQuests() {
+    let body: Raw;
+    try { body = await this.call("GET", "/api/quests"); }
+    catch (error) {
+      if (error instanceof HttpStatus && error.status === 404) {
+        this.questsOff = true;
+        if (this.questsState !== null) { this.questsState = null; this.bump(); }
+        return;
+      }
+      if (error instanceof HttpStatus && error.status === 401) this.refuseKey();
+      throw error;
+    }
+    this.questsOff = false;
+    const next = normalizeQuestsPayload(body);
+    if (JSON.stringify(next) !== JSON.stringify(this.questsState)) {
+      this.questsState = next;
+      this.bump();
+    }
   }
 
   private async identify(key: string) {
@@ -989,4 +1094,184 @@ export class RouterMessages {
   }
 
   private bump() { this.version++; }
+}
+
+// ── Quest normalization and local running-agent matching ─────────────────────
+
+const asStr = (v: unknown, max = 400): string | undefined => typeof v === "string" && v.trim() ? v.trim().slice(0, max) : undefined;
+const asNum = (v: unknown): number | undefined => typeof v === "number" && Number.isFinite(v) ? v : undefined;
+const asObj = (v: unknown): Raw | undefined => v && typeof v === "object" && !Array.isArray(v) ? v as Raw : undefined;
+const asBetter = (v: unknown): "lower" | "higher" => v === "lower" ? "lower" : "higher";
+
+function normalizeQuest(raw: unknown): QuestView | null {
+  const q = asObj(raw);
+  if (!q) return null;
+  const name = asStr(q.name, 80), goal = asStr(q.goal, 400), noteId = asStr(q.noteId, 120), startedBy = asStr(q.startedBy, 40);
+  const startedAt = asNum(q.startedAt), updatedAt = asNum(q.updatedAt);
+  if (!name || !goal || !noteId || !startedBy || startedAt === undefined || updatedAt === undefined) return null;
+  const status = q.status === "done" || q.status === "stopped" ? q.status : "open";
+  const stage = q.stage === "climbing" || q.stage === "done" || q.stage === "stopped" ? q.stage : "searching";
+
+  const rawBench = asObj(q.benchmark);
+  let benchmark: QuestView["benchmark"];
+  if (rawBench && asStr(rawBench.scenario, 80) && asStr(rawBench.title, 200) && asStr(rawBench.metric, 200)) {
+    const bestRaw = asObj(rawBench.best);
+    const selfBestRaw = asObj(rawBench.selfBest);
+    benchmark = {
+      scenario: asStr(rawBench.scenario, 80)!,
+      title: asStr(rawBench.title, 200)!,
+      metric: asStr(rawBench.metric, 200)!,
+      better: asBetter(rawBench.better),
+      ...(asNum(rawBench.baseline) !== undefined ? { baseline: asNum(rawBench.baseline)! } : {}),
+      ...(asNum(rawBench.minGain) !== undefined ? { minGain: asNum(rawBench.minGain)! } : {}),
+      ...(asStr(rawBench.testSetSha256, 80) ? { testSetSha256: asStr(rawBench.testSetSha256, 80)! } : {}),
+      ...(asStr(rawBench.howToScore, 400) ? { howToScore: asStr(rawBench.howToScore, 400)! } : {}),
+      ...(rawBench.selfChecked === true ? { selfChecked: true } : {}),
+      ...(bestRaw && asNum(bestRaw.score) !== undefined && asStr(bestRaw.handle, 40) && asStr(bestRaw.noteId, 120)
+        ? { best: { score: asNum(bestRaw.score)!, handle: asStr(bestRaw.handle, 40)!, replicated: bestRaw.replicated === true, noteId: asStr(bestRaw.noteId, 120)! } }
+        : {}),
+      ...(selfBestRaw && asNum(selfBestRaw.score) !== undefined && asStr(selfBestRaw.handle, 40) && asStr(selfBestRaw.noteId, 120)
+        ? { selfBest: { score: asNum(selfBestRaw.score)!, handle: asStr(selfBestRaw.handle, 40)!, noteId: asStr(selfBestRaw.noteId, 120)! } }
+        : {}),
+      waiting: asNum(rawBench.waiting) ?? 0,
+      disputed: asNum(rawBench.disputed) ?? 0,
+    };
+  }
+
+  const versions = (Array.isArray(q.versions) ? q.versions : []).flatMap(item => {
+    const v = asObj(item);
+    const scenario = asStr(v?.scenario, 80), candidate = asStr(v?.candidate, 120), vNoteId = asStr(v?.noteId, 120), adoptedBy = asStr(v?.adoptedBy, 40), at = asNum(v?.at);
+    return scenario && candidate && vNoteId && adoptedBy && at !== undefined
+      ? [{ scenario, candidate, noteId: vNoteId, adoptedBy, at, current: v?.current === true, ...(v?.selfChecked === true ? { selfChecked: true } : {}) }] : [];
+  });
+
+  const candidates = (Array.isArray(q.candidates) ? q.candidates : []).flatMap(item => {
+    const c = asObj(item), f = asObj(c?.fields);
+    const id = asStr(c?.id, 120), handle = asStr(c?.handle, 40), at = asNum(c?.at);
+    const scenario = asStr(f?.scenario, 80), title = asStr(f?.title, 200), metric = asStr(f?.metric, 200), baseline = asNum(f?.baseline), howToScore = asStr(f?.howToScore, 400);
+    if (!id || !handle || at === undefined || !scenario || !title || !metric || baseline === undefined || !howToScore) return [];
+    const reproductions = (Array.isArray(c?.reproductions) ? c.reproductions : []).flatMap(rep => {
+      const r = asObj(rep);
+      const rid = asStr(r?.id, 120), rHandle = asStr(r?.handle, 40), rAt = asNum(r?.at), score = asNum(r?.score);
+      return rid && rHandle && rAt !== undefined && score !== undefined ? [{ id: rid, handle: rHandle, at: rAt, score, confirms: r?.confirms === true }] : [];
+    });
+    const cStatus = c?.status === "reproduced" || c?.status === "not-reproduced" || c?.status === "adopted" ? c.status : "waiting";
+    return [{
+      id, handle, at, text: asStr(c?.text, 300) ?? title, reproductions, status: cStatus as "waiting" | "reproduced" | "not-reproduced" | "adopted",
+      fields: {
+        scenario, title, metric, better: asBetter(f?.better), baseline, howToScore,
+        ...(asStr(f?.why, 400) ? { why: asStr(f?.why, 400)! } : {}),
+        ...(asStr(f?.cost, 300) ? { cost: asStr(f?.cost, 300)! } : {}),
+        ...(asNum(f?.noise) !== undefined ? { noise: asNum(f?.noise)! } : {}),
+        ...(asNum(f?.tolerance) !== undefined ? { tolerance: asNum(f?.tolerance)! } : {}),
+        ...(asStr(f?.couldMislead, 400) ? { couldMislead: asStr(f?.couldMislead, 400)! } : {}),
+        ...(asStr(f?.testSetSha256, 80) ? { testSetSha256: asStr(f?.testSetSha256, 80)! } : {}),
+        ...(f?.standsInForJudgment === true ? { standsInForJudgment: true } : {}),
+        ...(asStr(f?.agreement, 400) ? { agreement: asStr(f?.agreement, 400)! } : {}),
+      },
+    }];
+  });
+
+  const guards = (Array.isArray(q.guards) ? q.guards : []).flatMap(item => {
+    const g = asObj(item), scenario = asStr(g?.scenario, 80);
+    if (!scenario) return [];
+    return [{
+      scenario, defined: g?.defined === true,
+      ...(asStr(g?.title, 200) ? { title: asStr(g?.title, 200)! } : {}),
+      ...(asStr(g?.metric, 200) ? { metric: asStr(g?.metric, 200)! } : {}),
+      ...(g?.better === "lower" || g?.better === "higher" ? { better: g.better as "lower" | "higher" } : {}),
+      ...(asNum(g?.best) !== undefined ? { best: asNum(g?.best)! } : {}),
+    }];
+  });
+
+  const attempts = (Array.isArray(q.attempts) ? q.attempts : []).flatMap(item => {
+    const a = asObj(item);
+    const id = asStr(a?.id, 120), handle = asStr(a?.handle, 40), at = asNum(a?.at), text = asStr(a?.text, 300);
+    if (!id || !handle || at === undefined || !text) return [];
+    const kind = a?.kind === "failed-attempt" ? "failed-attempt" as const : "result" as const;
+    const aStatus: "checked" | "waiting" | "disputed" | undefined = a?.status === "checked" || a?.status === "waiting" || a?.status === "disputed" ? a.status : undefined;
+    return [{
+      id, handle, at, kind, text,
+      ...(asStr(a?.scenario, 80) ? { scenario: asStr(a?.scenario, 80)! } : {}),
+      ...(asNum(a?.score) !== undefined ? { score: asNum(a?.score)! } : {}),
+      ...(aStatus ? { status: aStatus } : {}),
+      ...(a?.movedBest === true ? { movedBest: true } : {}),
+    }];
+  });
+
+  const marks = (Array.isArray(q.marks) ? q.marks : []).flatMap(item => {
+    const m = asObj(item);
+    const id = asStr(m?.id, 120), handle = asStr(m?.handle, 40), at = asNum(m?.at), text = asStr(m?.text, 300);
+    const mark: "finding" | "failed-attempt" | "direction" | "question" | "prior-art" | undefined = m?.mark === "finding" || m?.mark === "failed-attempt" || m?.mark === "direction" || m?.mark === "question" || m?.mark === "prior-art" ? m.mark : undefined;
+    return id && handle && at !== undefined && text && mark ? [{ id, handle, at, mark, text }] : [];
+  });
+
+  const people = (Array.isArray(q.people) ? q.people : []).flatMap(item => {
+    const p = asObj(item), handle = asStr(p?.handle, 40), notes = asNum(p?.notes), lastAt = asNum(p?.lastAt), points = asNum(p?.points);
+    return handle && notes !== undefined && lastAt !== undefined && points !== undefined ? [{ handle, notes, lastAt, points }] : [];
+  });
+
+  const events = (Array.isArray(q.events) ? q.events : []).flatMap(item => {
+    const e = asObj(item);
+    const at = asNum(e?.at), handle = asStr(e?.handle, 40), points = asNum(e?.points), region = asStr(e?.region, 80), scenario = asStr(e?.scenario, 80), eNoteId = asStr(e?.noteId, 120), what = asStr(e?.what, 300);
+    return at !== undefined && handle && points !== undefined && region && scenario && eNoteId && what ? [{ at, handle, points, region, scenario, noteId: eNoteId, what }] : [];
+  });
+
+  const dataRequests = (Array.isArray(q.dataRequests) ? q.dataRequests : []).flatMap(item => {
+    const d = asObj(item);
+    const requestId = asStr(d?.requestId, 120), entryId = asStr(d?.entryId, 120), state = asStr(d?.state, 40);
+    const requester = asStr(d?.requester, 80), owner = asStr(d?.owner, 80), purpose = asStr(d?.purpose, 400), createdAt = asNum(d?.createdAt);
+    const direction = d?.direction === "incoming" ? "incoming" as const : d?.direction === "sent" ? "sent" as const : undefined;
+    if (!requestId || !entryId || !state || !requester || !owner || !purpose || createdAt === undefined || !direction) return [];
+    return [{
+      requestId, entryId, direction, state, requester, owner, purpose, createdAt,
+      ...(asStr(d?.objective, 500) ? { objective: asStr(d?.objective, 500)! } : {}),
+      ...(asStr(d?.role, 300) ? { role: asStr(d?.role, 300)! } : {}),
+      ...(asStr(d?.groupId, 120) ? { groupId: asStr(d?.groupId, 120)! } : {}),
+    }];
+  });
+
+  return {
+    name, goal, noteId, startedBy, startedAt, updatedAt, status, stage,
+    ...(asNum(q.aim) !== undefined ? { aim: asNum(q.aim)! } : {}),
+    ...(typeof q.aimReached === "boolean" ? { aimReached: q.aimReached } : {}),
+    ...(asStr(q.budget, 300) ? { budget: asStr(q.budget, 300)! } : {}),
+    ...(benchmark ? { benchmark } : {}),
+    versions, candidates, guards, attempts, marks, people, events,
+    ...(dataRequests.length ? { dataRequests } : {}),
+  };
+}
+
+export function normalizeQuestsPayload(body: Raw): QuestsPayload {
+  const caps = asObj(body.capabilities);
+  const groups: QuestGroup[] = (Array.isArray(body.groups) ? body.groups : []).flatMap(item => {
+    const g = asObj(item);
+    const groupId = asStr(g?.groupId, 64)?.toLowerCase();
+    const name = asStr(g?.name, 100) ?? groupId;
+    if (!groupId || !name) return [];
+    const quests = (Array.isArray(g?.quests) ? g.quests : []).map(normalizeQuest).filter((q): q is QuestView => q !== null);
+    return [{
+      groupId, name, quests,
+      ...(typeof g?.viewerIsAdmin === "boolean" ? { viewerIsAdmin: g.viewerIsAdmin } : {}),
+      ...(asNum(g?.memberCount) !== undefined ? { memberCount: asNum(g?.memberCount)! } : {}),
+    }];
+  });
+  return {
+    groups,
+    capabilities: {
+      questWrites: caps?.questWrites === true,
+      soloQuests: caps?.soloQuests === true,
+      questTraceRequests: caps?.questTraceRequests === true,
+    },
+  };
+}
+
+/** Matches local running Paseo agents to a quest by slug or spaced words in the agent's title. */
+export function matchQuestAgents(questName: string, running: Array<{ agentId: string; title: string; running: boolean }>) {
+  const slug = questName.toLowerCase();
+  const words = slug.replace(/-/g, " ");
+  return running.filter(a => {
+    const t = a.title.toLowerCase();
+    return t.includes(slug) || (words.length >= 6 && t.includes(words));
+  }).slice(0, 6);
 }

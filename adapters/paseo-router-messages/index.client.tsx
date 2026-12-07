@@ -8,7 +8,7 @@ import { RouterPanel, openUrlDefault } from "./client/panel";
 import { Store, type Source } from "./client/store";
 import type { AgentBridge, ChatChoice } from "./client/handoff";
 import {
-  deleteMessage, findPeople, markConversationRead, messageShown, messagesSettings, publishMessage, sendMessage, syncMessages, undoMessage,
+  deleteMessage, findPeople, markConversationRead, messageShown, messagesSettings, publishMessage, sendMessage, sendQuestNote, syncMessages, undoMessage,
 } from "./shared/contracts";
 
 /**
@@ -29,13 +29,13 @@ export default function contribute(client: PluginClientContext) {
   if (typeof client.rpc === "function") store.attach({
     sync: input => client.rpc(syncMessages, input), send: input => client.rpc(sendMessage, input), shown: input => client.rpc(messageShown, input),
     undo: input => client.rpc(undoMessage, input), publish: input => client.rpc(publishMessage, input), remove: input => client.rpc(deleteMessage, input),
-    read: input => client.rpc(markConversationRead, input), people: input => client.rpc(findPeople, input),
+    read: input => client.rpc(markConversationRead, input), people: input => client.rpc(findPeople, input), questNote: input => client.rpc(sendQuestNote, input),
   } as Source);
 
   function Panel(props: PluginWorkspacePanelProps) {
     const sync = useRpc(syncMessages), send = useRpc(sendMessage), shown = useRpc(messageShown), undo = useRpc(undoMessage);
-    const publish = useRpc(publishMessage), remove = useRpc(deleteMessage), read = useRpc(markConversationRead), people = useRpc(findPeople);
-    const source = useMemo<Source>(() => ({ sync, send, shown, undo, publish, remove, read, people }), [sync, send, shown, undo, publish, remove, read, people]);
+    const publish = useRpc(publishMessage), remove = useRpc(deleteMessage), read = useRpc(markConversationRead), people = useRpc(findPeople), questNote = useRpc(sendQuestNote);
+    const source = useMemo<Source>(() => ({ sync, send, shown, undo, publish, remove, read, people, questNote }), [sync, send, shown, undo, publish, remove, read, people, questNote]);
     store.attach(source);
     useEffect(() => { store.attach(source); }, [source]);
     // One of your agents' notes can open the chat that wrote it, where the app lets a plugin open a chat.

@@ -1,8 +1,9 @@
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type {
   Alert, ConversationKey, Live, Message,
-  deleteMessage, findPeople, markConversationRead, messageShown, publishMessage, sendMessage, syncMessages, undoMessage,
+  deleteMessage, findPeople, markConversationRead, messageShown, publishMessage, sendMessage, sendQuestNote, syncMessages, undoMessage,
 } from "../shared/contracts";
+import type { QuestHandoff } from "./quest-handoff";
 
 /** The plugin's RPCs, through the host the panel belongs to. Tests pass a fake. */
 export interface Source {
@@ -14,6 +15,7 @@ export interface Source {
   remove(input: RpcInput<typeof deleteMessage>): Promise<RpcOutput<typeof deleteMessage>>;
   read(input: RpcInput<typeof markConversationRead>): Promise<RpcOutput<typeof markConversationRead>>;
   people(input: RpcInput<typeof findPeople>): Promise<RpcOutput<typeof findPeople>>;
+  questNote?(input: RpcInput<typeof sendQuestNote>): Promise<RpcOutput<typeof sendQuestNote>>;
 }
 
 export type Full = Extract<RpcOutput<typeof syncMessages>, { conversations: unknown }>;
@@ -21,6 +23,8 @@ export type Route =
   | { view: "list" }
   | { view: "conversation"; key: ConversationKey }
   | { view: "thread"; id: string; back: Route }
+  | { view: "quest"; groupId: string; name: string }
+  | { view: "new-quest"; groupId?: string }
   | { view: "new" };
 /** The note being answered, and who the answer reaches: the same audience as that note. */
 export type ReplyRef = { id: string; author: string; snippet: string; audience?: string };
@@ -52,6 +56,8 @@ export interface State {
   alert: Alert | null;
   /** The note being given to one of the person's agents: the sheet for it is open. */
   handoff: Message | null;
+  /** A quest action being handed to one of the person's agents. */
+  questHandoff: QuestHandoff | null;
 }
 
 const POLL_MS = 2500;
@@ -83,7 +89,7 @@ const clientId = () => `rm-${Date.now().toString(36)}-${(++ids).toString(36)}-${
 export class Store {
   private state: State = {
     route: { view: "list" }, data: null, dataRoute: "", live: { state: "connecting", updatedAt: null }, error: null, errorCode: null,
-    outgoing: [], drafts: {}, replyTo: {}, limit: 80, divider: null, flash: null, alert: null, handoff: null,
+    outgoing: [], drafts: {}, replyTo: {}, limit: 80, divider: null, flash: null, alert: null, handoff: null, questHandoff: null,
   };
   /** Messages already popped up, or already there when the column first read them, so each pops up once at most. */
   private alerted = new Set<string>();
@@ -176,9 +182,10 @@ export class Store {
     const thread = !background && route.view === "thread" ? route.id : undefined;
     // The home screen asks for what needs the person and what's new in their groups.
     const home = !background && route.view === "list";
+    const quest = !background && route.view === "quest" ? { groupId: route.groupId, name: route.name } : undefined;
     const known = this.state.data && this.state.dataRoute === `${key}|${this.state.limit}` ? this.state.data.version : undefined;
     try {
-      const answer = await this.source.sync({ ...(known !== undefined ? { known } : {}), ...(open ? { open } : {}), ...(thread ? { thread } : {}), limit: this.state.limit, pace: background ? "background" : "open", ...(home ? { home: true } : {}) });
+      const answer = await this.source.sync({ ...(known !== undefined ? { known } : {}), ...(open ? { open } : {}), ...(thread ? { thread } : {}), ...(quest ? { quest } : {}), limit: this.state.limit, pace: background ? "background" : "open", ...(home ? { home: true } : {}) });
       if ((background ? "background" : routeKey(this.state.route)) !== key) return;
       if (!answer.ok) { this.set({ error: answer.message, errorCode: answer.code, live: { state: "stale", updatedAt: this.state.live.updatedAt, message: answer.message } }); return; }
       if ("unchanged" in answer && answer.unchanged) {
@@ -221,7 +228,7 @@ export class Store {
     const seeded = this.alertsSeeded;
     this.alertsSeeded = true;
     // The home screen already lists new posts, and the sheet for giving a note to an agent needs the room.
-    if (!seeded || background || this.state.route.view === "list" || this.state.handoff) return null;
+    if (!seeded || background || this.state.route.view === "list" || this.state.handoff || this.state.questHandoff) return null;
     const onScreen = conversationUnder(this.state.route);
     return fresh.find(alert => alert.conversation !== onScreen) ?? null;
   }
@@ -236,8 +243,10 @@ export class Store {
   }
   dismissAlert() { if (this.state.alert) this.set({ alert: null }); }
   /** Opens the sheet that gives this note to one of the person's agents. */
-  handOff(message: Message) { this.set({ handoff: message, flash: null, alert: null }); }
-  closeHandoff() { if (this.state.handoff) this.set({ handoff: null }); }
+  handOff(message: Message) { this.set({ handoff: message, questHandoff: null, flash: null, alert: null }); }
+  /** Opens the sheet that gives a quest action to one of the person's agents. */
+  handOffQuest(handoff: QuestHandoff) { this.set({ questHandoff: handoff, handoff: null, flash: null, alert: null }); }
+  closeHandoff() { if (this.state.handoff || this.state.questHandoff) this.set({ handoff: null, questHandoff: null }); }
 
   /** The open conversation is on screen and scrolled to its newest message. */
   markRead(key: ConversationKey, newest: { ts: number; id: string }) {
@@ -339,6 +348,23 @@ export class Store {
   async findPeople(query: string) {
     if (!this.source) return { ok: false as const, code: "unavailable" as const, message: "Not connected yet." };
     return this.source.people({ query }).catch(() => ({ ok: false as const, code: "unreachable" as const, message: "Couldn't search right now." }));
+  }
+
+  /** Posts a validated quest note directly to the Router (requires server REST benchmark support). */
+  async postQuestNote(groupId: string, text: string, benchmark: Record<string, unknown>) {
+    if (!this.source?.questNote) return { ok: false as const, message: "Direct quest posting isn't available here." };
+    const result = await this.source.questNote({ groupId, text: text.trim(), benchmark, clientId: clientId() })
+      .catch(() => ({ ok: false as const, code: "unreachable" as const, message: "Couldn't reach this machine." }));
+    if (!result.ok) {
+      this.flash(result.message, "error");
+      return { ok: false as const, message: result.message };
+    }
+    if (result.notice) {
+      await this.source.shown({ entryId: result.message.id, ...result.notice }).catch(() => {});
+    }
+    this.flash(result.preview ?? `Posted to #${groupId}.`, "info");
+    this.schedule(150);
+    return { ok: true as const, preview: result.preview };
   }
 
   flash(text: string, tone: "info" | "error") {

@@ -15,7 +15,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test tests/model.test.ts tests/fold.test.ts tests/service.test.ts tests/read-state.test.ts tests/chats.test.ts tests/store.test.ts tests/handoff.test.ts",
+    "test": "tsx --test tests/model.test.ts tests/fold.test.ts tests/service.test.ts tests/read-state.test.ts tests/chats.test.ts tests/store.test.ts tests/handoff.test.ts tests/mentions.test.ts tests/quests.test.ts",
     "test:browser": "node --import tsx tests/browser.mjs"
   },
   "devDependencies": {

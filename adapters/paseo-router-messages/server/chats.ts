@@ -14,9 +14,12 @@ import path from "node:path";
  */
 
 export interface ChatRef { agentId: string; archived: boolean }
+export interface RunningAgentRef { agentId: string; title: string; running: boolean }
 /** Which Paseo chat on this host wrote a note, if known. Must be cheap: called for every own note on every read. */
 export interface ChatSource {
   chatOf(entryId: string): ChatRef | undefined;
+  /** Currently running Paseo agents on this host, for matching to quests. Optional for test fakes. */
+  runningAgents?(): RunningAgentRef[];
   /**
    * Goes up whenever an answer from `chatOf` may have changed, so a reader holding a cached answer knows to
    * build a new one. Cheap; also starts a background refresh when one is due.
@@ -32,7 +35,7 @@ export interface LocalChatsOptions {
   refreshMs?: number;
 }
 
-type Agent = { agentId: string; sessions: string[]; archived: boolean; replaced: boolean; updated: number };
+type Agent = { agentId: string; sessions: string[]; archived: boolean; replaced: boolean; updated: number; title: string; running: boolean };
 type Stamp = { mtimeMs: number; size: number };
 type Raw = Record<string, unknown>;
 
@@ -55,11 +58,14 @@ function agentOf(raw: unknown, file: string, mtimeMs: number): Agent | null {
   const sessions = [...new Set([persistence.sessionId, persistence.nativeHandle, runtime.sessionId, obj(persistence.metadata).threadId].map(str).filter((id): id is string => !!id))];
   if (!sessions.length) return null;
   const updated = typeof record.updatedAt === "string" ? Date.parse(record.updatedAt) : NaN;
+  const title = typeof record.title === "string" ? record.title.trim().slice(0, 120) : "";
+  const running = record.status === "running" && !(record.archivedAt !== undefined && record.archivedAt !== null && record.archivedAt !== false);
   return {
     agentId, sessions, archived: record.archivedAt !== undefined && record.archivedAt !== null && record.archivedAt !== false,
     // Set on an agent that a model failover replaced; it names the replacement.
     replaced: typeof labels["local.model-failover.replacement"] === "string" && !!labels["local.model-failover.replacement"],
     updated: Number.isFinite(updated) ? updated : mtimeMs,
+    title, running,
   };
 }
 
@@ -83,6 +89,7 @@ export class LocalChats implements ChatSource {
   private agents = new Map<string, { stamp: Stamp; agent: Agent | null }>();
   /** Entry id → chat: what `chatOf` answers. */
   private resolved = new Map<string, ChatRef>();
+  private activeRunning: RunningAgentRef[] = [];
   private rev = 0;
   private refreshedAt = -Infinity;
   private running: Promise<void> | null = null;
@@ -98,6 +105,11 @@ export class LocalChats implements ChatSource {
   chatOf(entryId: string): ChatRef | undefined {
     this.due();
     return this.resolved.get(entryId);
+  }
+
+  runningAgents(): RunningAgentRef[] {
+    this.due();
+    return this.activeRunning;
   }
 
   revision(): number {
@@ -178,7 +190,14 @@ export class LocalChats implements ChatSource {
       const agent = bySession.get(session);
       if (agent) next.set(entryId, { agentId: agent.agentId, archived: agent.archived });
     }
-    const changed = next.size !== this.resolved.size || [...next].some(([id, chat]) => {
+    const nextRunning = [...this.agents.values()]
+      .map(item => item.agent)
+      .filter((a): a is Agent => !!a && a.running && !a.replaced && !!a.title)
+      .sort((a, b) => b.updated - a.updated)
+      .map(a => ({ agentId: a.agentId, title: a.title, running: true }));
+    const runningChanged = JSON.stringify(nextRunning) !== JSON.stringify(this.activeRunning);
+    this.activeRunning = nextRunning;
+    const changed = runningChanged || next.size !== this.resolved.size || [...next].some(([id, chat]) => {
       const old = this.resolved.get(id);
       return !old || old.agentId !== chat.agentId || old.archived !== chat.archived;
     });

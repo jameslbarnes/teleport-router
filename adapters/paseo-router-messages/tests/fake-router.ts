@@ -9,6 +9,7 @@ type Note = {
   aiOnly?: boolean; topicHints?: string[]; model?: string; publishAt?: number; moderationHeld?: boolean; visibility?: "private";
   sharingNotice?: { id: string; sha256: string; review_url: string; delay_ms: number; evidence?: { kind: string; recorded_at: number; conversation_ref_sha256: string } };
   readLikes?: { count: number; readers: string[]; totalReads: number };
+  benchmark?: Record<string, unknown>;
 };
 type User = { key: string; handle: string; pseudonym: string; displayName?: string };
 type Group = { id: string; name: string; joinRule: "open" | "invite"; subscribers: { handle: string }[] };
@@ -18,6 +19,8 @@ export class FakeRouter {
   groups: Group[] = [];
   notes: Note[] = [];
   pending = new Set<string>();
+  /** When null, GET /api/quests answers 404 (quests off on this server). */
+  questsResponse: { groups: unknown[]; capabilities?: { questWrites: boolean; soloQuests: boolean; questTraceRequests: boolean } } | null = null;
   calls: { method: string; path: string; auth: boolean; keyInUrl: boolean; limit?: string }[] = [];
   /** While true, every request fails as if the Router were restarting. */
   down = false;
@@ -109,6 +112,11 @@ export class FakeRouter {
     if (method === "GET" && replies) return this.json(200, { replies: visible().filter(note => note.inReplyTo === replies[1]) });
     const mine = path.match(/^\/api\/entries\/([a-z][a-z0-9_]*)$/);
     if (method === "GET" && mine) return this.json(200, { entries: this.notes.filter(note => note.handle === mine[1] && this.canView(note, viewer)) });
+    if (method === "GET" && path === "/api/quests") {
+      if (!this.questsResponse) return this.json(404, { error: "Quests are switched off on this server." });
+      if (!viewer) return this.json(401, { error: "Sign in with your Router key to see quests." });
+      return this.json(200, { viewer: viewer.handle, ...(this.questsResponse.capabilities ? { capabilities: this.questsResponse.capabilities } : {}), groups: this.questsResponse.groups });
+    }
     if (method === "POST" && path === "/api/entries") {
       const user = this.byKey(body.secret_key);
       if (!user) return this.json(400, { error: "Invalid identity key" });
@@ -116,10 +124,17 @@ export class FakeRouter {
       if (body.inReplyTo && !this.notes.some(note => note.id === body.inReplyTo)) return this.json(404, { error: "Parent entry not found" });
       const id = `s${this.next++}`;
       const note = this.note(user.handle, body.content, { id, to: body.to, ...(body.inReplyTo ? { inReplyTo: body.inReplyTo } : {}),
+        ...(body.benchmark ? { benchmark: body.benchmark } : {}),
         sharingNotice: { id: `notice-${id}`, sha256: "a".repeat(64), review_url: `https://router.test/e/${id}#manage`, delay_ms: this.delayMs } });
       this.pending.add(id);
       if (this.loseNextCreateAnswer) { this.loseNextCreateAnswer = false; throw new TypeError("fetch failed"); }
-      return this.json(201, { entry: note, pseudonym: user.pseudonym, receipt: { entry_id: id, state: "awaiting_notice", notice_id: note.sharingNotice!.id, notice_sha256: note.sharingNotice!.sha256, publish_at: null, notification_evidence: null } });
+      const preview = body.benchmark?.kind === "mark" ? `Quest "${body.benchmark.quest}": a ${String(body.benchmark.mark).replace("-", " ")}, shown on the quest once it publishes.`
+        : body.benchmark?.kind === "quest" ? `Quest: a new quest "${body.benchmark.quest}".` : undefined;
+      return this.json(201, {
+        entry: note, pseudonym: user.pseudonym,
+        receipt: { entry_id: id, state: "awaiting_notice", notice_id: note.sharingNotice!.id, notice_sha256: note.sharingNotice!.sha256, publish_at: null, notification_evidence: null },
+        ...(preview ? { benchmarkPreview: preview } : {}),
+      });
     }
     const notice = path.match(/^\/api\/entries\/([^/]+)\/notice$/);
     if (method === "POST" && notice) {

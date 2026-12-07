@@ -14,7 +14,7 @@ const call = (name: string) => async (input: unknown) => {
   const response = await fetch(`/rpc/${name}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) });
   return response.json();
 };
-const source = { sync: call("sync"), send: call("send"), shown: call("shown"), undo: call("undo"), publish: call("publish"), remove: call("remove"), read: call("read"), people: call("people") } as Source;
+const source = { sync: call("sync"), send: call("send"), shown: call("shown"), undo: call("undo"), publish: call("publish"), remove: call("remove"), read: call("read"), people: call("people"), questNote: call("questNote") } as Source;
 const store = new Store(Number(params.get("poll") ?? 1000));
 store.attach(source);
 const opened: string[] = [];

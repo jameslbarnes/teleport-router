@@ -76,6 +76,120 @@ export function sampleRouter(now: () => number) {
     sharingNotice: { id: "notice-ll13", sha256: "e".repeat(64), review_url: "https://router.test/e/ll13#manage", delay_ms: 3_600_000, evidence: { kind: "agent_reported", recorded_at: t - 7 * min, conversation_ref_sha256: "y" } }, publishAt: t + 52 * min });
   router.pending.add(waitingLog.id);
   router.note("ada", "All 51 tests pass on the branch.", { ...agent, timestamp: t - 5 * min, id: "ll14" });
+
+  // Sample quests for #field-notes: one climbing (with chart, guards, attempts, running agent) and
+  // one searching (with a reproduced candidate and an incoming trace data request).
+  router.questsResponse = {
+    capabilities: { questWrites: true, soloQuests: true, questTraceRequests: true },
+    groups: [
+      {
+        groupId: "field-notes",
+        name: "field notes",
+        viewerIsAdmin: true,
+        memberCount: 9,
+        quests: [
+          {
+            name: "time-to-first-pixel",
+            goal: "Cut time from spoken sentence end to the new picture on the viewer's screen.",
+            noteId: "q1",
+            startedBy: "ada",
+            startedAt: t - 5 * day,
+            updatedAt: t - 2 * hour,
+            status: "open",
+            stage: "climbing",
+            aim: 3.5,
+            aimReached: false,
+            budget: "$25/week GPU budget",
+            benchmark: {
+              scenario: "ttfp-v2",
+              title: "Measure v2",
+              metric: "median seconds",
+              better: "lower",
+              baseline: 4.4,
+              minGain: 0.08,
+              testSetSha256: "b".repeat(64),
+              howToScore: "Median over 150 frozen moments from end of spoken sentence to first painted frame.",
+              best: { score: 3.9, handle: "ben", replicated: true, noteId: "att2" },
+              waiting: 0,
+              disputed: 0,
+            },
+            versions: [
+              { scenario: "ttfp-v2", candidate: "cand1", noteId: "ad1", adoptedBy: "ada", at: t - 4 * day, current: true },
+              { scenario: "ttfp-v1", candidate: "cand0", noteId: "ad0", adoptedBy: "ada", at: t - 10 * day, current: false },
+            ],
+            candidates: [
+              {
+                id: "cand1", handle: "ada", at: t - 5 * day, text: "End-to-end latency on 150 frozen moments", status: "adopted",
+                fields: { scenario: "ttfp-v2", title: "Measure v2", metric: "median seconds", better: "lower", baseline: 4.4, noise: 0.12, howToScore: "Median over 150 frozen moments." },
+                reproductions: [{ id: "rep1", handle: "ben", at: t - 4 * day - hour, score: 4.38, confirms: true }],
+              },
+            ],
+            guards: [
+              { scenario: "fidelity", defined: true, title: "Fidelity", metric: "% showing spoken words", better: "higher", best: 62 },
+              { scenario: "beauty", defined: true, title: "Beauty", metric: "% rated beautiful", better: "higher", best: 45 },
+            ],
+            attempts: [
+              { id: "att2", handle: "ben", at: t - 6 * hour, kind: "result", text: "Faster writer model (-0.3 s)", scenario: "ttfp-v2", score: 3.9, status: "checked", movedBest: true },
+              { id: "att-fail", handle: "dot", at: t - day, kind: "failed-attempt", text: "Skip the second encode — caused green frames on phone" },
+              { id: "att1", handle: "ada", at: t - 2 * day, kind: "result", text: "Warm prompt cache", scenario: "ttfp-v2", score: 4.2, status: "checked", movedBest: true },
+            ],
+            marks: [
+              { id: "att-fail", handle: "dot", at: t - day, mark: "failed-attempt", text: "Skip the second encode — caused green frames on phone" },
+              { id: "mk1", handle: "cyra", at: t - 3 * day, mark: "prior-art", text: "Frozen Nov 7 TTFP budgets: p50 <= 3.5s, p90 <= 4.5s." },
+            ],
+            people: [
+              { handle: "ben", notes: 3, lastAt: t - 6 * hour, points: 115 },
+              { handle: "ada", notes: 4, lastAt: t - 2 * day, points: 90 },
+              { handle: "dot", notes: 2, lastAt: t - day, points: 15 },
+            ],
+            events: [],
+          },
+          {
+            name: "agent-naming",
+            goal: "Find out whether agent names make it easier to point agents at each other, and how to measure it.",
+            noteId: "q2",
+            startedBy: "ada",
+            startedAt: t - 2 * day,
+            updatedAt: t - hour,
+            status: "open",
+            stage: "searching",
+            aim: 85,
+            versions: [],
+            candidates: [
+              {
+                id: "cand-name", handle: "ben", at: t - day, text: "First-try agent pointing rate from session logs", status: "reproduced",
+                fields: {
+                  scenario: "first-try-pointing", title: "First-try agent finds", metric: "% found on first try", better: "higher",
+                  baseline: 62, noise: 3, howToScore: "Score 50 cross-agent references in transcripts: name vs description.",
+                  why: "Directly measures coordination overhead when pointing agents at each other.",
+                  couldMislead: "Short sessions with only two agents are trivial either way.",
+                },
+                reproductions: [{ id: "rep-name", handle: "cyra", at: t - 4 * hour, score: 61, confirms: true }],
+              },
+            ],
+            guards: [],
+            attempts: [],
+            marks: [
+              { id: "mk-atc", handle: "ada", at: t - day, mark: "prior-art", text: "Air traffic control studies on similar-sounding call signs causing misrouted instructions." },
+            ],
+            people: [
+              { handle: "ben", notes: 2, lastAt: t - day, points: 0 },
+              { handle: "cyra", notes: 1, lastAt: t - 4 * hour, points: 15 },
+              { handle: "ada", notes: 2, lastAt: t - hour, points: 0 },
+            ],
+            events: [],
+            dataRequests: [
+              {
+                requestId: "req-quest-1", entryId: "ll3", direction: "incoming", state: "pending",
+                requester: "@ben", owner: "@ada", purpose: "Count cross-agent pointing references for agent-naming baseline",
+                createdAt: t - 30 * min,
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
   return router;
 }
 
@@ -113,14 +227,22 @@ export async function startHarness(options: { mode: "fake" | "live"; port?: numb
     ll9: { agentId: "agent-ll9", archived: false }, ll12: { agentId: "agent-ll12", archived: false }, ll13: { agentId: "agent-ll13", archived: false }, ll14: { agentId: "agent-ll14", archived: false },
   };
   const service = new RouterMessages({
-    fetch: counted, chats: router ? { chatOf: id => fakeChats[id], revision: () => 0 } : new LocalChats(),
+    fetch: counted,
+    chats: router
+      ? {
+        chatOf: id => fakeChats[id],
+        runningAgents: () => [{ agentId: "agent-quest-1", title: "Kestrel · time-to-first-pixel writer trial", running: true }],
+        revision: () => 0,
+      }
+      : new LocalChats(),
     ...(router ? { loadKey: async () => KEYS.ada, baseUrl: "https://router.test", pauseMs: 0 } : { historyDays: 14 }),
-    readState: new ReadState(readFile, now), now, settings: async () => settings, hotMs: router ? 1000 : 8000, warmMs: router ? 1500 : 20_000,
+    readState: new ReadState(readFile, now), now, settings: async () => settings, hotMs: router ? 1000 : 8000, warmMs: router ? 1500 : 20_000, questsMs: router ? 1500 : 30_000,
   });
-  const writes = new Set(["send", "shown", "undo", "publish", "remove"]);
+  const writes = new Set(["send", "shown", "undo", "publish", "remove", "questNote"]);
   const methods: Record<string, (input: never) => Promise<unknown>> = {
     sync: input => service.sync(input), send: input => service.send(input), shown: input => service.shown(input), undo: input => service.undo(input),
     publish: input => service.publish(input), remove: input => service.remove(input), read: input => service.markRead(input), people: input => service.people(input),
+    questNote: input => service.questNote(input),
   };
   const server: Server = createServer(async (request, response) => {
     const url = new URL(request.url ?? "/", "http://localhost");
@@ -130,7 +252,7 @@ export async function startHarness(options: { mode: "fake" | "live"; port?: numb
       response.end('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Router column</title><style>html,body,#root{height:100%;margin:0}body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif}*{box-sizing:border-box}</style><div id="root"></div><script src="/bundle.js"></script>');
       return;
     }
-    const rpc = url.pathname.match(/^\/rpc\/([a-z]+)$/);
+    const rpc = url.pathname.match(/^\/rpc\/([a-zA-Z]+)$/);
     if (request.method === "POST" && rpc && methods[rpc[1]!]) {
       let body = "";
       for await (const chunk of request) body += chunk;

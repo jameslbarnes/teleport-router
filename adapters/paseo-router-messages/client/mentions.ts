@@ -42,4 +42,4 @@ export function mentionChoices(query: string, found: Person[], options: { me?: s
   return out.slice(0, limit);
 }
 
-export const ROUTER_AGENT: Person = { handle: "router", name: "Router (answers from this group's notes)" };
+export const ROUTER_AGENT: Person = { handle: "router", name: "Router's agent: answers here from what this group can read" };

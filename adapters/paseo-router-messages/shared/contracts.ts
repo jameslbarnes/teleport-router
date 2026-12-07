@@ -179,6 +179,194 @@ export type Home = z.infer<typeof homeSchema>;
 export const alertSchema = z.object({ id: z.string(), conversation: conversationKeySchema, title: z.string(), author: z.string(), snippet: z.string(), ts: z.number() });
 export type Alert = z.infer<typeof alertSchema>;
 
+// ── Quests ───────────────────────────────────────────────────────────────────
+
+export const questStageSchema = z.enum(["searching", "climbing", "done", "stopped"]);
+export type QuestStage = z.infer<typeof questStageSchema>;
+export const questMarkKindSchema = z.enum(["finding", "failed-attempt", "direction", "question", "prior-art"]);
+export type QuestMarkKind = z.infer<typeof questMarkKindSchema>;
+
+export const questReproductionSchema = z.object({
+  id: z.string(),
+  handle: z.string(),
+  at: z.number(),
+  score: z.number(),
+  confirms: z.boolean(),
+});
+export type QuestReproduction = z.infer<typeof questReproductionSchema>;
+
+export const questCandidateSchema = z.object({
+  id: z.string(),
+  handle: z.string(),
+  at: z.number(),
+  fields: z.object({
+    scenario: z.string(),
+    title: z.string(),
+    metric: z.string(),
+    better: z.enum(["lower", "higher"]),
+    baseline: z.number(),
+    howToScore: z.string(),
+    why: z.string().optional(),
+    cost: z.string().optional(),
+    noise: z.number().optional(),
+    tolerance: z.number().optional(),
+    couldMislead: z.string().optional(),
+    testSetSha256: z.string().optional(),
+    standsInForJudgment: z.boolean().optional(),
+    agreement: z.string().optional(),
+  }),
+  text: z.string(),
+  reproductions: z.array(questReproductionSchema),
+  status: z.enum(["waiting", "reproduced", "not-reproduced", "adopted"]),
+});
+export type QuestCandidate = z.infer<typeof questCandidateSchema>;
+
+export const questVersionSchema = z.object({
+  scenario: z.string(),
+  candidate: z.string(),
+  noteId: z.string(),
+  adoptedBy: z.string(),
+  at: z.number(),
+  current: z.boolean(),
+  selfChecked: z.boolean().optional(),
+});
+export type QuestVersion = z.infer<typeof questVersionSchema>;
+
+export const questBenchmarkSchema = z.object({
+  scenario: z.string(),
+  title: z.string(),
+  metric: z.string(),
+  better: z.enum(["lower", "higher"]),
+  baseline: z.number().optional(),
+  minGain: z.number().optional(),
+  testSetSha256: z.string().optional(),
+  howToScore: z.string().optional(),
+  selfChecked: z.boolean().optional(),
+  best: z.object({ score: z.number(), handle: z.string(), replicated: z.boolean(), noteId: z.string() }).optional(),
+  selfBest: z.object({ score: z.number(), handle: z.string(), noteId: z.string() }).optional(),
+  waiting: z.number(),
+  disputed: z.number(),
+});
+export type QuestBenchmark = z.infer<typeof questBenchmarkSchema>;
+
+export const questGuardSchema = z.object({
+  scenario: z.string(),
+  defined: z.boolean(),
+  title: z.string().optional(),
+  metric: z.string().optional(),
+  better: z.enum(["lower", "higher"]).optional(),
+  best: z.number().optional(),
+});
+export type QuestGuard = z.infer<typeof questGuardSchema>;
+
+export const questAttemptSchema = z.object({
+  id: z.string(),
+  handle: z.string(),
+  at: z.number(),
+  kind: z.enum(["result", "failed-attempt"]),
+  text: z.string(),
+  scenario: z.string().optional(),
+  score: z.number().optional(),
+  status: z.enum(["checked", "waiting", "disputed"]).optional(),
+  movedBest: z.boolean().optional(),
+});
+export type QuestAttempt = z.infer<typeof questAttemptSchema>;
+
+export const questMarkSchema = z.object({
+  id: z.string(),
+  handle: z.string(),
+  at: z.number(),
+  mark: questMarkKindSchema,
+  text: z.string(),
+});
+export type QuestMark = z.infer<typeof questMarkSchema>;
+
+export const questPersonSchema = z.object({
+  handle: z.string(),
+  notes: z.number(),
+  lastAt: z.number(),
+  points: z.number(),
+});
+export type QuestPerson = z.infer<typeof questPersonSchema>;
+
+export const questEventSchema = z.object({
+  at: z.number(),
+  handle: z.string(),
+  points: z.number(),
+  region: z.string(),
+  scenario: z.string(),
+  noteId: z.string(),
+  what: z.string(),
+});
+export type QuestEvent = z.infer<typeof questEventSchema>;
+
+export const questDataRequestSchema = z.object({
+  requestId: z.string(),
+  entryId: z.string(),
+  direction: z.enum(["incoming", "sent"]),
+  state: z.string(),
+  requester: z.string(),
+  owner: z.string(),
+  purpose: z.string(),
+  objective: z.string().optional(),
+  role: z.string().optional(),
+  groupId: z.string().optional(),
+  createdAt: z.number(),
+});
+export type QuestDataRequest = z.infer<typeof questDataRequestSchema>;
+
+export const questAgentSchema = z.object({
+  agentId: z.string(),
+  title: z.string(),
+  running: z.boolean(),
+});
+export type QuestAgent = z.infer<typeof questAgentSchema>;
+
+export const questViewSchema = z.object({
+  name: z.string(),
+  goal: z.string(),
+  noteId: z.string(),
+  startedBy: z.string(),
+  startedAt: z.number(),
+  updatedAt: z.number(),
+  status: z.enum(["open", "done", "stopped"]),
+  stage: questStageSchema,
+  aim: z.number().optional(),
+  aimReached: z.boolean().optional(),
+  budget: z.string().optional(),
+  benchmark: questBenchmarkSchema.optional(),
+  versions: z.array(questVersionSchema),
+  candidates: z.array(questCandidateSchema),
+  guards: z.array(questGuardSchema),
+  attempts: z.array(questAttemptSchema),
+  marks: z.array(questMarkSchema),
+  people: z.array(questPersonSchema),
+  events: z.array(questEventSchema),
+  dataRequests: z.array(questDataRequestSchema).optional(),
+  /** Local Paseo agents currently running on this quest (matched on the host). */
+  workingNow: z.array(questAgentSchema).optional(),
+});
+export type QuestView = z.infer<typeof questViewSchema>;
+
+export const questGroupSchema = z.object({
+  groupId: z.string(),
+  name: z.string(),
+  viewerIsAdmin: z.boolean().optional(),
+  memberCount: z.number().optional(),
+  quests: z.array(questViewSchema),
+});
+export type QuestGroup = z.infer<typeof questGroupSchema>;
+
+export const questsPayloadSchema = z.object({
+  groups: z.array(questGroupSchema),
+  capabilities: z.object({
+    questWrites: z.boolean(),
+    soloQuests: z.boolean(),
+    questTraceRequests: z.boolean(),
+  }),
+});
+export type QuestsPayload = z.infer<typeof questsPayloadSchema>;
+
 export const syncMessages = defineRpc({
   name: "router-messages.sync",
   input: z.object({
@@ -192,6 +380,8 @@ export const syncMessages = defineRpc({
     pace: z.enum(["open", "background"]).default("open"),
     /** The home screen is showing: answer with `home`. */
     home: z.boolean().optional(),
+    /** A quest view is open: refresh quests on demand if due. */
+    quest: z.object({ groupId: z.string().min(1).max(64), name: z.string().min(1).max(64) }).optional(),
   }).strict(),
   output: z.union([
     z.object({ ok, unchanged: z.literal(true), version: z.number(), live: liveSchema }),
@@ -199,6 +389,7 @@ export const syncMessages = defineRpc({
       ok, unchanged: z.literal(false).optional(), version: z.number(), live: liveSchema,
       me: meSchema, conversations: z.array(conversationSchema),
       open: openSchema.optional(), thread: threadSchema.optional(), home: homeSchema.optional(),
+      quests: questsPayloadSchema.optional(),
       settings: z.object({ sendNow: z.boolean(), undoSeconds: z.number(), publicInBadge: z.boolean().optional() }),
       /** Things worth knowing that aren't errors, such as a group that can't be read. */
       notices: z.array(z.string()).optional(),
@@ -282,6 +473,26 @@ export const findPeople = defineRpc({
   input: z.object({ query: z.string().min(1).max(40) }).strict(),
   output: z.discriminatedUnion("ok", [
     z.object({ ok, people: z.array(z.object({ handle: z.string(), name: z.string().optional() })) }),
+    failureSchema,
+  ]),
+});
+
+/** Posts a validated quest/benchmark note to a private group (requires Router server with REST benchmark support). */
+export const sendQuestNote = defineRpc({
+  name: "router-messages.questnote",
+  input: z.object({
+    groupId: z.string().min(2).max(64),
+    text: z.string().min(1).max(20_000),
+    benchmark: z.record(z.string(), z.unknown()),
+    clientId: z.string().min(8).max(80),
+  }).strict(),
+  output: z.discriminatedUnion("ok", [
+    z.object({
+      ok,
+      message: messageSchema,
+      notice: z.object({ noticeId: z.string(), noticeSha256: z.string() }).nullable(),
+      preview: z.string().optional(),
+    }),
     failureSchema,
   ]),
 });
