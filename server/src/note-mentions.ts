@@ -20,6 +20,8 @@
 
 import type { Channel, JournalEntry, User } from './storage.js';
 import { rankNotes } from './discord-groups.js';
+import { isEntryAiOnly, normalizeEntry } from './delivery.js';
+import { hasPublicAudience } from './public-views.js';
 
 export interface NoteMentionStorage {
   getEntry(id: string): Promise<JournalEntry | null>;
@@ -29,6 +31,7 @@ export interface NoteMentionStorage {
   isPending(id: string): boolean;
   addEntry(entry: Omit<JournalEntry, 'id'>, stagingDelayMs?: number, options?: { notice?: boolean }): Promise<JournalEntry>;
   publishEntry(id: string): Promise<JournalEntry | null>;
+  deleteEntry(id: string): Promise<void>;
 }
 
 export type Complete = (input: { system: string; user: string; maxTokens: number }) => Promise<string>;
@@ -80,12 +83,16 @@ function isMember(channel: Channel | null, handle: string | undefined): boolean 
   return !!channel && !!handle && channel.subscribers.some(s => s.handle === handle);
 }
 
-function addressedTo(entry: JournalEntry, groupId: string): boolean {
-  return (entry.to || []).some(d => d.trim().toLowerCase() === `#${groupId}`);
-}
-
-function isPublic(entry: JournalEntry): boolean {
-  return !entry.to || entry.to.length === 0;
+/**
+ * Whether every member of the group may read this note as people, not only through an agent:
+ * addressed to the group (counting the legacy `channel` field) or public, and not AI-only.
+ * Uses the same rules as canView and public pages.
+ */
+export function readableByGroup(entry: JournalEntry, groupId: string): boolean {
+  const normalized = normalizeEntry(entry);
+  if (isEntryAiOnly(normalized)) return false;
+  if ((normalized.to || []).some(d => d.trim().toLowerCase() === `#${groupId}`)) return true;
+  return hasPublicAudience(entry);
 }
 
 function author(entry: JournalEntry): string {
@@ -123,11 +130,14 @@ export function createNoteMentionAnswerer(options: NoteMentionOptions) {
   const handled = new Set<string>();
   const answeredAt = new Map<string, number[]>();
 
-  function underLimit(groupId: string): boolean {
+  /** Takes one of the group's answers for this hour, counted before the model is called. */
+  function takeSlot(groupId: string): boolean {
     const cutoff = now() - 60 * 60 * 1000;
     const recent = (answeredAt.get(groupId) || []).filter(t => t > cutoff);
     answeredAt.set(groupId, recent);
-    return recent.length < hourlyLimit;
+    if (recent.length >= hourlyLimit) return false;
+    recent.push(now());
+    return true;
   }
 
   function remember(id: string): void {
@@ -142,7 +152,7 @@ export function createNoteMentionAnswerer(options: NoteMentionOptions) {
     while (parentId && chain.length < MAX_THREAD) {
       const parent = await storage.getEntry(parentId);
       if (!parent || storage.isPending(parent.id)) break;
-      if (!addressedTo(parent, groupId) && !isPublic(parent)) break;
+      if (!readableByGroup(parent, groupId)) break;
       chain.unshift(parent);
       parentId = parent.inReplyTo;
     }
@@ -158,15 +168,18 @@ export function createNoteMentionAnswerer(options: NoteMentionOptions) {
     const groupId = soleGroup(entry);
     if (!groupId) return { status: 'skipped', reason: 'not addressed to exactly one group' };
     if (!groups.has(groupId)) return { status: 'skipped', reason: 'group not switched on' };
+    // Post only as an account the operator holds; an unclaimed handle could later be taken by anyone.
+    const agentUser = await storage.getUser(agentHandle);
+    if (!agentUser) return { status: 'skipped', reason: `no @${agentHandle} account` };
     const channel = await storage.getChannel(groupId);
     if (!isMember(channel, entry.handle)) return { status: 'skipped', reason: 'author is not a member' };
-    if (!underLimit(groupId)) return { status: 'skipped', reason: 'hourly limit reached' };
+    if (!takeSlot(groupId)) return { status: 'skipped', reason: 'hourly limit reached' };
     remember(entryId);
 
     const thread = await threadFor(entry, groupId);
     const inThread = new Set([entry.id, ...thread.map(e => e.id)]);
     const groupNotes = (await storage.getChannelEntries(groupId, MAX_GROUP_NOTES_READ))
-      .filter(e => !storage.isPending(e.id) && addressedTo(e, groupId) && !inThread.has(e.id) && e.handle !== agentHandle);
+      .filter(e => !storage.isPending(e.id) && readableByGroup(e, groupId) && !hasPublicAudience(e) && !inThread.has(e.id) && e.handle !== agentHandle);
     const question = defuseSelfMention(entry.content, agentHandle).trim();
     const relevant = rankNotes(groupNotes, question).slice(0, MAX_RELEVANT);
     const recent = groupNotes.filter(e => !relevant.includes(e)).slice(0, MAX_RECENT);
@@ -214,16 +227,15 @@ export function createNoteMentionAnswerer(options: NoteMentionOptions) {
       const source = sources[n - 1];
       const current = await storage.getEntry(source.id);
       if (!current || current.content !== source.content || storage.isPending(source.id)
-        || !(addressedTo(current, groupId) || isPublic(current))) {
+        || !readableByGroup(current, groupId)) {
         return { status: 'skipped', reason: 'a cited note changed or was deleted' };
       }
     }
 
     const sourceLines = cited.map(n => `[${n}] ${author(sources[n - 1])}: ${baseUrl}/e/${encodeURIComponent(sources[n - 1].id)}`);
     const content = sourceLines.length ? `${text}\n\nSources:\n${sourceLines.join('\n')}` : text;
-    const agentUser = await storage.getUser(agentHandle);
     const staged = await storage.addEntry({
-      pseudonym: agentUser?.legacyPseudonym || agentUser?.displayName || 'Router',
+      pseudonym: agentUser.legacyPseudonym || agentUser.displayName || 'Router',
       handle: agentHandle,
       client: 'code',
       content,
@@ -234,8 +246,15 @@ export function createNoteMentionAnswerer(options: NoteMentionOptions) {
       inReplyTo: entry.id,
       ...(options.model ? { model: options.model } : {}),
     }, 0, { notice: false });
-    const published = await storage.publishEntry(staged.id);
-    answeredAt.get(groupId)!.push(now());
+    let published: JournalEntry | null;
+    try {
+      published = await storage.publishEntry(staged.id);
+    } catch (err) {
+      // Don't leave it for the background publisher to send later, after these checks.
+      await storage.deleteEntry(staged.id).catch(() => {});
+      log(`[NoteMentions] Publishing the answer to ${entryId} failed: ${err instanceof Error ? err.message : err}`);
+      return { status: 'skipped', reason: 'publishing failed' };
+    }
     log(`[NoteMentions] Answered ${entryId} in #${groupId} with ${staged.id} (${cited.length} sources)`);
     return { status: 'answered', replyId: published?.id || staged.id, sources: cited.map(n => sources[n - 1].id) };
   }

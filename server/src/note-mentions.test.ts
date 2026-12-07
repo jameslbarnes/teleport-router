@@ -89,6 +89,15 @@ describe('Router answers a mention in a group note', () => {
     expect(complete).not.toHaveBeenCalled();
   });
 
+  it('does not post as a handle nobody holds', async () => {
+    const { storage, note, complete } = await setup();
+    const unclaimed = createNoteMentionAnswerer({ storage, complete, baseUrl: 'https://router.test',
+      agentHandle: 'nobody', groups: new Set(['lab']), log: () => {} });
+    const question = await note('alice', '@nobody what is new?', { to: ['#lab'] });
+    expect(await unclaimed.answer(question.id)).toEqual({ status: 'skipped', reason: 'no @nobody account' });
+    expect(complete).not.toHaveBeenCalled();
+  });
+
   it('does not answer a note that is still waiting', async () => {
     const { storage, complete, answerer } = await setup();
     const waiting = await storage.addEntry({ pseudonym: 'alice', handle: 'alice', client: 'code', content: '@router hi', timestamp: Date.now(), to: ['#lab'] });
@@ -107,6 +116,35 @@ describe('Router answers a mention in a group note', () => {
     const second = await note('alice', '@router follow-up', { to: ['#lab'], inReplyTo: parent.id });
     await answerer.answer(second.id);
     expect(complete.mock.calls[1][0].user).toContain('(earlier in this conversation):\nParent in lab');
+  });
+
+  it.each([
+    ['an older note to another group (legacy channel field)', { channel: 'other' }],
+    ['an older private note with nowhere to go', { visibility: 'private' as const }],
+    ['a note to one person', { to: ['@carol'] }],
+  ])('does not read %s that a question replies to', async (_label, extra) => {
+    const { note, complete, answerer } = await setup();
+    const hidden = await note('carol', 'HIDDEN parent text', extra);
+    const question = await note('alice', '@router what does this say?', { to: ['#lab'], inReplyTo: hidden.id });
+    await answerer.answer(question.id);
+    expect(complete.mock.calls[0][0].user).not.toContain('HIDDEN');
+  });
+
+  it('leaves out AI-only notes, which people in the group cannot read as text', async () => {
+    const { note, complete, answerer } = await setup();
+    await note('bob', 'AIONLY storage detail', { to: ['#lab'], aiOnly: true });
+    await note('bob', 'Readable storage note', { to: ['#lab'] });
+    const question = await note('alice', '@router storage?', { to: ['#lab'] });
+    await answerer.answer(question.id);
+    expect(complete.mock.calls[0][0].user).toContain('Readable storage note');
+    expect(complete.mock.calls[0][0].user).not.toContain('AIONLY');
+  });
+
+  it('counts failed model calls toward the hourly limit', async () => {
+    const { note, complete, answerer } = await setup({ hourlyLimit: 1, complete: async () => { throw new Error('down'); } });
+    await answerer.answer((await note('alice', '@router one', { to: ['#lab'] })).id);
+    expect(await answerer.answer((await note('alice', '@router two', { to: ['#lab'] })).id)).toEqual({ status: 'skipped', reason: 'hourly limit reached' });
+    expect(complete).toHaveBeenCalledTimes(1);
   });
 
   it('never mentions itself, so its reply cannot trigger another answer', async () => {
