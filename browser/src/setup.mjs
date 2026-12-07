@@ -72,7 +72,37 @@ function showGroup() {
   $('description').textContent = context.group.description || 'Keep useful ideas and questions with your group.'; $('description').hidden = false;
   $('audience').textContent = 'Who can read notes: ' + context.group.audience; $('audience').hidden = false;
   $('eyebrow').hidden = !invite;
-  // An invited person who has not joined yet sees, first, what to hand to their own agent.
+  // An invited person who has not joined yet sees the desktop app handoff and agent setup first.
+  const showDesktop = !!invite && !context.member;
+  const desktopCard = $('for-desktop-app');
+  if (desktopCard) {
+    desktopCard.hidden = !showDesktop;
+    if (showDesktop) {
+      const ua = navigator.userAgent || '';
+      const dl = $('download-router-app');
+      if (dl) {
+        dl.textContent = /Mac/i.test(ua) ? 'Download Router for Mac'
+          : /Win/i.test(ua) ? 'Download Router for Windows'
+          : 'Download Router';
+      }
+      const openApp = $('open-router-app');
+      if (openApp) openApp.href = 'router://invite/' + encodeURIComponent(invite);
+      const copyCode = $('copy-invite-code');
+      if (copyCode && !copyCode.dataset.bound) {
+        copyCode.dataset.bound = '1';
+        copyCode.addEventListener('click', async () => {
+          try {
+            await navigator.clipboard.writeText(invite);
+            const stateEl = $('invite-code-state');
+            if (stateEl) stateEl.textContent = 'Invite code copied. Open Router and paste it to join.';
+          } catch {
+            const stateEl = $('invite-code-state');
+            if (stateEl) stateEl.textContent = 'Invite code: ' + invite;
+          }
+        });
+      }
+    }
+  }
   const forAgent = !!invite && !context.member && typeof context.agent_message === 'string';
   $('for-agent').hidden = !forAgent; if (forAgent) $('agent-message').textContent = context.agent_message;
   // Public groups have no Discord connection, so that step never appears for them.

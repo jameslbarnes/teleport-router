@@ -1,0 +1,157 @@
+name: Router Desktop Release
+
+# Builds macOS (Apple Silicon & Intel) and Windows (x64 & arm64) Router desktop installers.
+# Completely isolated from `.github/workflows/build.yml` (enclave deploy).
+
+on:
+  push:
+    tags:
+      - 'router-desktop-v*'
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Upload installers to a GitHub Release'
+        type: boolean
+        default: false
+      release_tag:
+        description: 'Release tag when publishing manually (e.g. router-desktop-v0.1.0)'
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+env:
+  ONNXRUNTIME_NODE_INSTALL: skip
+  LEFTHOOK: '0'
+
+jobs:
+  build-macos:
+    name: Build Router macOS (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x64
+    defaults:
+      run:
+        working-directory: paseo
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: paseo/package-lock.json
+
+      - name: Install Paseo workspace dependencies
+        run: node scripts/npm-retry.mjs ci
+
+      - name: Build Router desktop renderer
+        run: |
+          npm run build:app-deps:clean
+          (cd packages/app && PASEO_WEB_PLATFORM=electron npx expo export --platform web)
+          node scripts/precompress-assets.mjs packages/app/dist
+
+      - name: Package macOS installer
+        env:
+          CSC_LINK: ${{ secrets.APPLE_CERTIFICATE }}
+          CSC_KEY_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          npm run build:server:clean
+          npm run build:main --workspace=@getpaseo/desktop
+          if [ -z "$CSC_LINK" ]; then
+            echo "APPLE_CERTIFICATE not set; building unsigned preview DMG/ZIP."
+            npx --workspace=@getpaseo/desktop electron-builder --config electron-builder.yml --mac --${{ matrix.arch }} --publish never -c.mac.identity=null -c.mac.notarize=false
+          else
+            npx --workspace=@getpaseo/desktop electron-builder --config electron-builder.yml --mac --${{ matrix.arch }} --publish never
+          fi
+
+      - name: Upload macOS installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: router-desktop-macos-${{ matrix.arch }}
+          path: |
+            paseo/packages/desktop/release/*.dmg
+            paseo/packages/desktop/release/*.zip
+            paseo/packages/desktop/release/*.yml
+
+  build-windows:
+    name: Build Router Windows (x64 & arm64)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: paseo
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: paseo/package-lock.json
+
+      - name: Install Paseo workspace dependencies
+        run: node scripts/npm-retry.mjs ci
+
+      - name: Build Router desktop renderer
+        shell: pwsh
+        run: |
+          npm run build:app-deps:clean
+          Push-Location packages/app
+          $env:PASEO_WEB_PLATFORM = 'electron'
+          npx expo export --platform web
+          Pop-Location
+          node scripts/precompress-assets.mjs packages/app/dist
+
+      - name: Package Windows installers
+        shell: pwsh
+        env:
+          WIN_CSC_LINK: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          npm run build:server:clean
+          npm run build:main --workspace=@getpaseo/desktop
+          npx --workspace=@getpaseo/desktop electron-builder --config electron-builder.yml --win --x64 --arm64 --publish never
+
+      - name: Upload Windows installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: router-desktop-windows
+          path: |
+            paseo/packages/desktop/release/*.exe
+            paseo/packages/desktop/release/*.zip
+            paseo/packages/desktop/release/*.yml
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-macos, build-windows]
+    if: startsWith(github.ref, 'refs/tags/router-desktop-v') || inputs.publish_release == true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}
+        run: |
+          if [ -z "$TAG" ]; then
+            echo "Provide release_tag when running manually with publish_release=true."
+            exit 1
+          fi
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Router $TAG" --generate-notes
+          gh release upload "$TAG" release-artifacts/* --clobber

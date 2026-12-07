@@ -1,8 +1,12 @@
+# Modified for Teleport Router: Router branding, router:// invite scheme, and Teleport Router releases.
 npmRebuild: false
-appId: sh.paseo.desktop
-productName: Paseo
-executableName: Paseo
+appId: computer.teleport.router
+productName: Router
+executableName: Router
 protocols:
+  - name: Router invitation link
+    schemes:
+      - router
   - name: Paseo agent link
     schemes:
       - paseo
@@ -37,10 +41,10 @@ extraResources:
     to: editor-target-icons
 publish:
   provider: github
-  owner: getpaseo
-  repo: paseo
+  owner: jameslbarnes
+  repo: teleport-router
 mac:
-  artifactName: "Paseo-${version}-${arch}.${ext}"
+  artifactName: "Router-${version}-${arch}.${ext}"
   minimumSystemVersion: "13.0.0"
   category: public.app-category.developer-tools
   # An Icon Composer document, compiled by Xcode's actool (26 or later) at build time.
@@ -93,7 +97,7 @@ appImage:
   # version stays discoverable via the release tag and the in-app version.
   artifactName: "Paseo-${arch}.${ext}"
 win:
-  artifactName: "Paseo-Setup-${version}-${arch}.${ext}"
+  artifactName: "Router-Setup-${version}-${arch}.${ext}"
   icon: assets/icon.ico
   extraResources:
     - from: bin/paseo.cmd

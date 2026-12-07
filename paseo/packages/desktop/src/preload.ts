@@ -1,3 +1,4 @@
+// Modified for Teleport Router: expose getPendingRouterInvite over Electron IPC.
 import { contextBridge, ipcRenderer, webUtils } from "electron";
 import type { BrowserKeyboardPolicy } from "./features/browser-keyboard/index.js";
 import type { HostTransportSpec } from "@getpaseo/protocol/host-target";
@@ -45,6 +46,8 @@ contextBridge.exposeInMainWorld("paseoDesktop", {
     ipcRenderer.invoke("paseo:invoke", command, args),
   getPendingOpenProject: () =>
     ipcRenderer.invoke("paseo:get-pending-open-project") as Promise<string | null>,
+  getPendingRouterInvite: () =>
+    ipcRenderer.invoke("paseo:get-pending-router-invite") as Promise<string | null>,
   agentNavigation: {
     ready: () =>
       ipcRenderer.invoke("paseo:agent-navigation:ready") as Promise<{

@@ -1,3 +1,4 @@
+// Modified for Teleport Router: register router-messages as a built-in plugin.
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,6 +20,7 @@ export const builtinPlugins = [
   "muse-provider",
   "opencode-go-usage-source",
   "openrouter-host-usage-source",
+  "router-messages",
   "tailscale-funnel",
   "worktree-include",
   "zai-usage-source",
