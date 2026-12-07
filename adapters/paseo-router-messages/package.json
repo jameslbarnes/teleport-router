@@ -1,0 +1,37 @@
+{
+  "name": "router-messages",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Router as a messaging column in Paseo: groups, direct notes and replies, live.",
+  "type": "module",
+  "files": [
+    "README.md",
+    "paseo-plugin.json",
+    "index.client.tsx",
+    "index.server.ts",
+    "client/",
+    "server/",
+    "shared/"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test tests/model.test.ts tests/fold.test.ts tests/service.test.ts tests/read-state.test.ts tests/chats.test.ts tests/store.test.ts tests/handoff.test.ts",
+    "test:browser": "node --import tsx tests/browser.mjs"
+  },
+  "devDependencies": {
+    "@getpaseo/client": "0.13.0-beta.1",
+    "@getpaseo/plugin": "0.13.0-beta.1",
+    "@getpaseo/protocol": "0.13.0-beta.1",
+    "@playwright/test": "1.56.1",
+    "@types/node": "22.20.5",
+    "@types/react": "~19.2.0",
+    "esbuild": "0.25.12",
+    "react": "19.1.0",
+    "react-dom": "19.1.0",
+    "react-native": "0.81.5",
+    "react-native-web": "0.21.2",
+    "tsx": "4.23.15",
+    "typescript": "^5.9.3",
+    "zod": "^4.4.3"
+  }
+}
