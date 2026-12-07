@@ -127,6 +127,25 @@
             color: var(--fg-muted);
         }
 
+        .entry-artifact-panel {
+            margin-top: var(--s-2);
+            padding: var(--s-4);
+            border: 1px solid var(--border);
+            border-radius: var(--r-sm);
+            background: var(--surface-sunk);
+        }
+
+        .entry-artifact-body {
+            max-height: 36rem;
+            overflow-y: auto;
+        }
+
+        .entry-artifact-pre {
+            margin: 0;
+            max-height: 32rem;
+            overflow: auto;
+        }
+
         .entry-permalink {
             margin-top: var(--s-4);
             padding-top: var(--s-3);
@@ -491,6 +510,104 @@
             return typeof url === 'string' && /^https:\/\/[^\s"'<>`\\]+$/i.test(url);
         }
 
+        function parseRouterArtifactRef(url) {
+            if (typeof url !== 'string') return null;
+            const m = /^router:\/\/artifact\/([a-z][a-z0-9_]{2,14})\/([a-f0-9]{64})$/i.exec(url);
+            return m ? { handle: m[1].toLowerCase(), sha256: m[2].toLowerCase() } : null;
+        }
+
+        async function toggleArtifactViewer(ref, panel, button) {
+            if (!panel.hidden && panel.dataset.loaded === '1') {
+                panel.hidden = true;
+                button.textContent = 'Read';
+                return;
+            }
+            if (!getEffectiveKey()) {
+                const msg = document.createElement('p');
+                msg.className = 'r-status';
+                msg.textContent = 'Sign in with your Router key to read this private artifact.';
+                panel.replaceChildren(msg);
+                panel.hidden = false;
+                return;
+            }
+            button.disabled = true;
+            button.textContent = 'Loading…';
+            try {
+                const res = await fetch(`/api/artifacts/${encodeURIComponent(ref.handle)}/${encodeURIComponent(ref.sha256)}`, readOptions());
+                if (!res.ok) {
+                    const data = await res.json().catch(() => ({}));
+                    throw new Error(data.error || 'This artifact is not available to your account.');
+                }
+                const data = await res.json();
+                const meta = document.createElement('p');
+                meta.className = 'r-meta';
+                meta.textContent = `${data.title || 'Artifact'} · ${data.contentType || 'text/plain'} · ${data.bytes || 0} bytes · sha256:${String(data.sha256 || '').slice(0, 12)}`;
+                const body = document.createElement('div');
+                if (data.contentType === 'text/markdown' && typeof data.contentHtml === 'string') {
+                    body.className = 'entry-artifact-body r-prose';
+                    // Server-sanitized HTML (markdown-it + sanitize-html, same pipeline as entry.contentHtml).
+                    body.innerHTML = data.contentHtml;
+                } else {
+                    const pre = document.createElement('pre');
+                    pre.className = 'r-code entry-artifact-pre';
+                    pre.textContent = typeof data.content === 'string' ? data.content : '';
+                    body.append(pre);
+                }
+                panel.replaceChildren(meta, body);
+                panel.dataset.loaded = '1';
+                panel.hidden = false;
+                button.textContent = 'Hide';
+            } catch (err) {
+                const msg = document.createElement('p');
+                msg.className = 'r-status r-status--error';
+                msg.textContent = err.message || 'Could not load artifact.';
+                panel.replaceChildren(msg);
+                panel.hidden = false;
+                button.textContent = 'Read';
+            } finally {
+                button.disabled = false;
+            }
+        }
+
+        async function downloadArtifact(ref, panel, button) {
+            if (!getEffectiveKey()) {
+                const msg = document.createElement('p');
+                msg.className = 'r-status';
+                msg.textContent = 'Sign in with your Router key to download this private artifact.';
+                panel.replaceChildren(msg);
+                panel.hidden = false;
+                return;
+            }
+            button.disabled = true;
+            try {
+                const res = await fetch(`/api/artifacts/${encodeURIComponent(ref.handle)}/${encodeURIComponent(ref.sha256)}?download=1`, readOptions());
+                if (!res.ok) {
+                    const data = await res.json().catch(() => ({}));
+                    throw new Error(data.error || 'This artifact is not available to your account.');
+                }
+                const blob = await res.blob();
+                const disposition = res.headers.get('content-disposition') || '';
+                const nameMatch = /filename="([^"]+)"/.exec(disposition);
+                const filename = nameMatch ? nameMatch[1] : `artifact-${ref.sha256.slice(0, 12)}.txt`;
+                const objectUrl = URL.createObjectURL(blob);
+                const link = document.createElement('a');
+                link.href = objectUrl;
+                link.download = filename;
+                document.body.appendChild(link);
+                link.click();
+                link.remove();
+                setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+            } catch (err) {
+                const msg = document.createElement('p');
+                msg.className = 'r-status r-status--error';
+                msg.textContent = err.message || 'Could not download artifact.';
+                panel.replaceChildren(msg);
+                panel.hidden = false;
+            } finally {
+                button.disabled = false;
+            }
+        }
+
         function checkBadgeClass(verdict) {
             if (verdict === 'confirmed') return 'r-badge r-badge--ok';
             if (verdict === 'disputed') return 'r-badge r-badge--held';
@@ -571,6 +688,8 @@
                 }
 
                 const label = (typeof src.title === 'string' && src.title.trim()) ? src.title.trim() : src.url.replace(/^https:\/\//i, '');
+                const artifactRef = parseRouterArtifactRef(src.url);
+                let artifactPanel = null;
                 if (isSafeHttpsUrl(src.url)) {
                     const a = document.createElement('a');
                     a.href = src.url;
@@ -590,6 +709,26 @@
                     hash.textContent = `sha256:${src.sha256.slice(0, 12)}`;
                     row.append(hash);
                 }
+
+                if (artifactRef) {
+                    artifactPanel = document.createElement('div');
+                    artifactPanel.className = 'entry-artifact-panel';
+                    artifactPanel.hidden = true;
+
+                    const readBtn = document.createElement('button');
+                    readBtn.type = 'button';
+                    readBtn.className = 'copy-link-action';
+                    readBtn.textContent = 'Read';
+                    readBtn.addEventListener('click', () => toggleArtifactViewer(artifactRef, artifactPanel, readBtn));
+
+                    const dlBtn = document.createElement('button');
+                    dlBtn.type = 'button';
+                    dlBtn.className = 'copy-link-action';
+                    dlBtn.textContent = 'Download';
+                    dlBtn.addEventListener('click', () => downloadArtifact(artifactRef, artifactPanel, dlBtn));
+
+                    row.append(readBtn, dlBtn);
+                }
                 li.append(row);
 
                 if (typeof src.quote === 'string' && src.quote.trim()) {
@@ -598,6 +737,7 @@
                     bq.textContent = src.quote.trim();
                     li.append(bq);
                 }
+                if (artifactPanel) li.append(artifactPanel);
                 ul.append(li);
             }
             box.replaceChildren(heading, ul);

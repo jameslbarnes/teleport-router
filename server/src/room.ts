@@ -21,7 +21,7 @@ import { hasPublicAudience } from './public-views.js';
 export type Room = { kind: 'group'; groupId: string } | { kind: 'public' };
 
 /** The tools a room session offers: reading only. Router posts the answer itself. */
-export const ROOM_TOOLS = new Set(['router_search', 'router_get_entry']);
+export const ROOM_TOOLS = new Set(['router_search', 'router_get_entry', 'router_get_artifact']);
 
 export function roomLabel(room: Room): string {
   return room.kind === 'group' ? `#${room.groupId}` : 'the public notebook';

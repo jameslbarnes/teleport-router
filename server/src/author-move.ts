@@ -6,7 +6,7 @@ import { checkPartMeta } from './trace-envelope.js';
 
 const digest = (raw: string) => createHash('sha256').update(raw).digest('hex');
 const sorted = (keys: string[]) => canonical([...keys].sort());
-const note = /^(posts|conversations|summaries)\/([\w-]{1,160})$/;
+const note = /^(posts|conversations|summaries|artifacts)\/([\w-]{1,160})$/;
 const trace = /^traces\/([\w-]{1,160})\/meta$/;
 const safePath = (key: string) => typeof key === 'string' && !/[\\\u0000-\u001f]/.test(key) && key.split('/').every(s => s && s !== '.' && s !== '..');
 
@@ -27,7 +27,7 @@ export async function moveAuthorFolder(source: GroupStore, target: GroupStore, b
   const targetKeys = await target.list('');
   // Never adopt records left by a different move, including records the owner subsequently deleted.
   const live = new Set(sourceKeys);
-  if (targetKeys.some(k => /^(posts|conversations|summaries|traces)\//.test(k) && !live.has(k)))
+  if (targetKeys.some(k => /^(posts|conversations|summaries|artifacts|traces)\//.test(k) && !live.has(k)))
     throw new Error('The destination already contains different Router records.');
   for (const key of sourceKeys) {
     due();
@@ -80,7 +80,7 @@ export async function moveAuthorFolder(source: GroupStore, target: GroupStore, b
   return async () => {
     due();
     if (sorted(await source.list('')) !== sorted(sourceKeys)) throw new Error('The source changed before the storage switch.');
-    const actual = (await target.list('')).filter(k => /^(posts|conversations|summaries|traces)\//.test(k));
+    const actual = (await target.list('')).filter(k => /^(posts|conversations|summaries|artifacts|traces)\//.test(k));
     if (actual.some(k => !outputs.has(k))) throw new Error('The destination changed before the storage switch.');
     for (const [store, snapshot] of [[source,sourceHashes],[target,outputs]] as const) {
       for (const [key, hash] of snapshot) {

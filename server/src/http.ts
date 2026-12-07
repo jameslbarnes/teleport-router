@@ -67,6 +67,8 @@ import { normalizeNoteSources, sourcesOf, parseSourceFilter, matchesSourceFilter
   type NoteSource, type SourceFilter } from './note-sources.js';
 import { normalizeNoteCheck, checkOf, checkWriteProblem, computeNoteChecks, formatPeerCheckSummary, formatOwnCheckText,
   CHECK_VERDICTS, CHECK_METHODS, type NoteCheck, type PeerCheckSummary } from './note-checks.js';
+import { createArtifactService, parseArtifactRef, sliceArtifactContent, artifactFilename, ArtifactError,
+  ARTIFACT_CONTENT_TYPES } from './note-artifacts.js';
 import { normalizeSkillNote, currentSkills, isSkillNote, skillKey, renderSkillIndex, renderSkillBody, renderSkillHint, recordSkillUse, isMuted, oneLine,
   type SkillNote, type SkillUse, type SkillIndexItem } from './skill-notes.js';
 import { normalizeBenchmarkNote, computeBoard, renderBoard, benchmarkWriteProblem, previewBenchmarkNote, isQuestKind, touchesQuest,
@@ -344,7 +346,7 @@ export const SYSTEM_SKILLS: Skill[] = [
           items: {
             type: 'object',
             properties: {
-              url: { type: 'string', description: 'Required. Public https:// URL, recognized paper/repo link (arXiv, DOI, OpenReview, ACL, bioRxiv/medRxiv, Semantic Scholar, PubMed, PMC, PMLR, NeurIPS, GitHub), or router://note/<id>, tinycloud://..., group://<group>/<path> reference.' },
+              url: { type: 'string', description: 'Required. Public https:// URL, recognized paper/repo link (arXiv, DOI, OpenReview, ACL, bioRxiv/medRxiv, Semantic Scholar, PubMed, PMC, PMLR, NeurIPS, GitHub), or router://artifact/<handle>/<sha256>, router://note/<id>, tinycloud://..., group://<group>/<path> reference.' },
               kind: { type: 'string', enum: SOURCE_KINDS, description: 'Optional. paper, repo, web, dataset, artifact or note. Inferred from url when obvious.' },
               title: { type: 'string', description: 'Optional. Short one-line title for the source.' },
               quote: { type: 'string', description: 'Optional. Short verbatim excerpt from the source.' },
@@ -706,6 +708,81 @@ export const SYSTEM_SKILLS: Skill[] = [
         },
       },
       required: ['entry_id'],
+    },
+    createdAt: 0,
+  },
+  {
+    id: 'system_router_put_artifact',
+    name: 'router_put_artifact',
+    description: 'Save a private text artifact (Markdown report, CSV table, JSON or plain text, up to 2 MB) encrypted in this person’s own storage, update which private groups or people may read an existing artifact, or delete one. Returns a router://artifact/<handle>/<sha256> reference and digest to cite in a note’s sources. Omitting to keeps the artifact private to its author until they grant access to a private #group or @handle.',
+    instructions: '',
+    handlerType: 'builtin',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        content: {
+          type: 'string',
+          description: 'Text content to save (UTF-8, up to 2 MB). Omit when updating access or deleting an existing artifact by sha256.',
+        },
+        title: {
+          type: 'string',
+          description: 'Short one-line title for the artifact, for example "University AI policy audit (100 rows)". Required when saving new content.',
+        },
+        content_type: {
+          type: 'string',
+          enum: ARTIFACT_CONTENT_TYPES,
+          description: 'Optional. text/markdown (default), text/csv, application/json or text/plain.',
+        },
+        to: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional. Private #groups (invite-only groups this person belongs to) or @handles allowed to read this artifact. Omit or pass [] to keep it private to its author.',
+        },
+        sha256: {
+          type: 'string',
+          description: 'Optional. 64-character lowercase hex digest of an existing artifact you own, to update its `to` access list or delete it.',
+        },
+        delete: {
+          type: 'boolean',
+          description: 'Optional, with sha256. Set true to delete an artifact you own from your storage.',
+        },
+      },
+    },
+    createdAt: 0,
+  },
+  {
+    id: 'system_router_get_artifact',
+    name: 'router_get_artifact',
+    description: 'Read a private text artifact that this person (or the current group) is allowed to see, verifying its digest on read. Supports chunked reading with offset and limit so long reports do not flood your context.',
+    instructions: '',
+    handlerType: 'builtin',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: {
+          type: 'string',
+          description: 'Canonical artifact reference, for example "router://artifact/alice/<64-hex-sha256>".',
+        },
+        handle: {
+          type: 'string',
+          description: 'Optional author handle when not passing url.',
+        },
+        sha256: {
+          type: 'string',
+          description: 'Optional 64-character lowercase hex digest when not passing url.',
+        },
+        offset: {
+          type: 'integer',
+          minimum: 0,
+          description: 'Optional starting character offset (default 0) for chunked reading.',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 100,
+          maximum: 50000,
+          description: 'Optional maximum characters to return (default 12000, max 50000).',
+        },
+      },
     },
     createdAt: 0,
   },
@@ -1231,6 +1308,8 @@ export const TOOL_EFFECTS: Record<string, [title: string, effect: ToolEffect]> =
   router_search: ['Search the notebook', 'read'],
   router_search_matrix: ['Search Matrix rooms', 'read'],
   router_get_entry: ['Read a note', 'read'],
+  router_put_artifact: ['Save or share a private text artifact', 'write'],
+  router_get_artifact: ['Read a private text artifact', 'read'],
   router_trace_access: ['Request a private trace or check requests', 'write'],
   router_use_skill: ['Read, rate, mute or turn on shared skills', 'write'],
   router_benchmarks: ['Read benchmark leaderboards and points', 'read'],
@@ -1349,6 +1428,12 @@ const authorLayer = useAuthors ? authorStorage(baseStorage,
 const publishedStorage = authorLayer ? authorLayer.storage : withGroups(baseStorage);
 const storage = new StagedStorage(STAGING_DELAY_MS, publishedStorage, BASE_URL);
 if (keyRecovery) storage.stop();
+const artifactService = createArtifactService({
+  storage,
+  authorStoreFor: authorLayer ? binding => authorLayer.assetStore(binding) : undefined,
+  authorCodec,
+  requireAuthorTinyCloud: useAuthors,
+});
 const traceRequests = traceRequestStore(useFirestore ? getFirestore() : undefined);
 const traceAgentPair = traceAgentPairing({
   store: traceAgentPairStore(),
@@ -3936,6 +4021,102 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
       return {
         content: [{ type: 'text' as const, text: `Entry not found: ${entryId}` }],
         isError: true,
+      };
+    }
+
+    if (name === 'router_put_artifact') {
+      const a = (args || {}) as { content?: unknown; title?: unknown; content_type?: unknown; to?: unknown; sha256?: unknown; delete?: unknown };
+      const fail = (text: string) => ({ content: [{ type: 'text' as const, text }], isError: true });
+      const currentUser = await storage.getUserByKeyHash(keyHash);
+      if (!currentUser?.handle) {
+        return fail(`Private artifacts are stored under a handle. The person can choose one at ${BASE_URL}/join.`);
+      }
+      const author = { handle: currentUser.handle, pseudonym };
+      try {
+        if (a.delete === true) {
+          if (typeof a.sha256 !== 'string' || !a.sha256.trim()) return fail('sha256 is required to delete an artifact.');
+          const removed = await artifactService.remove(author, a.sha256);
+          if (!removed) return fail(`Artifact not found: ${a.sha256}`);
+          return {
+            structuredContent: { deleted: true, sha256: a.sha256.trim().toLowerCase() },
+            content: [{ type: 'text' as const, text: `Deleted artifact ${a.sha256.trim().toLowerCase()} from your storage.` }],
+          };
+        }
+        if ((a.content === undefined || a.content === null) && typeof a.sha256 === 'string' && a.sha256.trim()) {
+          if (a.to === undefined) return fail('Provide `to` (the private #groups or @handles allowed to read this artifact) when updating access.');
+          const { artifact, url: refUrl } = await artifactService.setAccess(author, a.sha256, a.to);
+          const audienceText = artifact.to.join(', ');
+          return {
+            structuredContent: { url: refUrl, sha256: artifact.sha256, bytes: artifact.bytes, content_type: artifact.contentType, title: artifact.title, to: artifact.to },
+            content: [{ type: 'text' as const, text: `Updated access for "${artifact.title}" (${refUrl}).\nAudience: ${audienceText}` }],
+          };
+        }
+        const { artifact, url: refUrl, created } = await artifactService.put(author, {
+          content: a.content,
+          title: a.title,
+          contentType: a.content_type,
+          to: a.to,
+        });
+        return {
+          structuredContent: {
+            url: refUrl,
+            sha256: artifact.sha256,
+            bytes: artifact.bytes,
+            content_type: artifact.contentType,
+            title: artifact.title,
+            to: artifact.to,
+            created,
+          },
+          content: [{
+            type: 'text' as const,
+            text: `${created ? 'Saved' : 'Updated'} private artifact "${artifact.title}" (${artifact.bytes} bytes, ${artifact.contentType}).\nReference: ${refUrl}\nSHA-256: ${artifact.sha256}\nAudience: ${artifact.to.join(', ')}\n\nCite this in a note with sources: [{ url: "${refUrl}", kind: "artifact", title: "${artifact.title}", sha256: "${artifact.sha256}" }].`,
+          }],
+        };
+      } catch (err) {
+        return fail(err instanceof ArtifactError ? err.message : (err instanceof Error ? err.message : 'Could not store artifact.'));
+      }
+    }
+
+    if (name === 'router_get_artifact') {
+      const a = (args || {}) as { url?: unknown; handle?: unknown; sha256?: unknown; offset?: unknown; limit?: unknown };
+      const fail = (text: string) => ({ content: [{ type: 'text' as const, text }], isError: true });
+      let ref: { handle: string; sha256: string };
+      try { ref = parseArtifactRef({ url: a.url, handle: a.handle, sha256: a.sha256 }); }
+      catch (err) { return fail((err as Error).message); }
+      const currentUser = await storage.getUserByKeyHash(keyHash);
+      const artifact = await artifactService.get(ref, {
+        handle: currentUser?.handle,
+        email: verifiedEmail(currentUser),
+        pseudonym,
+        room,
+      }).catch(() => null);
+      if (!artifact) {
+        return fail(`Artifact not found: router://artifact/${ref.handle}/${ref.sha256}`);
+      }
+      const sliced = sliceArtifactContent(artifact.content, a.offset, a.limit);
+      const header = [
+        `Artifact: "${artifact.title}" by @${artifact.handle} (${artifact.contentType}, ${artifact.bytes} bytes)`,
+        `Reference: router://artifact/${artifact.handle}/${artifact.sha256}`,
+        `SHA-256 verified: ${artifact.sha256}`,
+        `Audience: ${artifact.to.join(', ')}`,
+        `Range: chars ${sliced.offset}–${sliced.offset + sliced.chunk.length} of ${sliced.totalChars}${sliced.truncated ? ` (more available: pass offset ${sliced.nextOffset})` : ' (end of file)'}`,
+      ].join('\n');
+      return {
+        structuredContent: {
+          url: `router://artifact/${artifact.handle}/${artifact.sha256}`,
+          handle: artifact.handle,
+          sha256: artifact.sha256,
+          title: artifact.title,
+          content_type: artifact.contentType,
+          bytes: artifact.bytes,
+          to: artifact.to,
+          offset: sliced.offset,
+          next_offset: sliced.nextOffset,
+          total_chars: sliced.totalChars,
+          truncated: sliced.truncated,
+          content: sliced.chunk,
+        },
+        content: [{ type: 'text' as const, text: `${header}\n\n${sliced.chunk}` }],
       };
     }
 
@@ -6535,6 +6716,178 @@ const server = createServer(async (req, res) => {
       }
       return;
     }
+    // ─────────────────────────────────────────────────────────────
+    // Private text artifacts: POST /api/artifacts, GET/DELETE /api/artifacts/:handle/:sha256,
+    // POST /api/artifacts/:handle/:sha256/access
+    // ─────────────────────────────────────────────────────────────
+    if (req.method === 'POST' && url.pathname === '/api/artifacts') {
+      res.setHeader('Cache-Control', 'no-store');
+      try {
+        const rawBody = await readBody(req, 3 * 1024 * 1024);
+        const parsed = JSON.parse(rawBody || '{}') as Record<string, unknown>;
+        const key = req.headers.authorization?.replace(/^Bearer /i, '') || (typeof parsed.secret_key === 'string' ? parsed.secret_key : '');
+        if (!key || !isValidSecretKey(key)) {
+          res.writeHead(401);
+          res.end(JSON.stringify({ error: 'Valid Router key required.' }));
+          return;
+        }
+        const user = await storage.getUserByKeyHash(hashSecretKey(key));
+        if (!user?.handle) {
+          res.writeHead(403);
+          res.end(JSON.stringify({ error: 'Claim a handle first to store private artifacts.' }));
+          return;
+        }
+        const { artifact, url: refUrl, created } = await artifactService.put(
+          { handle: user.handle, pseudonym: derivePseudonym(key) },
+          { content: parsed.content, title: parsed.title, contentType: parsed.content_type ?? parsed.contentType, to: parsed.to },
+        );
+        res.writeHead(created ? 201 : 200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          url: refUrl,
+          created,
+          artifact: {
+            id: artifact.id,
+            sha256: artifact.sha256,
+            handle: artifact.handle,
+            title: artifact.title,
+            contentType: artifact.contentType,
+            bytes: artifact.bytes,
+            to: artifact.to,
+            timestamp: artifact.timestamp,
+            ...(artifact.updatedAt ? { updatedAt: artifact.updatedAt } : {}),
+          },
+        }));
+      } catch (err) {
+        if (err instanceof RangeError) {
+          res.writeHead(413);
+          res.end(JSON.stringify({ error: 'Artifact request exceeds size limit.' }));
+          return;
+        }
+        const status = err instanceof ArtifactError ? err.status : 400;
+        res.writeHead(status);
+        res.end(JSON.stringify({ error: err instanceof Error ? err.message : 'Invalid artifact payload.' }));
+      }
+      return;
+    }
+
+    const artifactAccessMatch = url.pathname.match(/^\/api\/artifacts\/([^/]+)\/([a-fA-F0-9]{64})\/access$/);
+    if (req.method === 'POST' && artifactAccessMatch) {
+      res.setHeader('Cache-Control', 'no-store');
+      try {
+        const handle = decodeURIComponent(artifactAccessMatch[1]).toLowerCase();
+        const sha256 = artifactAccessMatch[2].toLowerCase();
+        const key = req.headers.authorization?.replace(/^Bearer /i, '') || '';
+        if (!key || !isValidSecretKey(key)) {
+          res.writeHead(401);
+          res.end(JSON.stringify({ error: 'Valid Router key required.' }));
+          return;
+        }
+        const user = await storage.getUserByKeyHash(hashSecretKey(key));
+        if (!user?.handle || user.handle.toLowerCase() !== handle) {
+          res.writeHead(403);
+          res.end(JSON.stringify({ error: 'You can only change access on your own artifacts.' }));
+          return;
+        }
+        const parsed = JSON.parse(await readBody(req, 16384) || '{}') as Record<string, unknown>;
+        const { artifact, url: refUrl } = await artifactService.setAccess(
+          { handle: user.handle, pseudonym: derivePseudonym(key) },
+          sha256,
+          parsed.to,
+        );
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ url: refUrl, sha256: artifact.sha256, to: artifact.to, updatedAt: artifact.updatedAt }));
+      } catch (err) {
+        const status = err instanceof ArtifactError ? err.status : 400;
+        res.writeHead(status);
+        res.end(JSON.stringify({ error: err instanceof Error ? err.message : 'Could not update artifact access.' }));
+      }
+      return;
+    }
+
+    const artifactItemMatch = url.pathname.match(/^\/api\/artifacts\/([^/]+)\/([a-fA-F0-9]{64})$/);
+    if (artifactItemMatch && (req.method === 'GET' || req.method === 'DELETE')) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      const handle = decodeURIComponent(artifactItemMatch[1]).toLowerCase();
+      const sha256 = artifactItemMatch[2].toLowerCase();
+      const key = req.headers.authorization?.replace(/^Bearer /i, '') || '';
+      if (!key || !isValidSecretKey(key)) {
+        res.writeHead(401);
+        res.end(JSON.stringify({ error: 'Sign in with your Router key in the Authorization header to access private artifacts.' }));
+        return;
+      }
+      const user = await storage.getUserByKeyHash(hashSecretKey(key));
+      const pseudonym = derivePseudonym(key);
+      if (req.method === 'DELETE') {
+        if (!user?.handle || user.handle.toLowerCase() !== handle) {
+          res.writeHead(403);
+          res.end(JSON.stringify({ error: 'You can only delete your own artifacts.' }));
+          return;
+        }
+        try {
+          const removed = await artifactService.remove({ handle: user.handle }, sha256);
+          if (!removed) {
+            res.writeHead(404);
+            res.end(JSON.stringify({ error: 'Artifact not found' }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: true }));
+        } catch (err) {
+          res.writeHead(err instanceof ArtifactError ? err.status : 500);
+          res.end(JSON.stringify({ error: err instanceof Error ? err.message : 'Could not delete artifact.' }));
+        }
+        return;
+      }
+
+      // GET /api/artifacts/:handle/:sha256
+      const artifact = await artifactService.get(
+        { handle, sha256 },
+        { handle: user?.handle, email: verifiedEmail(user), pseudonym },
+      ).catch(() => null);
+      if (!artifact) {
+        res.writeHead(404);
+        res.end(JSON.stringify({ error: 'Artifact not found' }));
+        return;
+      }
+      if (url.searchParams.get('download') === '1') {
+        const filename = artifactFilename(artifact.title, artifact.contentType, artifact.sha256);
+        res.writeHead(200, {
+          'Content-Type': `${artifact.contentType}; charset=utf-8`,
+          'Content-Disposition': `attachment; filename="${filename}"`,
+          'ETag': `"${artifact.sha256}"`,
+        });
+        res.end(artifact.content);
+        return;
+      }
+      const hasSlice = url.searchParams.has('offset') || url.searchParams.has('limit');
+      const sliced = hasSlice
+        ? sliceArtifactContent(
+            artifact.content,
+            url.searchParams.has('offset') ? Number(url.searchParams.get('offset')) : undefined,
+            url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined,
+          )
+        : null;
+      const bodyText = sliced ? sliced.chunk : artifact.content;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        url: `router://artifact/${artifact.handle}/${artifact.sha256}`,
+        id: artifact.id,
+        sha256: artifact.sha256,
+        handle: artifact.handle,
+        title: artifact.title,
+        contentType: artifact.contentType,
+        bytes: artifact.bytes,
+        to: artifact.to,
+        timestamp: artifact.timestamp,
+        ...(artifact.updatedAt ? { updatedAt: artifact.updatedAt } : {}),
+        content: bodyText,
+        ...(!sliced && artifact.contentType === 'text/markdown' ? { contentHtml: entryHtml(artifact.content) } : {}),
+        ...(sliced ? { offset: sliced.offset, nextOffset: sliced.nextOffset, totalChars: sliced.totalChars, truncated: sliced.truncated } : {}),
+      }));
+      return;
+    }
+
     // ─────────────────────────────────────────────────────────────
     // GET /api/entry/:id - Get single entry by ID (for permalinks)
     // ─────────────────────────────────────────────────────────────
