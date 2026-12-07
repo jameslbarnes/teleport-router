@@ -143,6 +143,14 @@ An owner can export everything with only their key file, without Router, using `
 - **Adding a recipient later:** someone who can already open the envelope can wrap the content key for one more public key, without re-uploading the data. This is the slot for an attested enclave. Nothing uses it yet.
 - **Checks:** every deposit is read back from the network, decrypted with the owner key and compared before it counts as stored.
 
+### When storage is full
+
+TinyCloud gives each account one storage budget, shared by all of its spaces; the free plan has a fixed limit, shown at https://account.tinycloud.xyz/storage. Everything above counts against it. A person's notes to groups are saved in their own space like their other notes, so each member's notes count against that member's budget, not the group's.
+
+When the budget is spent, TinyCloud refuses new writes, and reads keep working. A note that cannot be saved stays waiting and Router tries again each minute, so it publishes once there is room. Router tells the person: the reply to `router_write_entry`, the posting rules an agent reads at the start of a session, and `router_review_staged` say that their storage is full and link to https://account.tinycloud.xyz/storage, where they free up space or change plan. Only the owner is told about their storage.
+
+Router learns that a space is full only when TinyCloud refuses a write, and keeps that in memory for up to an hour after the last refusal. It cannot see how full a space is before then. TinyCloud lets the owner's own session read how much of the budget is used (the `tinycloud.space/info` permission), but in a test on December 7, 2026 it refused that read through a grant to Router, so a warning at three quarters full is not on yet. `server/scripts/tinycloud-storage-status-e2e.mjs` repeats that test with throwaway accounts.
+
 ## Notes, labels and read-likes
 
 ### Note labels (`repo` and `tags`)

@@ -12,6 +12,7 @@
  */
 import type { Channel, JournalEntry, Storage } from './storage.js';
 import { createHash } from 'node:crypto';
+import { storageRefusal, storageWatch, type StorageWatch } from './tinycloud-storage.js';
 
 export interface ConditionalPut { ifMatch?: string; ifNoneMatch?: '*' }
 export interface VersionedValue { value: string; etag: string }
@@ -80,8 +81,10 @@ export class MemoryGroupStore {
  * `{ ok, data }` or `{ ok: false, error }` rather than throwing, and keys are
  * relative to the delegated path.
  */
-type SdkResult<T> = { ok: true; data: T } | { ok: false; error?: { code?: string; message?: string } };
+type SdkResult<T> = { ok: true; data: T } | { ok: false; error?: { code?: string; message?: string; meta?: Record<string, unknown> } };
 export interface DelegatedKv {
+  /** The owner's space this grant is for (the SDK's DelegatedAccess has it). */
+  spaceId?: string;
   kv: {
     put(key: string, value: unknown, options?: ConditionalPut): Promise<SdkResult<unknown>>;
     get(key: string, options?: { source: 'network' }): Promise<SdkResult<unknown>>;
@@ -95,16 +98,20 @@ export function isRevokedGrant(message: string | undefined, code?: string): bool
   return /revoked|expired/i.test(message ?? '') || /DELEGATION_\w*REVOKED/.test(code ?? '');
 }
 
-function unwrap<T>(result: SdkResult<T>, what: string): T {
+function unwrap<T>(result: SdkResult<T>, what: string, storage?: { space?: string; watch: StorageWatch }): T {
   if (result.ok) return result.data;
   const { code, message } = result.error ?? {};
   if (isRevokedGrant(message, code)) throw new GroupStoreRevokedError();
+  // The owner's storage is full: say so in plain words, and remember it for the owner's next visit.
+  const refusal = storageRefusal(result.error, storage?.space);
+  if (refusal) { storage?.watch.refused(refusal); throw refusal; }
   if (/precondition|if.?match|412|KV_CONFLICT/i.test(`${code} ${message}`)) throw new GroupStoreConflictError();
   throw new Error(`TinyCloud ${what} failed: ${code ?? 'error'} ${message ?? ''}`.trim());
 }
 
 /** Adapt delegated TinyCloud access (one group's grant) to a GroupStore. */
-export function groupStoreFromAccess(access: DelegatedKv, grantPath = ''): GroupStore {
+export function groupStoreFromAccess(access: DelegatedKv, grantPath = '', watch: StorageWatch = storageWatch): GroupStore {
+  const storage = { space: access.spaceId, watch };
   async function read(key: string) {
     const result = await access.kv.get(key, { source: 'network' });
     if (!result.ok && /not.?found|404/i.test(`${result.error?.code} ${result.error?.message}`)) return null;
@@ -116,7 +123,8 @@ export function groupStoreFromAccess(access: DelegatedKv, grantPath = ''): Group
   }
   return {
     async put(key, value, condition) {
-      unwrap(await access.kv.put(key, value, condition), 'put');
+      unwrap(await access.kv.put(key, value, condition), 'put', storage);
+      watch.wrote(access.spaceId);
     },
     async get(key) {
       return (await read(key))?.value ?? null;
