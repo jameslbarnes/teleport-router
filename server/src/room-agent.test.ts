@@ -220,6 +220,36 @@ describe('Router answers where it is asked', () => {
     expect(content).toBe('It says so.');
   });
 
+  it('drops the answer if a note it read is deleted while the agent works', async () => {
+    let sourceId = '';
+    const { storage, note, agent } = await setup({
+      respond: async (params) => {
+        if (params.messages.length === 1) return toolUse('router_search', {});
+        await storage.deleteEntry(sourceId);
+        return text(`It says so [note:${sourceId}].`);
+      },
+    });
+    sourceId = (await note('bob', 'The storage decision', { to: ['#lab'] })).id;
+    expect(await agent.answer((await note('alice', '@router storage?', { to: ['#lab'] })).id))
+      .toEqual({ status: 'skipped', reason: 'a cited note was deleted or hidden' });
+    expect(storage.getAllPendingEntries()).toEqual([]);
+  });
+
+  it('does not answer an AI-only question, which people in the room cannot read', async () => {
+    const { note, agent, createMessage } = await setup({ publicOn: true, reviewPublic: async () => 'ok' });
+    expect(await agent.answer((await note('alice', '@router q', { to: ['#lab'], aiOnly: true })).id)).toEqual({ status: 'skipped', reason: 'AI-only note' });
+    expect(await agent.answer((await note('alice', '@router q', { aiOnly: true })).id)).toEqual({ status: 'skipped', reason: 'AI-only note' });
+    expect(createMessage).not.toHaveBeenCalled();
+  });
+
+  it('answers once when the same note arrives twice at the same time', async () => {
+    const { note, agent, createMessage } = await setup();
+    const question = await note('alice', '@router once', { to: ['#lab'] });
+    const results = await Promise.all([agent.answer(question.id), agent.answer(question.id)]);
+    expect(results.map(r => r.status).sort()).toEqual(['answered', 'skipped']);
+    expect(createMessage).toHaveBeenCalledTimes(1);
+  });
+
   it('answers each note once, keeps to its hourly limit, and never mentions itself', async () => {
     const { storage, note, agent, createMessage } = await setup({ roomHourlyLimit: 1, respond: async () => text('Ask @router again later.') });
     const first = await note('alice', '@router one', { to: ['#lab'] });

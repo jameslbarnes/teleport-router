@@ -3592,8 +3592,9 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
         };
       }
 
-      // Try to find as an entry first
-      const rawEntry = await storage.getEntry(entryId);
+      // Try to find as an entry first. In a room session a storage error reads as "not found": its
+      // text could name another group, and it would tell a hidden note from a missing one.
+      const rawEntry = room ? await storage.getEntry(entryId).catch(() => null) : await storage.getEntry(entryId);
       if (rawEntry) {
         const entry = normalizeEntry(rawEntry);
         // Check access control

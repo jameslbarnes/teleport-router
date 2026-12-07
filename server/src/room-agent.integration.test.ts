@@ -103,6 +103,13 @@ describe('Router answers in a room with room-limited tools', () => {
     expect(answer).not.toContain(`@${bot.handle}`);
   }, 30000);
 
+  it('cannot read a note in a group the agent belongs to, even by its ID', async () => {
+    const question = await write(asker, `@${bot.handle} read ${ids.botGroup}`, [`#${group}`]);
+    const answer = await answerTo(question);
+    expect(answer).toContain(`Entry not found: ${ids.botGroup}`);
+    expect(answer).not.toContain(texts.botGroup);
+  }, 30000);
+
   it('refuses to search another group, even one the agent belongs to', async () => {
     const question = await write(asker, `@${bot.handle} search #${botGroup}`, [`#${group}`]);
     const answer = await answerTo(question);

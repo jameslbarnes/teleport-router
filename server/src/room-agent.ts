@@ -14,6 +14,7 @@
 
 import type Anthropic from '@anthropic-ai/sdk';
 import type { Channel, JournalEntry, User } from './storage.js';
+import { isEntryAiOnly, normalizeEntry } from './delivery.js';
 import { defuseSelfMention, mentionsHandle, roomCanRead, roomLabel, roomOf, type Room } from './room.js';
 
 export interface RoomAgentStorage {
@@ -94,6 +95,7 @@ export function createRoomAgent(options: RoomAgentOptions) {
   const log = options.log || ((m: string) => console.log(m));
   const maxToolCalls = options.maxToolCalls ?? 10;
   const handled = new Set<string>();
+  const inFlight = new Set<string>();
   const windows = new Map<string, number[]>();
 
   /** Takes one use from a rolling hourly window, counted before any model call. */
@@ -151,19 +153,20 @@ export function createRoomAgent(options: RoomAgentOptions) {
 
     const messages: Anthropic.MessageParam[] = [{ role: 'user', content: user }];
     let calls = 0;
+    let seen = '';
     for (let turn = 0; turn <= maxToolCalls + 1; turn++) {
       const finalTurn = calls >= maxToolCalls || turn === maxToolCalls + 1;
       const response = await options.createMessage({
         model: options.model, max_tokens: 16000, system, tools, messages,
         ...(finalTurn ? { tool_choice: { type: 'none' } as unknown as Anthropic.ToolChoice } : {}),
       });
-      if ((response.stop_reason as string) === 'refusal') return { text: '', calls, refused: true };
+      if ((response.stop_reason as string) === 'refusal') return { text: '', calls, refused: true, seen };
       // Pass the whole reply back unchanged, thinking included.
       messages.push({ role: 'assistant', content: response.content as unknown as Anthropic.ContentBlockParam[] });
       const uses = response.content.filter((b): b is Anthropic.ToolUseBlock => b.type === 'tool_use');
       if (response.stop_reason !== 'tool_use' || uses.length === 0) {
         const text = response.content.filter((b): b is Anthropic.TextBlock => b.type === 'text').map(b => b.text).join('\n').trim();
-        return { text, calls, refused: false };
+        return { text, calls, refused: false, seen };
       }
       const results: Anthropic.ToolResultBlockParam[] = [];
       for (const use of uses) {
@@ -175,19 +178,31 @@ export function createRoomAgent(options: RoomAgentOptions) {
         const result = await session.callTool(use.name, (use.input || {}) as Record<string, unknown>)
           .catch(err => ({ text: `The tool failed: ${err instanceof Error ? err.message : err}`, isError: true }));
         const text = result.text.length > MAX_TOOL_TEXT ? `${result.text.slice(0, MAX_TOOL_TEXT)}\n[cut]` : result.text;
+        seen += `\n${text}`;
         results.push({ type: 'tool_result', tool_use_id: use.id, content: text, ...(result.isError ? { is_error: true } : {}) });
       }
       messages.push({ role: 'user', content: results });
     }
-    return { text: '', calls, refused: false };
+    return { text: '', calls, refused: false, seen };
   }
 
   async function answer(entryId: string): Promise<RoomAnswerResult> {
-    if (handled.has(entryId)) return { status: 'skipped', reason: 'already handled' };
+    if (handled.has(entryId) || inFlight.has(entryId)) return { status: 'skipped', reason: 'already handled' };
+    inFlight.add(entryId);
+    try {
+      return await answerOnce(entryId);
+    } finally {
+      inFlight.delete(entryId);
+    }
+  }
+
+  async function answerOnce(entryId: string): Promise<RoomAnswerResult> {
     const entry = await storage.getEntry(entryId);
     if (!entry || storage.isPending(entryId)) return { status: 'skipped', reason: 'not published' };
     if (entry.handle === agentHandle) return { status: 'skipped', reason: 'Router wrote it' };
     if (!mentionsHandle(entry.content, agentHandle)) return { status: 'skipped', reason: 'no mention' };
+    // People in the room cannot read an AI-only note, so an answer could repeat what they cannot see.
+    if (isEntryAiOnly(normalizeEntry(entry))) return { status: 'skipped', reason: 'AI-only note' };
     const room = roomOf(entry);
     if (!room) return { status: 'skipped', reason: 'not written in a single room' };
     if (room.kind === 'group' && !options.groups.has(room.groupId)) return { status: 'skipped', reason: 'group not switched on' };
@@ -205,7 +220,7 @@ export function createRoomAgent(options: RoomAgentOptions) {
 
     const question = defuseSelfMention(entry.content, agentHandle).trim();
     const thread = await threadFor(entry, room);
-    let run: { text: string; calls: number; refused: boolean };
+    let run: { text: string; calls: number; refused: boolean; seen: string };
     const session = await options.openRoom(room);
     try {
       run = await runAgent(session, room, entry, question, thread);
@@ -229,6 +244,8 @@ export function createRoomAgent(options: RoomAgentOptions) {
     for (const id of citedIds(text)) {
       const note = await storage.getEntry(id);
       if (note && roomCanRead(note, room, nid => storage.isPending(nid))) sources.push(note);
+      // A note the agent really read that has since been deleted or hidden: what it wrote may rest on it.
+      else if (run.seen.includes(id)) return { status: 'skipped', reason: 'a cited note was deleted or hidden' };
     }
     text = text.replace(/\s?\[note:([A-Za-z0-9_-]{1,64})\]/g, (_m, id: string) => {
       const n = sources.findIndex(s => s.id === id);
