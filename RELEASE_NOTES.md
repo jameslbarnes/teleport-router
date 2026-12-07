@@ -5,6 +5,7 @@
 A note can now carry a PDF of up to 10 MB as a private artifact. Plugin 0.6.20 adds `scripts/router-attach.mjs`, which sends the file from your computer straight to Router with your Router key, so it never passes through your agent's conversation, and prints the reference to cite in a note's sources. The PDF is encrypted in your own storage under the same rules as text artifacts: only you, and the invite-only groups or people you name, can read it.
 
 - Router never opens a PDF on its pages. Readers download it, from the note's page or with the script's `--download`, and open it in their own PDF reader.
+- On the first day, the proxy in front of Router refused any request over 1 MB, so PDFs over 1 MB failed with "413 Request Entity Too Large". It now lets up to 13 MB through, and Router's own limit for each kind of request applies.
 - Router does not look inside a PDF, so check the file before you attach it; the plugin checks only its title and readers against your privacy settings. A PDF takes about 1.8 times its size in your storage. Details are under Private text artifacts and PDFs in [/docs](/docs).
 
 # Private Text Artifacts (December 2026)

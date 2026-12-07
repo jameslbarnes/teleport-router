@@ -11372,7 +11372,9 @@ Keep the energy up. Follow their curiosity. This is the beginning of something.`
 // HELPERS
 // ═══════════════════════════════════════════════════════════════
 
-function readBody(req: import('http').IncomingMessage, maxBytes = Infinity): Promise<string> {
+/** The request body as text. A route that sets no limit of its own gets 1 MiB, the most the front door let through
+ * to any route before it was raised so attachments and traces could reach their own, larger limits. */
+function readBody(req: import('http').IncomingMessage, maxBytes = 1024 * 1024): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size=0,overflow=false;
