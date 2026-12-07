@@ -42,16 +42,18 @@ export interface RoomAgentOptions {
   createMessage: CreateMessage;
   baseUrl: string;
   agentHandle: string;
-  /** Groups where Router answers, and whether it answers in public notes. */
+  /** Groups where Router answers (or every group), and whether it answers in public notes. */
   groups: ReadonlySet<string>;
+  allGroups?: boolean;
   publicOn: boolean;
   /** The automated review public notes get. Only 'ok' lets a public answer through. */
   reviewPublic?(text: string): Promise<'ok' | 'block' | 'hold' | 'unavailable'>;
   model: string;
   maxToolCalls?: number;
-  /** Answers per room per hour, and per person per hour in public. */
+  /** Answers per room per hour, per person per hour in public, and in all per hour. */
   roomHourlyLimit?: number;
   publicPersonHourlyLimit?: number;
+  totalHourlyLimit?: number;
   now?: () => number;
   log?: (message: string) => void;
 }
@@ -75,10 +77,18 @@ function utcTime(ms: number): string {
   return `${new Date(ms).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 }
 
-/** Parse ROUTER_AGENT_ROOMS: group ids, and "public" for the public notebook. */
-export function parseRooms(raw: string | undefined): { groups: Set<string>; publicOn: boolean } {
+/**
+ * Parse ROUTER_AGENT_ROOMS: group ids, "*" for every group, and "public" for the public notebook.
+ * "*" is never a group id. "public" always means the public notebook; a group named public is
+ * covered only by "*".
+ */
+export function parseRooms(raw: string | undefined): { groups: Set<string>; allGroups: boolean; publicOn: boolean } {
   const names = (raw || '').split(',').map(g => g.trim().replace(/^#/, '').toLowerCase()).filter(Boolean);
-  return { groups: new Set(names.filter(n => n !== 'public')), publicOn: names.includes('public') };
+  return {
+    groups: new Set(names.filter(n => n !== 'public' && n !== '*')),
+    allGroups: names.includes('*'),
+    publicOn: names.includes('public'),
+  };
 }
 
 /** The note IDs the agent cited as [note:ID], in order of first use. */
@@ -98,14 +108,21 @@ export function createRoomAgent(options: RoomAgentOptions) {
   const inFlight = new Set<string>();
   const windows = new Map<string, number[]>();
 
-  /** Takes one use from a rolling hourly window, counted before any model call. */
-  function take(key: string, limit: number): boolean {
+  /**
+   * Takes one use from each rolling hourly window, counted before any model call. Returns the first
+   * window that is full, taking nothing, or null when every window had room.
+   */
+  function take(limits: [key: string, limit: number][]): string | null {
     const cutoff = now() - 60 * 60 * 1000;
-    const recent = (windows.get(key) || []).filter(t => t > cutoff);
-    windows.set(key, recent);
-    if (recent.length >= limit) return false;
-    recent.push(now());
-    return true;
+    const recent = limits.map(([key]) => {
+      const list = (windows.get(key) || []).filter(t => t > cutoff);
+      windows.set(key, list);
+      return list;
+    });
+    const full = limits.findIndex(([, limit], i) => recent[i].length >= limit);
+    if (full >= 0) return limits[full][0];
+    for (const list of recent) list.push(now());
+    return null;
   }
 
   function remember(id: string): void {
@@ -205,17 +222,21 @@ export function createRoomAgent(options: RoomAgentOptions) {
     if (isEntryAiOnly(normalizeEntry(entry))) return { status: 'skipped', reason: 'AI-only note' };
     const room = roomOf(entry);
     if (!room) return { status: 'skipped', reason: 'not written in a single room' };
-    if (room.kind === 'group' && !options.groups.has(room.groupId)) return { status: 'skipped', reason: 'group not switched on' };
+    if (room.kind === 'group' && !options.allGroups && !options.groups.has(room.groupId)) return { status: 'skipped', reason: 'group not switched on' };
     if (room.kind === 'public' && !options.publicOn) return { status: 'skipped', reason: 'public answers not switched on' };
     if (!entry.handle) return { status: 'skipped', reason: 'author has no handle' };
     if (room.kind === 'group' && !await isMember(room.groupId, entry.handle)) return { status: 'skipped', reason: 'author is not a member' };
     // Post only as an account the operator holds; an unclaimed handle could later be taken by anyone.
     const agentUser = await storage.getUser(agentHandle);
     if (!agentUser) return { status: 'skipped', reason: `no @${agentHandle} account` };
-    if (room.kind === 'public' && !take(`person:${entry.handle}`, options.publicPersonHourlyLimit ?? 5)) {
-      return { status: 'skipped', reason: 'hourly limit reached for this person' };
+    const full = take([
+      ['all', options.totalHourlyLimit ?? 60],
+      [`room:${roomLabel(room)}`, options.roomHourlyLimit ?? 20],
+      ...(room.kind === 'public' ? [[`person:${entry.handle}`, options.publicPersonHourlyLimit ?? 5] as [string, number]] : []),
+    ]);
+    if (full) {
+      return { status: 'skipped', reason: full === 'all' ? 'overall hourly limit reached' : full.startsWith('person:') ? 'hourly limit reached for this person' : 'hourly limit reached' };
     }
-    if (!take(`room:${roomLabel(room)}`, options.roomHourlyLimit ?? 20)) return { status: 'skipped', reason: 'hourly limit reached' };
     remember(entryId);
 
     const question = defuseSelfMention(entry.content, agentHandle).trim();

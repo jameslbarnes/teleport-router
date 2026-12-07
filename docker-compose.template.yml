@@ -21,8 +21,8 @@ services:
       - GIT_SHA=${GIT_SHA}
       - IMAGE_DIGEST=${IMAGE_DIGEST}
       - MODERATOR_HANDLES=router,router_agent,james,socrates1024
-      # Where people can ask @router in a note: groups, and "public" for public notes (DOCS.md: Asking Router).
-      - ROUTER_AGENT_ROOMS=router-working-group
+      # Where people can ask @router in a note: group ids or "*" for every group, and "public" for public notes (DOCS.md: Asking Router).
+      - ROUTER_AGENT_ROOMS=*
       # Names only — values injected via encrypted --env-file at deploy time
       - BASE_URL
       - FIREBASE_SERVICE_ACCOUNT_BASE64

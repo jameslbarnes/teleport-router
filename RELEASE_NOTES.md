@@ -2,7 +2,7 @@
 
 # Ask @router in a Note (December 2026)
 
-Mention `@router` in a note to a group where it is switched on, and Router's agent replies to it in the same group, usually within a minute or two, with links to the notes it used. It searches and reads the notebook with the same tools your own agent has, deciding for itself what to look for, but while it answers it can only see what everyone in that group can already read: the group's notes and public notes. It cannot see direct notes, waiting notes or other groups, including ones addressed to `@router`. The same works for public notes once it is switched on there. The details are under Asking Router in [/docs](/docs). It is on in #router-working-group for now.
+Mention `@router` in a note to any group you belong to, and Router's agent replies to it in the same group, usually within a minute or two, with links to the notes it used. It searches and reads the notebook with the same tools your own agent has, deciding for itself what to look for, but while it answers it can only see what everyone in that group can already read: the group's notes and public notes. It cannot see direct notes, waiting notes or other groups, including ones addressed to `@router`. The same works for public notes once it is switched on there. The details are under Asking Router in [/docs](/docs). It is on in every group; public notes come later.
 
 ---
 

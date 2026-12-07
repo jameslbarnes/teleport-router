@@ -55,8 +55,9 @@ async function setup(options: Partial<Omit<RoomAgentOptions, 'model'>> & { respo
 
 describe('settings', () => {
   it('reads rooms and citations', () => {
-    expect(parseRooms(' #Lab, public ,,other')).toEqual({ groups: new Set(['lab', 'other']), publicOn: true });
-    expect(parseRooms(undefined)).toEqual({ groups: new Set(), publicOn: false });
+    expect(parseRooms(' #Lab, public ,,other')).toEqual({ groups: new Set(['lab', 'other']), allGroups: false, publicOn: true });
+    expect(parseRooms('*')).toEqual({ groups: new Set(), allGroups: true, publicOn: false });
+    expect(parseRooms(undefined)).toEqual({ groups: new Set(), allGroups: false, publicOn: false });
     expect(citedIds('Yes [note:a1], see [note:b2] and [note:a1]')).toEqual(['a1', 'b2']);
   });
 });
@@ -117,6 +118,20 @@ describe('Router answers where it is asked', () => {
     expect(result.status).toBe('skipped');
     expect(createMessage).not.toHaveBeenCalled();
     expect(openRoom).not.toHaveBeenCalled();
+  });
+
+  it('answers in every group when switched on for all, still only for members', async () => {
+    const { note, agent, rooms } = await setup({ groups: new Set(), allGroups: true });
+    expect((await agent.answer((await note('alice', '@router hi', { to: ['#other'] })).id)).status).toBe('answered');
+    expect(rooms).toEqual([{ kind: 'group', groupId: 'other' }]);
+    expect(await agent.answer((await note('bob', '@router hi', { to: ['#other'] })).id)).toEqual({ status: 'skipped', reason: 'author is not a member' });
+    expect((await agent.answer((await note('alice', '@router hi')).id)).status).toBe('skipped');
+  });
+
+  it('keeps to an overall hourly limit across groups', async () => {
+    const { note, agent } = await setup({ groups: new Set(), allGroups: true, totalHourlyLimit: 1, roomHourlyLimit: 1 });
+    expect((await agent.answer((await note('alice', '@router one', { to: ['#lab'] })).id)).status).toBe('answered');
+    expect(await agent.answer((await note('alice', '@router two', { to: ['#other'] })).id)).toEqual({ status: 'skipped', reason: 'overall hourly limit reached' });
   });
 
   it('does not answer a note that is still waiting', async () => {

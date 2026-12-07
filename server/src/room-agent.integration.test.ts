@@ -66,7 +66,7 @@ describe('Router answers in a room with room-limited tools', () => {
       env: {
         ...process.env, PORT: String(port), BASE_URL: base, NODE_ENV: 'test', STAGED_STORAGE: '', TINYCLOUD_GROUPS: 'memory', TINYCLOUD_AUTHORS: '',
         MODERATOR_URL: '', TELEGRAM_BOT_TOKEN: '', MATRIX_HOMESERVER_URL: '', MATRIX_SERVER_URL: '', ANTHROPIC_API_KEY: '',
-        ROUTER_AGENT_ROOMS: group, ROUTER_AGENT_HANDLE: bot.handle, ROUTER_AGENT_SCRIPTED: '1',
+        ROUTER_AGENT_ROOMS: '*', ROUTER_AGENT_HANDLE: bot.handle, ROUTER_AGENT_SCRIPTED: '1',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });

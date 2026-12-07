@@ -10491,11 +10491,11 @@ server.listen(Number(PORT), process.env.LISTEN_HOST || undefined, async () => {
   console.log('[Router] Hook system initialized');
 
   // ── Router answers @router where it is asked (room-agent.ts) ──
-  // ROUTER_AGENT_ROOMS lists the groups, and "public", where Router answers. Each answer runs Router's
+  // ROUTER_AGENT_ROOMS lists the groups ("*" for every group), and "public", where Router answers. Each answer runs Router's
   // agent with the ordinary reading tools in a room session: they return only what the room can read.
   const agentRooms = parseRooms(process.env.ROUTER_AGENT_ROOMS);
   const scripted = process.env.ROUTER_AGENT_SCRIPTED === '1' && process.env.NODE_ENV !== 'production';
-  if ((agentRooms.groups.size || agentRooms.publicOn) && (anthropic || scripted) && storage instanceof StagedStorage) {
+  if ((agentRooms.groups.size || agentRooms.allGroups || agentRooms.publicOn) && (anthropic || scripted) && storage instanceof StagedStorage) {
     const agentHandle = (process.env.ROUTER_AGENT_HANDLE || 'router').replace(/^@/, '').toLowerCase();
     const model = process.env.ROUTER_AGENT_MODEL || ROUTER_AGENT_ROOMS_DEFAULT_MODEL;
     const client = anthropic;
@@ -10507,6 +10507,7 @@ server.listen(Number(PORT), process.env.LISTEN_HOST || undefined, async () => {
       baseUrl: BASE_URL,
       agentHandle,
       groups: agentRooms.groups,
+      allGroups: agentRooms.allGroups,
       publicOn: agentRooms.publicOn,
       model,
       createMessage,
@@ -10554,7 +10555,7 @@ server.listen(Number(PORT), process.env.LISTEN_HOST || undefined, async () => {
         if (typeof id === 'string') await roomAgent.answer(id);
       },
     });
-    console.log(`[Router] Answering @${agentHandle} in ${agentRooms.groups.size} group(s)${agentRooms.publicOn ? ' and public notes' : ''}${scripted ? ' (scripted model)' : ''}`);
+    console.log(`[Router] Answering @${agentHandle} in ${agentRooms.allGroups ? 'every group' : `${agentRooms.groups.size} group(s)`}${agentRooms.publicOn ? ' and public notes' : ''}${scripted ? ' (scripted model)' : ''}`);
   }
 
   // ── Matrix Platform ──────────────────────────────────────
