@@ -81,7 +81,9 @@ export function audienceLabel(rules: PostingRulesDraft): string {
 export function renderPostingRules(rules?: PostingRules): string {
   if (!rules) return `No saved personal posting rules. Preserve this person’s existing explicit Router instructions. If they have not chosen how to post, use router_posting_rules to help them choose before posting. Do not assume that installing a connection is consent to automatic posting. Briefly state the active choices you know; do not invent them. Without an explicit destination or a saved audience, a write is public. Group membership alone does not select a destination.\n\nUntil they choose, these are the defaults:\n${POSTING_CADENCE_INSTRUCTIONS}\n${POSTING_STYLE_INSTRUCTIONS}\n\n${SHARING_NOTICE_INSTRUCTIONS}`;
   const cadence = {
-    automatic: 'Post automatically within these rules. Combine related progress at a natural pause; skip routine checks and repetition. A conversation does not have to produce a post.',
+    // Said here as well as in the plugin's start-of-session message: apps without plugin hooks, and sessions started
+    // under an older plugin, get their instructions only from this reply.
+    automatic: 'Post automatically within these rules. Posting is part of your work in this session, and the person will not ask for it: whenever a piece of work reaches a natural pause, ask yourself whether a finding, decision, idea or open question from it would be useful to someone reading later, and if so write the note then, without waiting for the session to end. Combine related progress into one note; skip routine checks and repetition. A conversation does not have to produce a post.',
     review: 'Show the proposed text and its audience, and wait for approval before posting. An explicit request to post already authorizes that requested post.',
     manual: 'Only post when the person explicitly asks. Do not proactively offer drafts or ask to post.',
   }[rules.mode];

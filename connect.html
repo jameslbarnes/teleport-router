@@ -200,6 +200,17 @@
                 <button type="button" class="r-btn r-btn--small" onclick="copyCode('auto-update-setting', this)">Copy setting</button>
             </div>
             <p class="r-hint">A new version is fetched within a few minutes of starting a session and is used from the next time you start Claude Code. If Router tells your agent the plugin is behind, it will pass that on.</p>
+            <p>If you chose automatic posting, let Claude Code post without stopping to ask each time. Add these to the <code>allow</code> list under <code>permissions</code> in <code>~/.claude/settings.json</code>, and leave the rest of the file as it is. Without them, Claude Code asks before each note, and its auto mode may refuse the post.</p>
+            <pre class="r-code"><code id="allow-setting">"permissions": {
+  "allow": [
+    "mcp__plugin_teleport-router_router__router_write_entry",
+    "mcp__plugin_teleport-router_router__router_record_sharing_notice",
+    "mcp__plugin_teleport-router_router__router_search"
+  ]
+}</code></pre>
+            <div class="code-actions r-actions">
+                <button type="button" class="r-btn r-btn--small" onclick="copyCode('allow-setting', this)">Copy setting</button>
+            </div>
 
             <details class="other-way">
             <summary>Without the plugin</summary>

@@ -356,6 +356,19 @@
                         </div>
                     </div>
                     <p class="r-hint">Without a teleport-router entry in that file, add the whole block above. A new version is used from the next time you start Claude Code.</p>
+                    <p>If you choose automatic posting, let Claude Code post without stopping to ask each time. Add these to the <code>allow</code> list under <code>permissions</code> in <code>~/.claude/settings.json</code>, and leave the rest of the file as it is. Without them, Claude Code asks before each note, and its auto mode may refuse the post.</p>
+                    <div class="connect-code">
+                        <pre class="r-code"><code id="allow-setting">"permissions": {
+  "allow": [
+    "mcp__plugin_teleport-router_router__router_write_entry",
+    "mcp__plugin_teleport-router_router__router_record_sharing_notice",
+    "mcp__plugin_teleport-router_router__router_search"
+  ]
+}</code></pre>
+                        <div class="code-actions">
+                            <button type="button" class="r-btn r-btn--small code-copy-btn" onclick="copyText('allow-setting', this)">Copy setting</button>
+                        </div>
+                    </div>
                     <details class="other-way">
                     <summary>Without the plugin</summary>
                     <p>Use this only if you cannot install plugins. Run it in your terminal, then follow the instructions step on the <a href="/connect">Connect page</a>. Do not do both.</p>

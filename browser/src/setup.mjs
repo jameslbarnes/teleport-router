@@ -229,12 +229,14 @@ async function showRules() {
 async function showConnect() {
   rules = await request('/api/posting-rules');
   if (!rules.rules) throw Error('Save your posting rules before continuing.');
-  screen(4); $('copy-state').textContent = '';
+  screen(4); $('copy-state').textContent = ''; $('allow-copy-state').textContent = '';
+  // Only automatic posting needs the write tool allowed without asking.
+  $('allow-step').hidden = rules.rules.mode !== 'automatic';
   message('Connect your agent, or do it later from the Connect page.');
 }
-async function copy(text, done) {
-  try { await navigator.clipboard.writeText(text); $('copy-state').textContent = done; }
-  catch { $('copy-state').textContent = 'Could not copy. Select the text and copy it yourself.'; }
+async function copy(text, done, state = 'copy-state') {
+  try { await navigator.clipboard.writeText(text); $(state).textContent = done; }
+  catch { $(state).textContent = 'Could not copy. Select the text and copy it yourself.'; }
 }
 async function finish() {
   // After the posting rules page this script has started afresh, so look again for the recovery file kept in this browser.
@@ -352,6 +354,7 @@ $('unlink-discord').onclick = () => act(async () => {
 $('discord-next').onclick = $('skip-discord').onclick = () => act(showRules);
 $('rules-next').onclick = () => act(() => solo() ? showConnect() : finish());
 $('copy-plugin').onclick = () => copy($('plugin-commands').textContent, 'Commands copied.');
+$('copy-allow').onclick = () => copy($('allow-setting').textContent, 'Setting copied.', 'allow-copy-state');
 $('copy-agent-message').onclick = async () => {
   try { await navigator.clipboard.writeText($('agent-message').textContent); $('agent-copy-state').textContent = 'Copied. Paste it into your agent.'; }
   catch { $('agent-copy-state').textContent = 'Could not copy. Select the text and copy it yourself.'; }
