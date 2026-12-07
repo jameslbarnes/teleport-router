@@ -1959,7 +1959,8 @@ export class StagedStorage implements Storage {
     // Every note waits for its sharing notice, whoever it is addressed to: public,
     // a group or one person. Recovered entries keep their prior schedule. Only a
     // message Router itself writes for an action the person just took (an
-    // invitation) passes notice: false.
+    // invitation), or its answer in a group built only from that group's
+    // notes (note-mentions.ts), passes notice: false.
     if (this.noticeBaseUrl && options?.notice !== false) {
       newEntry.sharingNotice = prepareNotice(newEntry, this.noticeBaseUrl, delay);
     }
