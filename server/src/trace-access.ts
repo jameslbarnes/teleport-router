@@ -65,6 +65,8 @@ interface Request {
   /** The set, as made by request_set: its ID, its size then, the requester's message and when it was made.
    *  Sets made by plugin 0.6.11 stored none of these; their ID is derived (requestGroupOf). */
   groupId?: string; setSize?: number; setMessage?: string; setCreated?: number;
+  /** Optional quest this data request serves, and the private group holding that quest. */
+  quest?: string; questGroup?: string;
 }
 type SetFields = { requester: string; owner: string; objective?: string; groupId?: string };
 /** The set a stored request belongs to, or null: the ID stored when the set was made, or for a 0.6.11 record the one derived from its objective. */
@@ -130,6 +132,30 @@ const missing = () => new TraceRequestError('Request or note not found.', 404);
 const NO_KEY = 'This request no longer holds the requester\'s key for the model provider: a request pays for at most one run. Decline it; they can ask again.';
 const identities = (actor: Actor) => [actor.pseudonym, ...(actor.user ? ['@' + actor.user.handle] : [])];
 const validId = (id: unknown): id is string => typeof id === 'string' && /^[\w-]{1,160}$/.test(id);
+const QUEST_SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+function checkedQuestLink(questRaw: unknown, groupRaw: unknown, entryTo?: string[]): { quest?: string; questGroup?: string } {
+  const hasQuest = questRaw !== undefined && questRaw !== null && questRaw !== '';
+  const hasGroup = groupRaw !== undefined && groupRaw !== null && groupRaw !== '';
+  if (!hasQuest) {
+    if (hasGroup) throw new TraceRequestError('quest_group goes only with quest.');
+    return {};
+  }
+  const quest = typeof questRaw === 'string' ? questRaw.trim().toLowerCase() : '';
+  if (quest.length < 3 || quest.length > 64 || !QUEST_SLUG.test(quest)) {
+    throw new TraceRequestError('quest must be 3-64 lowercase letters, digits and hyphens, for example "agent-naming".');
+  }
+  let questGroup: string | undefined;
+  if (hasGroup) {
+    const raw = typeof groupRaw === 'string' ? groupRaw.trim().toLowerCase().replace(/^#/, '') : '';
+    if (raw.length < 2 || raw.length > 64 || !QUEST_SLUG.test(raw)) {
+      throw new TraceRequestError('quest_group must be a group ID, for example "router-working-group".');
+    }
+    questGroup = raw;
+  } else if (entryTo && entryTo.length === 1 && entryTo[0].startsWith('#')) {
+    questGroup = entryTo[0].slice(1).toLowerCase();
+  }
+  return { quest, ...(questGroup ? { questGroup } : {}) };
+}
 function checkedKey(key: unknown, purpose = 'Give the compressed public key of the agent that will read the trace.') {
   if (typeof key !== 'string' || !/^0x(?:02|03)[0-9a-fA-F]{64}$/.test(key)) throw new TraceRequestError(purpose);
   try { return SigningKey.computePublicKey(key, true); } catch { throw new TraceRequestError('Invalid public key.'); }
@@ -269,6 +295,7 @@ export function traceAccess({ store, visible, getUser, host, runner, traceInfo, 
     // A request in a set carries the set's ID, its objective and this post's role, with a hash of the two that both sides can compare.
     const set = r.objective && r.role ? { group_id: requestGroupOf(r)!, objective: r.objective, role: r.role,
       group_text_sha256: groupTextHash(r.objective, r.role), objective_note: GROUP_TEXT_NOTE } : {};
+    const quest = r.quest ? { quest: r.quest, ...(r.questGroup ? { quest_group: r.questGroup } : {}) } : {};
     if (who === 'requester') {
       // The requester sees their own declaration, never the key, and nothing about when or whether the app ran.
       const note = oldToolNote(r, 'requester');
@@ -277,15 +304,15 @@ export function traceAccess({ store, visible, getUser, host, runner, traceInfo, 
       if (viaRouter) {
         let text: string | null = null;
         if (released && custody) try { text = custody.open(released.sealed, released.description, released.sealed.meta.sha256); } catch { text = null; }
-        return { ...base, app, ...set, ...own, answer_via: 'router', state: requesterState(r), ...(released ? { answer_text: text, released_at: released.at } : {}) };
+        return { ...base, app, ...set, ...quest, ...own, answer_via: 'router', state: requesterState(r), ...(released ? { answer_text: text, released_at: released.at } : {}) };
       }
-      return { ...base, app, ...set, ...own, answer_via: 'your-key', answer_public_key: r.publicKey, state: requesterState(r),
+      return { ...base, app, ...set, ...quest, ...own, answer_via: 'your-key', answer_public_key: r.publicKey, state: requesterState(r),
         ...(released ? { answer: released.sealed, sealed_sha256: released.sealed.meta.sha256, run: released.description, released_at: released.at } : {}) };
     }
     // Router writes these lines from the declaration's fixed fields; the owner's own tool writes them again for itself.
     const note = oldToolNote(r, 'owner');
     const model = { declaration: r.model ?? null, lines: describeModelUse(r.model ?? null, r.requesterName), ...(note ? { note } : {}) };
-    return { ...base, app, ...set, model, answer_via: viaRouter ? 'router' : 'requester-key', answer_public_key: r.publicKey, state: r.state,
+    return { ...base, app, ...set, ...quest, model, answer_via: viaRouter ? 'router' : 'requester-key', answer_public_key: r.publicKey, state: r.state,
       ...(r.run ? { run: { run_id: r.run.id, description: r.run.description, public_key: r.run.publicKey, prepared_at: r.run.preparedAt } } : {}),
       ...(r.answer ? { answer: { run_id: r.answer.runId, description: r.answer.description, sealed: r.answer.sealed, signature: r.answer.signature, run_public_key: r.answer.runPublicKey, at: r.answer.at } } : {}),
       ...(r.released ? { released: { run_id: r.released.runId, sealed_sha256: r.released.sealed.meta.sha256, at: r.released.at } } : {}) };
@@ -353,10 +380,11 @@ export function traceAccess({ store, visible, getUser, host, runner, traceInfo, 
   };
   /** A new request's record. It replaces any earlier one for the same post, and with it any key the earlier one held. */
   const newRecord = (p: { id: string; entryId: string; owner: string; actor: Actor; publicKey: string; viaRouter: boolean;
-    app: AppRecord; model: ModelDeclaration | null; apiKey: unknown }): Request => {
+    app: AppRecord; model: ModelDeclaration | null; apiKey: unknown; quest?: string; questGroup?: string }): Request => {
     const revision = randomUUID(), binding = p.model ? keyBinding({ id: p.id, revision, model: p.model }) : null;
     return { id: p.id, revision, entryId: p.entryId, owner: p.owner, requester: p.actor.keyHash, requesterName: identities(p.actor).at(-1)!,
       publicKey: p.publicKey, created: now(), state: 'pending', app: p.app, ...(p.viaRouter ? { answerVia: 'router' as const } : {}),
+      ...(p.quest ? { quest: p.quest } : {}), ...(p.questGroup ? { questGroup: p.questGroup } : {}),
       ...(p.model ? { model: p.model, modelKey: modelKeys!.seal(p.apiKey as string, binding!), modelKeyTag: modelKeys!.tag(p.apiKey as string, binding!) } : {}) };
   };
 
@@ -369,6 +397,7 @@ export function traceAccess({ store, visible, getUser, host, runner, traceInfo, 
     const given = (v: unknown) => v !== undefined && v !== null;
     if (given(input.objective) || given(input.role) || given(input.message))
       throw new TraceRequestError('An objective, roles and a message go with a set of requests, sent all at once with action request_set; a single request carries none of them.');
+    const questLink = checkedQuestLink(input.quest, input.quest_group, entry.to);
     const app = await checkedApp(input.app);
     const model = checkedModel(input.model);
     const apiKey = input.model_key;
@@ -381,11 +410,13 @@ export function traceAccess({ store, visible, getUser, host, runner, traceInfo, 
       // so the requester cannot learn when it ran. A request in a set is never the same as a single one.
       if (current?.app && isOpen(current)) {
         if (current.app.hash === app.hash && current.publicKey === publicKey && sameModel(current.model, model) && sameKey(current, apiKey)
-          && !current.objective && !current.role) return current;
-        throw new TraceRequestError('A request from you for this note is already waiting on its owner. Withdraw it first to send a different app, model declaration, key, objective or role.', 409);
+          && !current.objective && !current.role
+          && (current.quest ?? null) === (questLink.quest ?? null)
+          && (current.questGroup ?? null) === (questLink.questGroup ?? null)) return current;
+        throw new TraceRequestError('A request from you for this note is already waiting on its owner. Withdraw it first to send a different app, model declaration, key, objective, quest or role.', 409);
       }
       fresh = true;
-      return newRecord({ id, entryId: entry.id, owner, actor, publicKey, viaRouter, app, model, apiKey });
+      return newRecord({ id, entryId: entry.id, owner, actor, publicKey, viaRouter, app, model, apiKey, ...questLink });
     });
     if (fresh) try { onRequest?.({ id, owner, entryId: entry.id, requesterName: result.requesterName, purpose: app.purpose }); } catch { /* an alert never blocks the request */ }
     return view(result, 'requester');
@@ -461,6 +492,8 @@ export function traceAccess({ store, visible, getUser, host, runner, traceInfo, 
     const existing = await Promise.all(ids.map(id => store.get(id)));
     const busy = checked.filter((_c, i) => existing[i]?.app && isOpen(existing[i]!)).map(c => c.entryId);
     if (busy.length) throw new TraceRequestError(`You already have open requests for these posts: ${busy.join(', ')}. Withdraw them, or leave them out of the set. Nothing was sent.`, 409);
+    const sharedGroupTo = entries.every(e => e!.to && e!.to.length === 1 && e!.to[0].startsWith('#') && e!.to[0].toLowerCase() === entries[0]!.to![0].toLowerCase()) ? entries[0]!.to : undefined;
+    const questLink = checkedQuestLink(input.quest, input.quest_group, sharedGroupTo);
 
     // Made once: the nonce makes this set's ID its own, so the same objective sent again is another set.
     const groupId = newRequestGroupId(actor.keyHash, owner, objective), created = now();
@@ -469,7 +502,7 @@ export function traceAccess({ store, visible, getUser, host, runner, traceInfo, 
     try {
       records = await store.changeAll(ids, current => checked.map((c, i) => {
         if (current[i]?.app && isOpen(current[i]!)) throw new TraceRequestError(`A request from you for post ${c.entryId} arrived while the set was being saved. Nothing in the set was sent.`, 409);
-        return { ...newRecord({ id: ids[i], entryId: entries[i]!.id, owner, actor, publicKey, viaRouter, app: c.app, model: c.model, apiKey: input.model_key }),
+        return { ...newRecord({ id: ids[i], entryId: entries[i]!.id, owner, actor, publicKey, viaRouter, app: c.app, model: c.model, apiKey: input.model_key, ...questLink }),
           objective, role: c.role, groupId, setSize: checked.length, setMessage: message, setCreated: created };
       }));
     } catch (err) {
@@ -616,6 +649,41 @@ export function traceAccess({ store, visible, getUser, host, runner, traceInfo, 
       await Promise.all(mine.filter(r => r.app && (r.state === 'released' || r.state === 'declined' || r.state === 'withheld') && !r.collected)
         .map(r => store.change(r.id, current => current && current.revision === r.revision && current.state === r.state && !current.collected ?{ ...current, collected: true } : current!).catch(() => {})));
       return { requests: mine.map(r => view(r, 'requester')), groups: groupsOf(mine, requesterState) };
+    }
+    /** Read-only viewer-scoped list of trace requests tagged with a quest (incoming to the owner or sent by the requester).
+     *  Never exposes third-party requests, never marks decisions as collected, and hides `answered` timing from the requester. */
+    if (input.action === 'quest_list') {
+      const incomingRaw = (await Promise.all(identities(actor).map(owner => store.pending(owner)))).flat().filter(r => !!r.quest && !!r.app);
+      const sentRaw = (await store.byRequester(actor.keyHash)).filter(r => !!r.quest && !!r.app);
+      const incoming = (await Promise.all(incomingRaw.map(async r => {
+        const entry = await visible(r.entryId, actor);
+        return entry && isOwner(r, actor, entry) ? { r, entry } : null;
+      }))).filter((x): x is { r: Request; entry: JournalEntry } => x !== null);
+      const sent = (await Promise.all(sentRaw.map(async r => {
+        const entry = await visible(r.entryId, actor);
+        return entry && ownedAsRecorded(r, entry) ? { r, entry } : null;
+      }))).filter((x): x is { r: Request; entry: JournalEntry } => x !== null);
+      const item = (r: Request, entry: JournalEntry, direction: 'incoming' | 'sent') => ({
+        requestId: r.id,
+        entryId: r.entryId,
+        quest: r.quest!,
+        questGroup: r.questGroup ?? (entry.to?.length === 1 && entry.to[0].startsWith('#') ? entry.to[0].slice(1).toLowerCase() : undefined),
+        direction,
+        state: direction === 'incoming' ? r.state : requesterState(r),
+        requester: r.requesterName,
+        owner: r.owner,
+        purpose: r.app!.purpose,
+        ...(r.objective ? { objective: r.objective } : {}),
+        ...(r.role ? { role: r.role } : {}),
+        ...(requestGroupOf(r) ? { groupId: requestGroupOf(r)! } : {}),
+        createdAt: r.created,
+      });
+      return {
+        requests: [
+          ...incoming.map(({ r, entry }) => item(r, entry, 'incoming')),
+          ...sent.map(({ r, entry }) => item(r, entry, 'sent')),
+        ].sort((a, b) => b.createdAt - a.createdAt),
+      };
     }
     if (typeof input.request_id !== 'string' || !/^[a-f0-9]{64}$/.test(input.request_id)) throw missing();
     const r = await store.get(input.request_id);

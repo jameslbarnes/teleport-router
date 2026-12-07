@@ -321,3 +321,67 @@ describe('showing quests to an agent', () => {
     expect(board.results.size).toBe(0);
   });
 });
+
+describe('solo self-checked quests and quest data requests', () => {
+  it('allows an admin to adopt a candidate solo with self_checked: true, with 0 adoption points until reproduced', () => {
+    const entries = [note('james', QUEST)];
+    const candidate = note('james', CANDIDATE);
+    entries.push(candidate);
+
+    // Without self_checked, adoption is still refused before reproduction.
+    expect(questWriteProblem(normalizeBenchmarkNote(adopt(candidate.id))!, 'james', entries, ADMINS))
+      .toMatch(/must reproduce the candidate's starting score/);
+
+    // With self_checked, adoption is allowed for an admin (still refused for non-admins).
+    const soloAdopt = normalizeBenchmarkNote({ ...adopt(candidate.id), self_checked: true })!;
+    expect(questWriteProblem(soloAdopt, 'mia', entries, ADMINS)).toMatch(/Only an admin/);
+    expect(questWriteProblem(soloAdopt, 'james', entries, ADMINS)).toBeUndefined();
+    expect(previewQuestNote(soloAdopt, 'james', entries, ADMINS)).toContain('self-checked: 0 adoption points');
+
+    entries.push(note('james', { ...adopt(candidate.id), self_checked: true }));
+    const [q1] = computeQuests(entries, ADMINS);
+    expect(q1.stage).toBe('climbing');
+    expect(q1.benchmark?.selfChecked).toBe(true);
+    expect(q1.versions[0].selfChecked).toBe(true);
+    expect(q1.events).toEqual([]);
+    expect(q1.people.find(p => p.handle === 'james')?.points).toBe(0);
+
+    // A solo attempt populates selfBest without moving peer-checked best or awarding points.
+    entries.push(note('james', { kind: 'result', scenario: 'first-try-pointing', score: 74, method: 'Solo trial' }));
+    const [q2] = computeQuests(entries, ADMINS);
+    expect(q2.benchmark?.best).toBeUndefined();
+    expect(q2.benchmark?.selfBest).toMatchObject({ score: 74, handle: 'james' });
+    expect(q2.people.find(p => p.handle === 'james')?.points).toBe(0);
+    const rendered = renderQuests([q2], { group: 'lab', quest: 'agent-naming' });
+    expect(rendered).toContain('self-checked, waiting for reproduction');
+    expect(rendered).toContain('self-checked best 74 by @james (unverified, 0 pts)');
+
+    // Once another member later reproduces the candidate, selfChecked clears and adoption points count.
+    entries.push(note('kofi', reproduce(candidate.id, 62)));
+    const [q3] = computeQuests(entries, ADMINS);
+    expect(q3.benchmark?.selfChecked).toBeUndefined();
+    expect(q3.versions[0].selfChecked).toBeUndefined();
+    expect(q3.people.find(p => p.handle === 'james')?.points).toBe(QUEST_POINTS.adoptedCandidate);
+    expect(q3.people.find(p => p.handle === 'kofi')?.points).toBe(QUEST_POINTS.reproduction);
+  });
+
+  it('still blocks self_checked adoption when stands_in_for_judgment lacks agreement', () => {
+    const entries = [note('james', QUEST)];
+    const judge = note('james', { ...CANDIDATE, stands_in_for_judgment: true });
+    entries.push(judge);
+    const soloAdopt = normalizeBenchmarkNote({ ...adopt(judge.id), self_checked: true })!;
+    expect(questWriteProblem(soloAdopt, 'james', entries, ADMINS)).toMatch(/measured agreement/);
+  });
+
+  it('renders viewer-scoped data requests when attached to a quest', () => {
+    const entries = [note('james', QUEST)];
+    const [q] = computeQuests(entries, ADMINS);
+    q.dataRequests = [{
+      requestId: 'abcd1234abcd1234', entryId: 'note-1', direction: 'incoming', state: 'pending',
+      requester: '@mia', owner: '@james', purpose: 'Count first-try pointing mentions', createdAt: 1796443791335,
+    }];
+    const rendered = renderQuests([q], { group: 'lab', quest: 'agent-naming' });
+    expect(rendered).toContain('Your data requests linked to this quest');
+    expect(rendered).toContain('[incoming · pending] from @mia on note note-1');
+  });
+});
