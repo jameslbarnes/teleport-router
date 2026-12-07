@@ -1,0 +1,96 @@
+name: Paseo Client & Desktop CI
+
+on:
+  push:
+    branches: [master, main]
+    tags: ['desktop-v*']
+    paths:
+      - 'paseo/**'
+      - 'adapters/paseo-router-messages/**'
+      - 'adapters/paseo-etherea-feed/**'
+      - '.github/workflows/paseo-desktop.yml'
+  pull_request:
+    branches: [master, main]
+    paths:
+      - 'paseo/**'
+      - 'adapters/paseo-router-messages/**'
+      - 'adapters/paseo-etherea-feed/**'
+      - '.github/workflows/paseo-desktop.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: paseo-desktop-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # CI does not use the CUDA execution provider, and the onnxruntime-node
+  # postinstall download from NuGet is large enough to make npm ci flaky.
+  ONNXRUNTIME_NODE_INSTALL: skip
+  LEFTHOOK: '0'
+
+jobs:
+  typecheck-and-build:
+    name: Typecheck & build Paseo stack
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: paseo
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: paseo/package-lock.json
+
+      - name: Install dependencies
+        run: node scripts/npm-retry.mjs ci
+
+      - name: Build server and CLI stack
+        run: npm run build:server
+
+      - name: Build desktop main process
+        run: npm run build:main --workspace=@getpaseo/desktop
+
+      - name: Typecheck all Paseo workspaces
+        run: npm run typecheck
+
+      - name: Run built-in plugin tests
+        run: npm run test --workspace=@getpaseo/builtin-plugins
+
+  renderer-bundle:
+    name: Export Electron web renderer
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: paseo
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: paseo/package-lock.json
+
+      - name: Install dependencies
+        run: node scripts/npm-retry.mjs ci
+
+      - name: Build app dependencies
+        run: npm run build:app-deps:clean
+
+      - name: Export Electron web renderer
+        working-directory: paseo/packages/app
+        env:
+          PASEO_WEB_PLATFORM: electron
+        run: npx expo export --platform web
+
+      - name: Precompress web assets
+        run: node scripts/precompress-assets.mjs packages/app/dist

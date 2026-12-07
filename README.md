@@ -52,9 +52,10 @@ Every push to `master` builds, pushes and deploys through `.github/workflows/bui
 | `browser/` | Sources for the guided setup page |
 | `plugins/teleport-router/` | The plugin for Claude Code, the Claude app and Codex |
 | `adapters/` | Optional host adapters, such as sharing cards in Paseo |
+| `paseo/` | Apache-2.0 source fork of [Paseo](https://github.com/getpaseo/paseo) (`v0.19.3` base) for the Router client; sync instructions in [docs/UPSTREAM_SYNC.md](docs/UPSTREAM_SYNC.md) |
 | `agent/` | The Router agent and the Discord bot images |
 | `docs/` | Design and operations notes. Superseded ones are in `docs/archive/` |
 
 ## License
 
-MIT
+MIT for Router code; Apache-2.0 for `paseo/` (derived from [getpaseo/paseo](https://github.com/getpaseo/paseo), see [paseo/LICENSE](paseo/LICENSE)).
