@@ -98,12 +98,12 @@ export function isRevokedGrant(message: string | undefined, code?: string): bool
   return /revoked|expired/i.test(message ?? '') || /DELEGATION_\w*REVOKED/.test(code ?? '');
 }
 
-function unwrap<T>(result: SdkResult<T>, what: string, storage?: { space?: string; watch: StorageWatch }): T {
+function unwrap<T>(result: SdkResult<T>, what: string, storage?: { space?: string; key?: string; watch: StorageWatch }): T {
   if (result.ok) return result.data;
   const { code, message } = result.error ?? {};
   if (isRevokedGrant(message, code)) throw new GroupStoreRevokedError();
   // The owner's storage is full: say so in plain words, and remember it for the owner's next visit.
-  const refusal = storageRefusal(result.error, storage?.space);
+  const refusal = storageRefusal(result.error, storage?.space, storage?.key);
   if (refusal) { storage?.watch.refused(refusal); throw refusal; }
   if (/precondition|if.?match|412|KV_CONFLICT/i.test(`${code} ${message}`)) throw new GroupStoreConflictError();
   throw new Error(`TinyCloud ${what} failed: ${code ?? 'error'} ${message ?? ''}`.trim());
@@ -111,7 +111,6 @@ function unwrap<T>(result: SdkResult<T>, what: string, storage?: { space?: strin
 
 /** Adapt delegated TinyCloud access (one group's grant) to a GroupStore. */
 export function groupStoreFromAccess(access: DelegatedKv, grantPath = '', watch: StorageWatch = storageWatch): GroupStore {
-  const storage = { space: access.spaceId, watch };
   async function read(key: string) {
     const result = await access.kv.get(key, { source: 'network' });
     if (!result.ok && /not.?found|404/i.test(`${result.error?.code} ${result.error?.message}`)) return null;
@@ -123,8 +122,8 @@ export function groupStoreFromAccess(access: DelegatedKv, grantPath = '', watch:
   }
   return {
     async put(key, value, condition) {
-      unwrap(await access.kv.put(key, value, condition), 'put', storage);
-      watch.wrote(access.spaceId);
+      unwrap(await access.kv.put(key, value, condition), 'put', { space: access.spaceId, key, watch });
+      watch.wrote(access.spaceId, key);
     },
     async get(key) {
       return (await read(key))?.value ?? null;

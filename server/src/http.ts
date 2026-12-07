@@ -5368,7 +5368,8 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
       });
       // When the person's own notes wait on full storage, say where to make room.
       const heldUp = entries.some(e => isEntryAuthor(e, pseudonym, handle) && storage.publishFailure(e.id) instanceof StorageFullError);
-      const storageNote = heldUp ? storageNoticeFor(await storage.getUserByKeyHash(keyHash)) : null;
+      // The notice is extra: a failed lookup must not cost the person their list of waiting notes.
+      const storageNote = heldUp ? storageNoticeFor(await storage.getUserByKeyHash(keyHash).catch(() => null)) : null;
 
       return {
         content: [{ type: 'text' as const, text: `${entries.length} pending entries:\n\n${lines.join('\n\n---\n\n')}${storageNote ? `\n\nStorage: ${storageNote}` : ''}` }],

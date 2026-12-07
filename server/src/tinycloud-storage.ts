@@ -2,8 +2,8 @@
  * When a person's TinyCloud storage fills up.
  *
  * TinyCloud gives each account one storage budget, shared by all of its spaces
- * (a new free account on the hosted node had 100 MB in a test on Dec 7, 2026;
- * TinyCloud has also described the free plan as 1 GB). Router writes each published note to
+ * (a new free account on the hosted node had 100 MB in a test on Dec 7, 2026).
+ * Router writes each published note to
  * its author's own space, group notes included, so every person's notes count
  * against their own budget. When the budget is spent, TinyCloud refuses writes:
  * 402 when storage is already full, 413 when one write is larger than what is
@@ -44,12 +44,14 @@ export interface StorageUsage {
 export class StorageFullError extends Error {
   /** The TinyCloud space the write was for, when known. */
   readonly space?: string;
-  /** The account's totals when TinyCloud sent them, else the space's. */
+  /** The account's totals, when TinyCloud sent them. */
   readonly usage?: StorageUsage;
   /** True when this one write was larger than what is left (413); false when storage was already full (402). */
   readonly tooLarge: boolean;
+  /** The key that did not fit, for a write that was too large. */
+  readonly key?: string;
 
-  constructor(options: { space?: string; usage?: StorageUsage; tooLarge: boolean }) {
+  constructor(options: { space?: string; usage?: StorageUsage; tooLarge: boolean; key?: string }) {
     super(options.tooLarge
       ? 'TinyCloud storage does not have room for this write.'
       : 'TinyCloud storage is full.');
@@ -57,6 +59,7 @@ export class StorageFullError extends Error {
     this.space = options.space;
     this.usage = options.usage;
     this.tooLarge = options.tooLarge;
+    this.key = options.key;
   }
 }
 
@@ -64,21 +67,16 @@ const isByteCount = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 
 /**
- * The numbers to show from a refusal's details. The SDK puts the space's counts
- * in `usedBytes`/`limitBytes` and the account's in `account`; the account is the
- * budget the owner actually pays for, so it wins when present.
+ * The numbers to show from a refusal's details: the account's totals, which are
+ * the budget the owner pays for. The SDK also sends the one space's share; that
+ * is not what the owner sees on TinyCloud's page, so without account totals no
+ * numbers are shown.
  */
 export function usageFromRefusal(meta: Record<string, unknown> | undefined): StorageUsage | undefined {
-  if (!meta) return undefined;
-  const account = meta.account as Record<string, unknown> | undefined;
-  if (account && isByteCount(account.usedBytes) && isByteCount(account.limitBytes)) {
-    return { usedBytes: account.usedBytes, limitBytes: account.limitBytes,
-      ...(typeof account.plan === 'string' && account.plan ? { plan: account.plan } : {}) };
-  }
-  if (isByteCount(meta.usedBytes) && isByteCount(meta.limitBytes)) {
-    return { usedBytes: meta.usedBytes, limitBytes: meta.limitBytes };
-  }
-  return undefined;
+  const account = meta?.account as Record<string, unknown> | undefined;
+  if (!account || !isByteCount(account.usedBytes) || !isByteCount(account.limitBytes)) return undefined;
+  return { usedBytes: account.usedBytes, limitBytes: account.limitBytes,
+    ...(typeof account.plan === 'string' && account.plan ? { plan: account.plan } : {}) };
 }
 
 /**
@@ -89,9 +87,11 @@ export function usageFromRefusal(meta: Record<string, unknown> | undefined): Sto
 export function storageRefusal(
   error: { code?: string; meta?: Record<string, unknown> } | undefined,
   space?: string,
+  key?: string,
 ): StorageFullError | null {
   if (error?.code !== 'STORAGE_QUOTA_EXCEEDED' && error?.code !== 'STORAGE_LIMIT_REACHED') return null;
-  return new StorageFullError({ space, usage: usageFromRefusal(error.meta), tooLarge: error.code === 'STORAGE_LIMIT_REACHED' });
+  const tooLarge = error.code === 'STORAGE_LIMIT_REACHED';
+  return new StorageFullError({ space, usage: usageFromRefusal(error.meta), tooLarge, ...(tooLarge && key ? { key } : {}) });
 }
 
 /** "820 MB", "1 GB", "1.5 GB": binary units, as storage plans are sold. */
@@ -117,8 +117,12 @@ export type StorageLevel = 'full' | 'low';
 /** What Router knows about one space's storage. */
 export interface SpaceStorage {
   space: string;
-  /** A write was refused and none has succeeded since. */
+  /** A write was refused and none has succeeded since (for a write too large, until that one fits). */
   full: boolean;
+  /** The refusal was for one write larger than what is left, rather than for storage already full. */
+  tooLarge?: boolean;
+  /** That write's key: smaller writes may still fit, so only this one getting through ends it. */
+  stuckKey?: string;
   usage?: StorageUsage;
   /** When Router learned this. */
   at: number;
@@ -140,12 +144,19 @@ export class StorageWatch {
   refused(error: StorageFullError): void {
     if (!error.space) return;
     const known = this.spaces.get(error.space);
-    this.spaces.set(error.space, { space: error.space, full: true, usage: error.usage ?? known?.usage, at: this.now() });
+    this.spaces.set(error.space, { space: error.space, full: true, usage: error.usage ?? known?.usage, at: this.now(),
+      ...(error.tooLarge ? { tooLarge: true, ...(error.key ? { stuckKey: error.key } : {}) } : {}) });
   }
 
-  /** A write to this space succeeded: if it was full, it no longer is, and its old numbers are stale. */
-  wrote(space: string | undefined): void {
-    if (space && this.spaces.get(space)?.full) this.spaces.delete(space);
+  /**
+   * A write to this space succeeded: if it was full, it no longer is, and its old numbers are stale.
+   * After a write that was too large, only that write getting through shows there is room for it.
+   */
+  wrote(space: string | undefined, key?: string): void {
+    const known = space ? this.spaces.get(space) : undefined;
+    if (!space || !known?.full) return;
+    if (known.tooLarge && known.stuckKey !== undefined && known.stuckKey !== key) return;
+    this.spaces.delete(space);
   }
 
   /** TinyCloud reported this space's usage. */
@@ -193,8 +204,13 @@ export class StorageWatch {
 export const storageWatch = new StorageWatch();
 
 /** The line a person's agent passes on about their own storage, in plain words. */
-export function storageLine(level: StorageLevel, usage?: StorageUsage): string {
+export function storageLine(level: StorageLevel, usage?: StorageUsage, tooLarge = false): string {
   const amount = describeUsage(usage);
+  if (level === 'full' && tooLarge) {
+    return `Your TinyCloud storage is nearly full${amount ? ` (${amount} used)` : ''}: a note of yours does not fit in the space left, `
+      + `so it stays waiting and publishes once there is room. Everything already saved can still be read. `
+      + `Free up space or change your plan at ${STORAGE_MANAGE_URL}.`;
+  }
   if (level === 'full') {
     return `Your TinyCloud storage is full${amount ? ` (${amount} used)` : ''}, so Router cannot save your new notes there. `
       + `They stay waiting and publish once there is room. Everything already saved can still be read. `
@@ -212,5 +228,6 @@ export function storageLine(level: StorageLevel, usage?: StorageUsage): string {
 export function storageNotice(watch: StorageWatch, person: string | undefined, space: string | undefined): string | null {
   if (!person || !space) return null;
   const level = watch.shouldTell(space, person);
-  return level ? storageLine(level, watch.get(space)?.usage) : null;
+  const known = watch.get(space);
+  return level ? storageLine(level, known?.usage, level === 'full' && known?.tooLarge === true) : null;
 }

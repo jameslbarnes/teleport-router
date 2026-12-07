@@ -11,17 +11,22 @@ const MB = 1024 ** 2;
 
 describe('storageRefusal', () => {
   it('recognises the SDK codes for a full store and for a write that does not fit', () => {
-    const full = storageRefusal({ code: 'STORAGE_QUOTA_EXCEEDED', meta: { usedBytes: GB, limitBytes: GB } }, 'space-a');
+    const meta = { usedBytes: GB, limitBytes: GB, account: { usedBytes: GB, limitBytes: GB } };
+    const full = storageRefusal({ code: 'STORAGE_QUOTA_EXCEEDED', meta }, 'space-a', 'posts/a');
     expect(full).toBeInstanceOf(StorageFullError);
     expect(full).toMatchObject({ space: 'space-a', tooLarge: false, usage: { usedBytes: GB, limitBytes: GB } });
-    expect(storageRefusal({ code: 'STORAGE_LIMIT_REACHED' })?.tooLarge).toBe(true);
+    // Storage already full holds up every write, so which one hit it does not matter.
+    expect(full?.key).toBeUndefined();
+    const tooLarge = storageRefusal({ code: 'STORAGE_LIMIT_REACHED', meta }, 'space-a', 'posts/big');
+    expect(tooLarge).toMatchObject({ tooLarge: true, key: 'posts/big' });
   });
 
-  it('shows the account budget, which the owner pays for, over the space share', () => {
+  it('shows the account totals, which the owner pays for, and never the one space\'s share on its own', () => {
     expect(usageFromRefusal({ usedBytes: 10, limitBytes: 20, account: { usedBytes: GB, limitBytes: GB, plan: 'free' } }))
       .toEqual({ usedBytes: GB, limitBytes: GB, plan: 'free' });
-    expect(usageFromRefusal({ usedBytes: 10, limitBytes: 20 })).toEqual({ usedBytes: 10, limitBytes: 20 });
-    expect(usageFromRefusal({ usedBytes: -1, limitBytes: 'x' })).toBeUndefined();
+    expect(usageFromRefusal({ usedBytes: 10, limitBytes: 20 })).toBeUndefined();
+    expect(usageFromRefusal({ account: { usedBytes: -1, limitBytes: 'x' } })).toBeUndefined();
+    expect(usageFromRefusal(undefined)).toBeUndefined();
   });
 
   it('ignores every other failure, including a bare 413 from a proxy', () => {
@@ -50,6 +55,14 @@ describe('storage wording', () => {
     expect(storageLine('full')).toContain('Your TinyCloud storage is full, so Router');
     expect(storageLine('low', { usedBytes: 800 * MB, limitBytes: 1000 * MB })).toContain('80% full (800 MB of 1000 MB)');
   });
+
+  it('says when one note is too large for what is left, rather than that storage is full', () => {
+    const line = storageLine('full', { usedBytes: 99 * MB, limitBytes: 100 * MB }, true);
+    expect(line).toContain('Your TinyCloud storage is nearly full (99 MB of 100 MB used)');
+    expect(line).toContain('a note of yours does not fit in the space left');
+    expect(line).not.toContain('storage is full');
+    expect(line).toContain(STORAGE_MANAGE_URL);
+  });
 });
 
 describe('StorageWatch', () => {
@@ -61,10 +74,23 @@ describe('StorageWatch', () => {
     expect(watch.level('s')).toBeNull();
   });
 
-  it('ignores a refusal whose space is unknown', () => {
+  it('after a note too large for what is left, only that note getting through shows there is room', () => {
     const watch = new StorageWatch();
-    watch.refused(new StorageFullError({ tooLarge: false }));
-    expect(watch.level(undefined)).toBeNull();
+    watch.refused(new StorageFullError({ space: 's', tooLarge: true, key: 'posts/big' }));
+    expect(watch.level('s')).toBe('full');
+    // A smaller note fitting says nothing about the large one.
+    watch.wrote('s', 'posts/small');
+    expect(watch.level('s')).toBe('full');
+    watch.wrote('s', 'posts/big');
+    expect(watch.level('s')).toBeNull();
+  });
+
+  it('after storage was already full, any write that gets through shows there is room', () => {
+    const watch = new StorageWatch();
+    watch.refused(new StorageFullError({ space: 's', tooLarge: true, key: 'posts/big' }));
+    watch.refused(new StorageFullError({ space: 's', tooLarge: false }));
+    watch.wrote('s', 'posts/small');
+    expect(watch.level('s')).toBeNull();
   });
 
   it('stops reporting a full space an hour after its last refusal, and each refusal renews it', () => {
@@ -124,6 +150,12 @@ describe('storageNotice', () => {
     expect(storageNotice(watch, 'ann', 'ann-space')).toContain('Your TinyCloud storage is full (1 GB of 1 GB used)');
     expect(storageNotice(watch, 'ann', 'ann-space')).not.toBeNull();
   });
+
+  it('tells the owner when one of their notes does not fit', () => {
+    const watch = new StorageWatch();
+    watch.refused(new StorageFullError({ space: 'ann-space', tooLarge: true, key: 'posts/big' }));
+    expect(storageNotice(watch, 'ann', 'ann-space')).toContain('a note of yours does not fit in the space left');
+  });
 });
 
 describe('a refused write through a TinyCloud grant', () => {
@@ -150,6 +182,30 @@ describe('a refused write through a TinyCloud grant', () => {
     expect(watch.level(SPACE)).toBe('full');
     full = false;
     await store.put('posts/a', '{}');
+    expect(watch.level(SPACE)).toBeNull();
+  });
+
+  it('remembers which note did not fit, and clears it only when that note is saved', async () => {
+    const watch = new StorageWatch();
+    let roomMade = false;
+    const tooLarge = { ok: false as const, error: { code: 'STORAGE_LIMIT_REACHED', message: 'Write exceeds storage limit.' } };
+    const access: DelegatedKv = {
+      spaceId: SPACE,
+      kv: {
+        put: async (key: string) => (key === 'posts/big' && !roomMade ? tooLarge : ok(null)),
+        get: async () => ok({ data: null }),
+        list: async () => ok({ keys: [] }),
+        delete: async () => ok(null),
+      },
+    };
+    const store = groupStoreFromAccess(access, 'router/', watch);
+    const error = await store.put('posts/big', '{}').catch(e => e);
+    expect(error).toMatchObject({ tooLarge: true, key: 'posts/big', space: SPACE });
+    expect(watch.level(SPACE)).toBe('full');
+    await store.put('posts/small', '{}');
+    expect(watch.level(SPACE)).toBe('full');
+    roomMade = true;
+    await store.put('posts/big', '{}');
     expect(watch.level(SPACE)).toBeNull();
   });
 

@@ -86,5 +86,4 @@ if (both) {
 }
 router2.cleanup?.();
 owner.cleanup?.();
-router.cleanup?.();
 process.exit(0);
