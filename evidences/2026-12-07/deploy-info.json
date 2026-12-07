@@ -1,11 +1,11 @@
 {
-  "git_sha": "2bf155a6a795073d347f76dd7a3fa7115a2e6a0f",
-  "git_sha_short": "2bf155a",
-  "image_digest": "sha256:29d1422a16ffc76cc4e4befaf29bc1985e74e61d61a2f68f1f2b186cd0e459de",
-  "agent_image_digest": "sha256:558330c6da8af8d7b66449983898698671c4e055b5d9a733f994c982a89a04f8",
+  "git_sha": "88715c63bff72b8bb58856f6b376f34f6215943c",
+  "git_sha_short": "88715c6",
+  "image_digest": "sha256:a7b043ad235e46a0d1168435cfe5bed3a3b688ea93c92a350fdcb6995d3fa4ac",
+  "agent_image_digest": "sha256:4b77a04d99b27da87eeb6ecb0a5d80193d3c8f77f5c7baff36847fddf8d7bd0f",
   "discord_image_digest": "sha256:d48fd9e08b8642a2775b5726d71ac813bff9438efb274d9aef9c52f051195565",
   "app_id": "db82f581256a3c9244c4d7129a67336990d08cdf",
   "evidence_source": "Phala attestation API",
-  "deployed_at": "2026-12-07T20:26:09Z",
-  "workflow_run": "https://github.com/jameslbarnes/teleport-router/actions/runs/47909407416"
+  "deployed_at": "2026-12-07T20:49:16Z",
+  "workflow_run": "https://github.com/jameslbarnes/teleport-router/actions/runs/47914027558"
 }
