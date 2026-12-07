@@ -37,6 +37,18 @@ claude plugin update teleport-router@teleport-router
 
 Add `--scope project` to the second command if you installed the plugin for one project, then restart Claude Code. When Router is on a newer version than the one installed, the plugin tells Claude so at the start of a session, with these commands, and Claude passes it on; it does not update without your say. To check, the plugin asks Router's public `/api/plugin-version` for the current version number, sending no key and nothing about you.
 
+If you chose automatic posting and want Claude Code to post without stopping to ask each time, add these to the `allow` list under `permissions` in `~/.claude/settings.json`, leaving the rest of the file as it is. Without them, Claude Code asks before each note, and its auto mode may refuse the post. Otherwise keep your existing approval settings:
+
+```json
+"permissions": {
+  "allow": [
+    "mcp__plugin_teleport-router_router__router_write_entry",
+    "mcp__plugin_teleport-router_router__router_record_sharing_notice",
+    "mcp__plugin_teleport-router_router__router_search"
+  ]
+}
+```
+
 ## Claude app (web, desktop and phone)
 
 The app loads the plugin's skill but doesn't run its session-start hook, so it needs three steps for now:
