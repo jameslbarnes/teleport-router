@@ -76,6 +76,57 @@
             font-size: var(--t-xs);
         }
 
+        .entry-sources,
+        .entry-checks,
+        .entry-check-banner {
+            margin-top: var(--s-4);
+            padding-top: var(--s-3);
+            border-top: 1px solid var(--border);
+            font-family: var(--font-ui);
+            font-size: var(--t-sm);
+            overflow-wrap: anywhere;
+        }
+
+        .entry-sources-list,
+        .entry-checks-list {
+            list-style: none;
+            margin: var(--s-2) 0 0;
+            padding: 0;
+            display: flex;
+            flex-direction: column;
+            gap: var(--s-2);
+        }
+
+        .entry-source-item,
+        .entry-check-item {
+            display: flex;
+            flex-direction: column;
+            gap: var(--s-1);
+        }
+
+        .entry-source-row,
+        .entry-check-row {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: var(--s-2);
+        }
+
+        .entry-source-quote {
+            margin: 0;
+            padding-left: var(--s-3);
+            border-left: 2px solid var(--border-strong);
+            color: var(--fg-muted);
+            font-family: var(--font-read);
+            font-size: var(--t-sm);
+        }
+
+        .entry-source-ref {
+            font-family: var(--font-mono);
+            font-size: var(--t-xs);
+            color: var(--fg-muted);
+        }
+
         .entry-permalink {
             margin-top: var(--s-4);
             padding-top: var(--s-3);
@@ -413,6 +464,9 @@
                         <span>${escapeHtml(formatDate(entry.timestamp))}</span>
                     </div>
                     <div class="entry-content">${entry.contentHtml ?? escapeHtml(entry.content)}</div>
+                    <section id="entry-check-banner" class="entry-check-banner" aria-label="Peer check details" hidden></section>
+                    <section id="entry-sources" class="entry-sources" aria-label="Sources" hidden></section>
+                    <section id="entry-peer-checks" class="entry-checks" aria-label="Peer checks" hidden></section>
                     ${renderReadLikesLine(entry)}
                     <p id="trace"><a href="/trace-access?entry=${encodeURIComponent(entry.id)}">Private trace</a></p>
                     <ul id="trace-links" class="trace-links" aria-label="Links from the session behind this note" hidden></ul>
@@ -433,6 +487,195 @@
         // put in the page as text and as an href attribute, never as HTML.
         const TRACE_REPO = /^https:\/\/github\.com\/[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100}$/;
         const TRACE_PAPER = /^https:\/\/(?:arxiv\.org\/abs|doi\.org|openreview\.net|aclanthology\.org|www\.biorxiv\.org\/content|www\.medrxiv\.org\/content|www\.semanticscholar\.org\/paper|pubmed\.ncbi\.nlm\.nih\.gov|pmc\.ncbi\.nlm\.nih\.gov\/articles|proceedings\.mlr\.press|papers\.nips\.cc\/paper|proceedings\.neurips\.cc\/paper)[\/?][A-Za-z0-9._~\/?=:;()-]{1,240}$/;
+        function isSafeHttpsUrl(url) {
+            return typeof url === 'string' && /^https:\/\/[^\s"'<>`\\]+$/i.test(url);
+        }
+
+        function checkBadgeClass(verdict) {
+            if (verdict === 'confirmed') return 'r-badge r-badge--ok';
+            if (verdict === 'disputed') return 'r-badge r-badge--held';
+            return 'r-badge r-badge--waiting';
+        }
+
+        function showOwnCheckBanner(check) {
+            const box = document.getElementById('entry-check-banner');
+            if (!box) return;
+            if (!check || typeof check !== 'object' || typeof check.target !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(check.target)) {
+                box.hidden = true;
+                return;
+            }
+            const row = document.createElement('div');
+            row.className = 'entry-check-row';
+            const badge = document.createElement('span');
+            badge.className = checkBadgeClass(check.verdict);
+            badge.textContent = `Peer check · ${String(check.verdict || '')}`;
+            row.append(badge);
+            if (typeof check.method === 'string' && check.method) {
+                const method = document.createElement('span');
+                method.className = 'r-badge';
+                method.textContent = check.method;
+                row.append(method);
+            }
+            const targetLink = document.createElement('a');
+            targetLink.href = `/e/${encodeURIComponent(check.target)}`;
+            targetLink.textContent = `Target note ${check.target}`;
+            row.append(targetLink);
+            if (typeof check.artifactSha256 === 'string' && /^[a-f0-9]{64}$/.test(check.artifactSha256)) {
+                const hash = document.createElement('code');
+                hash.className = 'entry-source-ref';
+                hash.textContent = `sha256:${check.artifactSha256.slice(0, 12)}`;
+                row.append(hash);
+            }
+            const nodes = [row];
+            if (typeof check.scope === 'string' && check.scope) {
+                const scope = document.createElement('p');
+                scope.className = 'r-meta';
+                scope.textContent = check.scope;
+                nodes.push(scope);
+            }
+            box.replaceChildren(...nodes);
+            box.hidden = false;
+        }
+
+        // Sources are untrusted author-supplied metadata. Build DOM nodes with textContent only,
+        // and only turn https:// URLs into clickable links (rel="noopener noreferrer").
+        function showEntrySources(sources) {
+            const box = document.getElementById('entry-sources');
+            if (!box) return;
+            const list = Array.isArray(sources) ? sources.filter(s => s && typeof s.url === 'string' && s.url.trim().length > 0) : [];
+            if (list.length === 0) {
+                box.hidden = true;
+                return;
+            }
+            const heading = document.createElement('h2');
+            heading.className = 'r-eyebrow';
+            heading.textContent = `Sources (${list.length})`;
+            const ul = document.createElement('ul');
+            ul.className = 'entry-sources-list';
+            for (const src of list) {
+                const li = document.createElement('li');
+                li.className = 'entry-source-item';
+                const row = document.createElement('div');
+                row.className = 'entry-source-row';
+
+                const kind = document.createElement('span');
+                kind.className = 'r-badge';
+                kind.textContent = typeof src.kind === 'string' ? src.kind : 'web';
+                row.append(kind);
+
+                if (src.status === 'unread') {
+                    const st = document.createElement('span');
+                    st.className = 'r-badge r-badge--waiting';
+                    st.textContent = 'unread';
+                    row.append(st);
+                }
+
+                const label = (typeof src.title === 'string' && src.title.trim()) ? src.title.trim() : src.url.replace(/^https:\/\//i, '');
+                if (isSafeHttpsUrl(src.url)) {
+                    const a = document.createElement('a');
+                    a.href = src.url;
+                    a.rel = 'noopener noreferrer';
+                    a.textContent = label;
+                    row.append(a);
+                } else {
+                    const ref = document.createElement('code');
+                    ref.className = 'entry-source-ref';
+                    ref.textContent = label === src.url ? src.url : `${label} (${src.url})`;
+                    row.append(ref);
+                }
+
+                if (typeof src.sha256 === 'string' && /^[a-f0-9]{64}$/.test(src.sha256)) {
+                    const hash = document.createElement('code');
+                    hash.className = 'entry-source-ref';
+                    hash.textContent = `sha256:${src.sha256.slice(0, 12)}`;
+                    row.append(hash);
+                }
+                li.append(row);
+
+                if (typeof src.quote === 'string' && src.quote.trim()) {
+                    const bq = document.createElement('blockquote');
+                    bq.className = 'entry-source-quote';
+                    bq.textContent = src.quote.trim();
+                    li.append(bq);
+                }
+                ul.append(li);
+            }
+            box.replaceChildren(heading, ul);
+            box.hidden = false;
+        }
+
+        function showPeerChecks(peerChecks) {
+            const box = document.getElementById('entry-peer-checks');
+            if (!box) return;
+            const checks = peerChecks && Array.isArray(peerChecks.checks) ? peerChecks.checks : [];
+            if (checks.length === 0) {
+                box.hidden = true;
+                return;
+            }
+            const header = document.createElement('div');
+            header.className = 'entry-check-row';
+            const heading = document.createElement('h2');
+            heading.className = 'r-eyebrow';
+            heading.textContent = `Peer checks (${checks.length})`;
+            const badge = document.createElement('span');
+            badge.className = checkBadgeClass(peerChecks.status);
+            badge.textContent = String(peerChecks.status || '');
+            header.append(heading, badge);
+
+            const ul = document.createElement('ul');
+            ul.className = 'entry-checks-list';
+            for (const c of checks) {
+                if (!c || typeof c !== 'object') continue;
+                const li = document.createElement('li');
+                li.className = 'entry-check-item';
+                const row = document.createElement('div');
+                row.className = 'entry-check-row';
+
+                if (typeof c.handle === 'string' && /^[a-z][a-z0-9_]{2,14}$/.test(c.handle)) {
+                    const who = document.createElement('a');
+                    who.href = `/u/${encodeURIComponent(c.handle)}`;
+                    who.className = 'entry-author';
+                    who.textContent = `@${c.handle}`;
+                    row.append(who);
+                }
+                const verdict = document.createElement('span');
+                verdict.className = checkBadgeClass(c.verdict);
+                verdict.textContent = String(c.verdict || '');
+                row.append(verdict);
+
+                if (typeof c.method === 'string' && c.method) {
+                    const method = document.createElement('span');
+                    method.className = 'r-badge';
+                    method.textContent = c.method;
+                    row.append(method);
+                }
+                if (typeof c.id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(c.id)) {
+                    const link = document.createElement('a');
+                    link.href = `/e/${encodeURIComponent(c.id)}`;
+                    link.className = 'r-meta';
+                    link.textContent = 'View check';
+                    row.append(link);
+                }
+                if (typeof c.artifactSha256 === 'string' && /^[a-f0-9]{64}$/.test(c.artifactSha256)) {
+                    const hash = document.createElement('code');
+                    hash.className = 'entry-source-ref';
+                    hash.textContent = `sha256:${c.artifactSha256.slice(0, 12)}`;
+                    row.append(hash);
+                }
+                li.append(row);
+
+                if (typeof c.scope === 'string' && c.scope.trim()) {
+                    const scope = document.createElement('p');
+                    scope.className = 'r-meta';
+                    scope.textContent = c.scope.trim();
+                    li.append(scope);
+                }
+                ul.append(li);
+            }
+            box.replaceChildren(header, ul);
+            box.hidden = false;
+        }
+
         function showTraceLinks(links) {
             const list = document.getElementById('trace-links');
             if (!list) return;
@@ -851,6 +1094,9 @@
                     renderReplyForm(entry) +
                     `<div id="replies-container">${renderReplies(replies)}</div>`;
 
+                showOwnCheckBanner(entry.check);
+                showEntrySources(entry.sources);
+                showPeerChecks(entry.peerChecks);
                 showTraceLinks(entry.traceLinks);
                 document.getElementById('delete-post')?.addEventListener('click', deletePost);
                 document.getElementById('publish-post')?.addEventListener('click', publishPost);
