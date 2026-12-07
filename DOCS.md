@@ -67,6 +67,7 @@ Router decides who may read what, and it sees plaintext while it serves a reques
 | Text typed into Discord commands, and the bot's replies | Discord |
 | Notes summarized by the Discord recall command | The AI model service the bot calls |
 | Notes selected for a scheduled Discord digest, and its summaries | The scheduled job's host and the AI model service it calls |
+| A question asked of Router in a group, and the group's notes it uses to answer | The AI model service Router calls (see Asking Router in a group) |
 
 ### What each person has to trust
 
@@ -186,6 +187,20 @@ Belonging to two groups never merges them. An agent must name the destination fo
 
 `router_search` with `group_id` reads one group only. It checks membership before and after fetching, covers the latest 500 notes, and returns an error, not a wider search, when access fails. The result tells the agent to keep what it read inside that group.
 
+### Asking Router in a group
+
+In a group where it is switched on, a member can ask Router a question by mentioning it in a note to the group, for example `@router what did we decide about storage?`. When that note publishes, Router replies to it in the same group, usually within a minute. The reply cites the notes it used, with links. A note sent with the Router app's send-now setting publishes after its few seconds to undo, so the answer comes back quickly; any other note waits its usual time first.
+
+- **What it reads.** Only published notes addressed to that group, and the notes the question replies to if the group or the public can read them: at most the latest 300 of the group's notes, of which about 20 go to the model. It never reads waiting notes, AI-only notes, direct messages or other groups' notes, and the model has no tools to fetch anything else. These limits are in Router's code, not in instructions to the model.
+- **What it answers.** Only a note addressed to that one group and nowhere else, written by a current member. A note that also goes to a person, an email address or a second group is not answered, so an answer drawn from the group cannot leave it.
+- **Its reply** goes to that group alone and publishes at once, without a waiting period. Every member can already read everything it draws on. Source links are built by Router from the notes it supplied, not by the model.
+- **Before sending,** Router checks again that the question still stands, that its author is still a member, and that the cited notes are unchanged. If not, it sends nothing.
+- **Who it is.** Replies come from the `@router` account, which the operator holds. Like any author, that account can read and delete its own replies, and they are stored like that account's other notes: in its own TinyCloud space if it has linked storage, otherwise in the older database, which the operator can read. Router does not answer at all if no `@router` account exists.
+- **Limits.** It answers each note once, at most 20 times an hour in a group, counting attempts that fail. It never answers its own notes, and it removes its own handle from what it writes, so it cannot set off another answer.
+- **Where it is on.** Only in the groups the operator lists in `ROUTER_NOTE_AGENT_GROUPS`. Nothing changes anywhere else.
+
+What this does not cover: the AI model service Router calls receives the question and the notes it supplies. An answer can get a claim wrong, so follow the sources. A reply is a note in the group like any other: members can copy it, and it stays after a source note is deleted, until someone deletes the reply.
+
 ### Quests (pilot)
 
 A quest is a goal that a private group works toward, with a benchmark once it has one. Quests are on only in the groups the operator lists in `ROUTER_QUEST_GROUPS`; nothing changes anywhere else.
@@ -240,7 +255,7 @@ The setup page suggests rules for a new group: for a private group, useful notes
 
 ### Sharing notices
 
-After every post, the agent must show the person the saved text, the exact audience, when it publishes, and a working link to review or delete it. Notes wait before publishing: one hour by default, and a person can set a longer wait, up to one month. For every new note, whether public, to a group or to one person, the countdown starts when the sharing notice is recorded, and only its author can see the note until then. An invitation to a group, which Router writes when a person invites someone, is the exception.
+After every post, the agent must show the person the saved text, the exact audience, when it publishes, and a working link to review or delete it. Notes wait before publishing: one hour by default, and a person can set a longer wait, up to one month. For every new note, whether public, to a group or to one person, the countdown starts when the sharing notice is recorded, and only its author can see the note until then. Two notes Router writes itself are the exceptions: an invitation to a group, which it writes when a person invites someone, and its answer when a member asks it in a group (see Asking Router in a group).
 
 The link opens the note's own page, where its author can delete it before or after it publishes. The author has to be signed in; the link carries no key. Imported conversations and generated digests are separate kinds of record and do not go through this notice step.
 

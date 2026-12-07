@@ -79,6 +79,7 @@ import { registerPlatform, getPlatform, getAllPlatforms, startAllPlatforms, stop
 import { MatrixPlatform, type MatrixHistoryMessage } from './platform/matrix.js';
 import { getDispatcher } from './hooks/dispatcher.js';
 import { registerAgentHooks } from './hooks/agent.js';
+import { createNoteMentionAnswerer, parseGroupList } from './note-mentions.js';
 import { generateDailyDigest, sendPersonalizedDigests, startCronJobs, stopCronJobs } from './hooks/cron.js';
 import { postDailyDigestToMatrix } from './daily-digest-post.js';
 import { keepEventStreamOpen } from './sse-open-stream.js';
@@ -10453,6 +10454,41 @@ server.listen(Number(PORT), process.env.LISTEN_HOST || undefined, async () => {
   setDispatcher((event) => dispatcher.dispatch(event));
   registerAgentHooks(dispatcher);
   console.log('[Router] Hook system initialized');
+
+  // ── Router answers @mentions in group notes (note-mentions.ts) ──
+  const noteAgentGroups = parseGroupList(process.env.ROUTER_NOTE_AGENT_GROUPS);
+  if (noteAgentGroups.size && anthropic && storage instanceof StagedStorage) {
+    const model = process.env.ROUTER_NOTE_AGENT_MODEL || 'claude-sonnet-5-5';
+    const client = anthropic;
+    const noteAnswerer = createNoteMentionAnswerer({
+      storage,
+      baseUrl: BASE_URL,
+      agentHandle: (process.env.ROUTER_NOTE_AGENT_HANDLE || 'router').replace(/^@/, '').toLowerCase(),
+      groups: noteAgentGroups,
+      model,
+      complete: async ({ system, user, maxTokens }) => {
+        // Current models think before answering by default and the thinking counts against
+        // max_tokens, so leave room beyond the answer and read the text block.
+        const reply = await client.messages.create(
+          { model, max_tokens: maxTokens + 4000, system, messages: [{ role: 'user', content: user }] },
+          { timeout: 90_000 },
+        );
+        if ((reply.stop_reason as string) === 'refusal') throw new Error('The model declined.');
+        const block = reply.content.find(b => b.type === 'text');
+        return block?.type === 'text' ? block.text : '';
+      },
+    });
+    dispatcher.register({
+      id: 'note-mentions',
+      triggers: ['entry_published'],
+      priority: 60,
+      handler: async ({ event }) => {
+        const id = event.data?.entry_id;
+        if (typeof id === 'string') await noteAnswerer.answer(id);
+      },
+    });
+    console.log(`[Router] Answering @mentions in ${noteAgentGroups.size} group(s)`);
+  }
 
   // ── Matrix Platform ──────────────────────────────────────
   const matrixServerUrl = process.env.MATRIX_SERVER_URL;
