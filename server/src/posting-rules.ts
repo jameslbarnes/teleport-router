@@ -5,7 +5,7 @@ export const POSTING_CADENCE_INSTRUCTIONS = `When the person's mode permits a po
 Skip routine commands, separate notes for each check, repetition and posts made only because a turn ends. A conversation may produce no post, one post or several different notes. Follow up when something material changes. Keep different subjects and audiences separate; never add private details to make a public note more substantial.`;
 
 export const POSTING_STYLE_INSTRUCTIONS = `Use the person's chosen voice. Lead with the takeaway, then give enough context, reasoning, evidence and uncertainty to make the note useful on its own. Say what happened or what was learned, not just what was asked.
-As a starting point, use roughly 100-200 words when the subject merits it, with no minimum or padding. A brief insight can stay brief; a substantial subject can be longer. Use short paragraphs and relevant links only when the audience is authorized to receive them.`;
+As a starting point, use roughly 100-200 words when the subject merits it, with no minimum or padding. A brief insight can stay brief; a substantial subject can be longer. Use short paragraphs and relevant links only when the audience is authorized to receive them. Naming an organization or product is allowed for public facts backed by a public URL in sources; unsourced private context (calls, emails, strategy) stays governed by sensitivity_check and group privacy rules.`;
 
 /** Private, owner-scoped preferences. These do not grant access to any source or group. */
 export interface PostingRulesDraft {

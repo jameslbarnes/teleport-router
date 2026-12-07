@@ -43,6 +43,10 @@ export interface JournalEntry {
   place?: string;
   /** What kind of mark the note makes at its place. */
   mark?: import('./research-map.js').MarkKind;
+  /** Optional structured sources (papers, repos, public web pages, datasets, artifacts, or note refs). */
+  sources?: import('./note-sources.js').NoteSource[];
+  /** Optional peer check verdict against another published note (see note-checks.ts). */
+  check?: import('./note-checks.js').NoteCheck;
 
   // Unified addressing system
   to?: string[];             // Destinations: @handles, #channels, emails, webhook URLs. Empty = public.
@@ -1025,6 +1029,8 @@ export class FirestoreStorage implements Storage {
     if (newEntry.territory) docData.territory = newEntry.territory;
     if (newEntry.place) docData.place = newEntry.place;
     if (newEntry.mark) docData.mark = newEntry.mark;
+    if (newEntry.sources && newEntry.sources.length > 0) docData.sources = newEntry.sources;
+    if (newEntry.check) docData.check = newEntry.check;
 
     // Unified addressing fields
     if (newEntry.to && newEntry.to.length > 0) {

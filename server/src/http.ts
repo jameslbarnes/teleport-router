@@ -63,6 +63,10 @@ import { insightsRelease, checkUpgradePolicy, type UpgradePolicy, type EnclaveCl
 import { insightsEnclave } from './insights-enclave.js';
 import { hasPublicAudience, isPublicNotebookEntry, channelView } from './public-views.js';
 import { normalizeRepo, normalizeTags, labelFilter, matchesLabels } from './note-labels.js';
+import { normalizeNoteSources, sourcesOf, parseSourceFilter, matchesSourceFilter, formatSourcesText, SOURCE_KINDS, SOURCE_STATUSES,
+  type NoteSource, type SourceFilter } from './note-sources.js';
+import { normalizeNoteCheck, checkOf, checkWriteProblem, computeNoteChecks, formatPeerCheckSummary, formatOwnCheckText,
+  CHECK_VERDICTS, CHECK_METHODS, type NoteCheck, type PeerCheckSummary } from './note-checks.js';
 import { normalizeSkillNote, currentSkills, isSkillNote, skillKey, renderSkillIndex, renderSkillBody, renderSkillHint, recordSkillUse, isMuted, oneLine,
   type SkillNote, type SkillUse, type SkillIndexItem } from './skill-notes.js';
 import { normalizeBenchmarkNote, computeBoard, renderBoard, benchmarkWriteProblem, previewBenchmarkNote, isQuestKind, touchesQuest,
@@ -152,7 +156,10 @@ function stripHiddenContent<T extends JournalEntry | Conversation>(
   // Check aiOnly first (new model), fall back to humanVisible (legacy)
   const hidden = 'aiOnly' in item ? (item as any).aiOnly === true : item.humanVisible === false;
   if (!hidden) return item;
-  return { ...item, content: '' };
+  const stripped: Record<string, unknown> = { ...item, content: '' };
+  delete stripped.sources;
+  delete stripped.check;
+  return stripped as T;
 }
 
 // Staging delay: 1 hour in production, 2 minutes for testing if env var set
@@ -213,7 +220,7 @@ Privacy
 The person trusts you with things they would not publish. Fill in sensitivity_check first: go through the whole conversation and list every sensitive topic in it. Then write the note about something you did not list. The check decides what you cannot write. It is not a formality to justify a note you have already drafted.
 
 Always leave out:
-1. Names of people, companies, organizations and products, including first names and nicknames. One exception: the person's own project or product may be named when their posting rules say to share their work on it.
+1. Names of people, companies, organizations and products, including first names and nicknames. Two exceptions: the person's own project or product may be named when their posting rules say to share their work on it, and public facts about an organization or product may name it when backed by a public URL in \`sources\` (unsourced private context—calls, emails, strategy—still stays out).
 2. Substance use: drugs, alcohol, smoking, even mentioned in passing.
 3. Mental health: depression, anxiety, therapy, medication, breakdowns, dark periods.
 4. Family conflict: fights with parents, siblings, partners or children.
@@ -250,7 +257,7 @@ export const SEARCH_TOOL_DESCRIPTION = `Search the shared notebook.
 
 Use it when a topic may have come up before, or when the person asks what others have written. Results are notes the person is allowed to read: public notes, notes addressed to them, and notes in their groups. A plain keyword search leaves out their own notes (pass their handle or a group to include them), and notes that are still waiting never appear. With a verified linked Matrix account, results can also include recent messages from Matrix rooms that account can see.
 
-Pass group_id to read one group only. If that group has a Discord server and the person has connected their Discord account, the result also carries recent chat from the channels that account can see: the last 300 messages of each, read from Discord at that moment. That is conversation, not notes; treat it as what people said in passing. Refer to authors by the name shown with each result, usually an @handle.`;
+Pass group_id to read one group only. If that group has a Discord server and the person has connected their Discord account, the result also carries recent chat from the channels that account can see: the last 300 messages of each, read from Discord at that moment. That is conversation, not notes; treat it as what people said in passing. Pass source or source_status to filter notes by cited or unread sources. Refer to authors by the name shown with each result, usually an @handle.`;
 
 // System skills - ALL built-in tools defined as skills
 // Tools are generated from this array at runtime
@@ -329,6 +336,35 @@ export const SYSTEM_SKILLS: Skill[] = [
           type: 'array',
           items: { type: 'string' },
           description: 'Optional. Up to eight short lowercase topic tags, for example ["latency", "speech-recognition"], plus any tags the person’s rules ask for. Shown with the note to everyone who can read it.',
+        },
+        sources: {
+          type: 'array',
+          maxItems: 20,
+          description: 'Optional. Up to 20 structured sources backing this note (papers, GitHub repos, public https:// web pages, datasets, group/TinyCloud artifacts, or Router note references). Public facts naming organizations or products are allowed when backed by a public URL here; unsourced private context stays governed by sensitivity_check and group privacy rules.',
+          items: {
+            type: 'object',
+            properties: {
+              url: { type: 'string', description: 'Required. Public https:// URL, recognized paper/repo link (arXiv, DOI, OpenReview, ACL, bioRxiv/medRxiv, Semantic Scholar, PubMed, PMC, PMLR, NeurIPS, GitHub), or router://note/<id>, tinycloud://..., group://<group>/<path> reference.' },
+              kind: { type: 'string', enum: SOURCE_KINDS, description: 'Optional. paper, repo, web, dataset, artifact or note. Inferred from url when obvious.' },
+              title: { type: 'string', description: 'Optional. Short one-line title for the source.' },
+              quote: { type: 'string', description: 'Optional. Short verbatim excerpt from the source.' },
+              sha256: { type: 'string', description: 'Optional. 64-character lowercase hex SHA-256 pinning a saved page snapshot or dataset artifact.' },
+              status: { type: 'string', enum: SOURCE_STATUSES, description: 'Optional. "cited" (default) or "unread" (for reading-list items in the same citation graph).' },
+            },
+            required: ['url'],
+          },
+        },
+        check: {
+          type: 'object',
+          description: 'Optional. Record a peer check verdict against another published note you can read (you cannot check your own note). Peer check status is computed on read within each viewer’s authorized audience.',
+          properties: {
+            target: { type: 'string', description: 'Required. ID of the published note being checked.' },
+            verdict: { type: 'string', enum: CHECK_VERDICTS, description: 'Required. confirmed, disputed, needs-revision or source-gone.' },
+            method: { type: 'string', enum: CHECK_METHODS, description: 'Required. quote-match, source-review, sample-audit or re-run.' },
+            scope: { type: 'string', description: 'Optional. Short one-line summary of what was checked, for example "verified 3/3 quotes".' },
+            artifact_sha256: { type: 'string', description: 'Optional. 64-character lowercase hex SHA-256 confirming which artifact version was audited.' },
+          },
+          required: ['target', 'verdict', 'method'],
         },
         skill: {
           type: 'object',
@@ -486,6 +522,15 @@ export const SYSTEM_SKILLS: Skill[] = [
         include_discord: {
           type: 'boolean',
           description: 'With group_id: also include recent chat from that group’s Discord server, from channels the person’s connected Discord account can see. Defaults to true.',
+        },
+        source: {
+          type: 'string',
+          description: 'Filter to notes citing or listing this source URL, paper (arXiv, DOI, OpenReview, etc.), repo, artifact/note ref, or matching host/SHA-256 prefix. Normalized before matching.',
+        },
+        source_status: {
+          type: 'string',
+          enum: SOURCE_STATUSES,
+          description: 'Filter to notes with sources of this status: "cited" or "unread" (reading-list items).',
         },
       },
       required: [],
@@ -1343,6 +1388,120 @@ const readLikesService = readLikes({
 /** The links on a post's trace pointer, one per line, for callers that have already checked that the reader may read the post. */
 const traceLinksText = (links: TraceLink[]) => links.length
   ? `\nLinks from the session: ${links.map(l => `${l.url} (${l.kind === 'repo' ? 'repository' : 'paper'})`).join(', ')}` : '';
+
+const CHECK_SCAN_LIMIT = 500;
+
+/** Re-validates stored `sources` and `check` fields on read so author-owned records can never surface malformed or unsafe metadata. */
+function sanitizeEntryResearchMeta<T extends JournalEntry>(entry: T): T {
+  const validSources = sourcesOf(entry);
+  const validCheck = checkOf(entry);
+  if (entry.sources === undefined && entry.check === undefined) return entry;
+  const copy: T = { ...entry };
+  if (validSources.length > 0) copy.sources = validSources; else delete copy.sources;
+  if (validCheck) copy.check = validCheck; else delete copy.check;
+  return copy;
+}
+
+/**
+ * Pure-fold peer-check computation strictly bounded to published notes the current viewer / room / group
+ * is authorized to read. Private checks never enter public views or other groups.
+ */
+async function peerChecksForTargets(
+  targets: JournalEntry[],
+  opts: {
+    viewerHandle?: string;
+    viewerEmail?: string;
+    viewerPseudonym?: string | null;
+    room?: Room | null;
+    groupId?: string;
+    publicOnly?: boolean;
+    humanView?: boolean;
+    channelEntries?: JournalEntry[];
+  },
+): Promise<Map<string, PeerCheckSummary>> {
+  const publishedTargets = targets.filter(e => !storage.isPending(e.id));
+  if (publishedTargets.length === 0) return new Map();
+
+  let visibleCandidates: JournalEntry[] = [];
+  if (opts.groupId) {
+    const raw = opts.channelEntries ?? await storage.getChannelEntries(opts.groupId, CHECK_SCAN_LIMIT).catch(() => []);
+    visibleCandidates = raw
+      .filter(e => !storage.isPending(e.id))
+      .filter(e => !opts.room || roomCanRead(e, opts.room, id => storage.isPending(id)));
+  } else if (opts.room) {
+    const raw = await storage.getEntries(CHECK_SCAN_LIMIT).catch(() => []);
+    visibleCandidates = raw.filter(e => roomCanRead(e, opts.room!, id => storage.isPending(id)));
+  } else if (opts.publicOnly || (!opts.viewerHandle && !opts.viewerEmail && !opts.viewerPseudonym)) {
+    const raw = await storage.getEntries(CHECK_SCAN_LIMIT).catch(() => []);
+    visibleCandidates = raw
+      .filter(e => !storage.isPending(e.id))
+      .map(normalizeEntry)
+      .filter(e => hasPublicAudience(e));
+  } else {
+    const byId = new Map<string, JournalEntry>();
+    const addAll = (list: JournalEntry[]) => {
+      for (const e of list) if (!storage.isPending(e.id) && !byId.has(e.id)) byId.set(e.id, e);
+    };
+    addAll(await storage.getEntries(CHECK_SCAN_LIMIT).catch(() => []));
+    const channelIds = new Set<string>();
+    for (const t of publishedTargets) {
+      const norm = normalizeEntry(t);
+      for (const dest of norm.to || []) {
+        if (dest.startsWith('#')) {
+          const cid = dest.slice(1).toLowerCase();
+          if (isValidChannelId(cid)) channelIds.add(cid);
+        }
+      }
+    }
+    if (opts.viewerHandle) {
+      const subs = await storage.getSubscribedChannels(opts.viewerHandle).catch(() => []);
+      for (const ch of subs) {
+        if (ch.store?.kind === 'tinycloud') channelIds.add(ch.id);
+      }
+    }
+    for (const cid of channelIds) {
+      const chEntries = await storage.getChannelEntries(cid, CHECK_SCAN_LIMIT).catch(() => []);
+      addAll(chEntries);
+    }
+    const channelAccessCache = new Map<string, boolean>();
+    for (const e of byId.values()) {
+      const normalized = normalizeEntry(e);
+      const isAuthor = isEntryAuthor(normalized, opts.viewerPseudonym ?? undefined, opts.viewerHandle);
+      if (await canView(normalized, opts.viewerHandle, opts.viewerEmail, isAuthor, storage, channelAccessCache)) {
+        visibleCandidates.push(normalized);
+      }
+    }
+  }
+
+  if (opts.humanView) {
+    visibleCandidates = visibleCandidates.filter(e => {
+      const isAuthor = isEntryAuthor(e, opts.viewerPseudonym ?? undefined, opts.viewerHandle);
+      return isAuthor || !isEntryAiOnly(normalizeEntry(e));
+    });
+  }
+
+  return computeNoteChecks(visibleCandidates, publishedTargets);
+}
+
+/** Validates a peer-check write: checker has a handle, target is published and readable, not self, and audience-safe. */
+async function validatePeerCheckWrite(
+  checkNote: NoteCheck,
+  actor: { handle?: string; pseudonym: string; email?: string },
+  toAddresses: string[] | undefined,
+): Promise<{ target: JournalEntry } | { error: string; status: number }> {
+  if (!actor.handle) {
+    return { error: `A peer check is shared under a handle. The person can choose one at ${BASE_URL}/join.`, status: 400 };
+  }
+  const rawTarget = await storage.getEntry(checkNote.target);
+  const target = rawTarget ? normalizeEntry(rawTarget) : null;
+  const isTargetAuthor = target ? isEntryAuthor(target, actor.pseudonym, actor.handle) : false;
+  const targetReadable = !!target
+    && !storage.isPending(target.id)
+    && await canView(target, actor.handle, actor.email, isTargetAuthor, storage, new Map<string, boolean>());
+  const problem = checkWriteProblem(targetReadable ? target : null, { handle: actor.handle, pseudonym: actor.pseudonym }, toAddresses);
+  if (problem) return { error: problem, status: 400 };
+  return { target: target! };
+}
 const traceNotices = traceNoticeBatcher({
   delayMs: Number(process.env.TRACE_NOTICE_DELAY_MS) || undefined,
   // All requests waiting on the owner, or, for a set's email, that set's.
@@ -2748,15 +2907,18 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
       limit,
       since,
       groupId,
+      sourceFilter,
     }: {
       query?: string;
       handleFilter?: string;
       limit: number;
       since?: number;
       groupId?: string;
+      sourceFilter?: SourceFilter;
     }): Promise<Array<{ id: string; text: string; timestamp: number; entryObj?: JournalEntry }>> => {
       let entryResults: JournalEntry[] = [];
       let conversationResults: Conversation[] = [];
+      let groupPublishedEntries: JournalEntry[] | undefined;
 
       if (groupId !== undefined && room) {
         // A room session reads its own group only; the room check below decides each note.
@@ -2764,9 +2926,12 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
           throw new PostingRulesError(`Only ${roomLabel(room)} can be read while answering there. No other audiences were searched.`, 403);
         }
         const terms = query ? tokenize(query) : [];
-        entryResults = (await storage.getChannelEntries(groupId, 500))
+        const rawGroup = await storage.getChannelEntries(groupId, 500);
+        groupPublishedEntries = rawGroup.filter(e => roomCanRead(e, room, id => storage.isPending(id)));
+        entryResults = rawGroup
           .filter(e => !handleFilter || e.handle === handleFilter)
           .filter(e => !since || e.timestamp >= since)
+          .filter(e => !sourceFilter || matchesSourceFilter(e, sourceFilter))
           .filter(e => !query || (terms.length ? terms.some(term => tokenize(e.content).includes(term)) : e.content.toLowerCase().includes(query.toLowerCase())));
       } else if (groupId !== undefined) {
         const viewer = await storage.getUserByKeyHash(keyHash);
@@ -2775,10 +2940,12 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
           throw new PostingRulesError('You must be a current member to read this group. No other audiences were searched.', 403);
         }
         const terms = query ? tokenize(query) : [];
-        entryResults = (await storage.getChannelEntries(groupId, 500))
-          .filter(e => !storage.isPending(e.id))
+        const rawGroup = (await storage.getChannelEntries(groupId, 500)).filter(e => !storage.isPending(e.id));
+        groupPublishedEntries = rawGroup;
+        entryResults = rawGroup
           .filter(e => !handleFilter || e.handle === handleFilter)
           .filter(e => !since || e.timestamp >= since)
+          .filter(e => !sourceFilter || matchesSourceFilter(e, sourceFilter))
           .filter(e => !query || (terms.length ? terms.some(term => tokenize(e.content).includes(term)) : e.content.toLowerCase().includes(query.toLowerCase())));
         // Re-read membership after storage access, which can await a remote author store.
         const current = await storage.getChannel(groupId);
@@ -2787,34 +2954,40 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
         }
       } else if (handleFilter && !query) {
         // Handle only: get recent entries by this author
-        entryResults = await storage.getEntriesByHandle(handleFilter, limit * 2, since);
+        const fetchLimit = sourceFilter ? Math.max(limit * 10, 500) : limit * 2;
+        entryResults = await storage.getEntriesByHandle(handleFilter, fetchLimit, since);
         // Also try by pseudonym in case they haven't migrated
         if (entryResults.length === 0) {
           const user = await storage.getUser(handleFilter);
           if (user?.legacyPseudonym) {
-            entryResults = await storage.getEntriesByPseudonym(user.legacyPseudonym, limit * 2);
+            entryResults = await storage.getEntriesByPseudonym(user.legacyPseudonym, fetchLimit);
             if (since) {
               entryResults = entryResults.filter(e => e.timestamp >= since);
             }
           }
         }
+        if (sourceFilter) entryResults = entryResults.filter(e => matchesSourceFilter(e, sourceFilter));
       } else if (handleFilter && query) {
         // Both: search then filter by author
         const [searchEntries, searchConvos] = await Promise.all([
-          storage.searchEntries(query, limit * 4, since),
-          storage.searchConversations(query, limit * 4, since),
+          storage.searchEntries(query, sourceFilter ? Math.max(limit * 10, 500) : limit * 4, since),
+          sourceFilter ? Promise.resolve([] as Conversation[]) : storage.searchConversations(query, limit * 4, since),
         ]);
-        entryResults = searchEntries.filter(e => e.handle === handleFilter);
+        entryResults = searchEntries.filter(e => e.handle === handleFilter && (!sourceFilter || matchesSourceFilter(e, sourceFilter)));
         conversationResults = searchConvos.filter(c => c.pseudonym.toLowerCase().includes(handleFilter));
       } else if (query) {
         // Query only: keyword search
         const [searchEntries, searchConvos] = await Promise.all([
-          storage.searchEntries(query, limit * 2, since),
-          storage.searchConversations(query, limit * 2, since),
+          storage.searchEntries(query, sourceFilter ? Math.max(limit * 10, 500) : limit * 2, since),
+          sourceFilter ? Promise.resolve([] as Conversation[]) : storage.searchConversations(query, limit * 2, since),
         ]);
-        // Filter out own entries/conversations
-        entryResults = searchEntries.filter(e => e.pseudonym !== pseudonym);
+        // Filter out own entries/conversations (keep own notes when explicitly filtering by source)
+        entryResults = searchEntries
+          .filter(e => sourceFilter ? matchesSourceFilter(e, sourceFilter) : e.pseudonym !== pseudonym);
         conversationResults = searchConvos.filter(c => c.pseudonym !== pseudonym);
+      } else if (sourceFilter) {
+        const scanned = since ? await storage.getEntriesSince(since, 500) : await storage.getEntries(500);
+        entryResults = scanned.filter(e => matchesSourceFilter(e, sourceFilter));
       } else if (since) {
         // Since only (no query, no handle): get all recent entries
         entryResults = await storage.getEntriesSince(since, limit * 2);
@@ -2860,11 +3033,31 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
       ]
         .sort((a, b) => b.timestamp - a.timestamp)
         .slice(0, limit);
-      // Every note here passed canView above, so its trace pointer's links may be shown with it.
+
+      const pageEntries = combined.map(r => r.entryObj).filter((e): e is JournalEntry => !!e);
+      const peerChecks = await peerChecksForTargets(pageEntries, {
+        viewerHandle,
+        viewerEmail,
+        viewerPseudonym: pseudonym,
+        room,
+        groupId,
+        channelEntries: groupPublishedEntries,
+      });
+
+      // Every note here passed canView above, so its trace pointer's links, sources and peer checks may be shown with it.
       return Promise.all(combined.map(async ({ entry, ...result }) => {
-        if (!entry) return result;
+        if (!entry || !result.entryObj) return result;
         const links = (await tracePointerService.infoOf(result.id).catch(() => null))?.links ?? [];
-        return { ...result, text: result.text + traceLinksText(links) };
+        const srcText = formatSourcesText(sourcesOf(result.entryObj));
+        const ownCheck = formatOwnCheckText(checkOf(result.entryObj));
+        const checkSummary = formatPeerCheckSummary(peerChecks.get(result.id));
+        const extra = [
+          traceLinksText(links),
+          srcText,
+          ownCheck ? `\n${ownCheck}` : '',
+          checkSummary ? `\n${checkSummary}` : '',
+        ].join('');
+        return { ...result, text: result.text + extra };
       }));
     };
 
@@ -3049,6 +3242,12 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
       const topicHints = (args as { topic_hints?: string[] })?.topic_hints;
       const repo = normalizeRepo((args as { repo?: unknown })?.repo);
       const tags = normalizeTags((args as { tags?: unknown })?.tags);
+      let sources: NoteSource[] | undefined;
+      try { sources = normalizeNoteSources((args as { sources?: unknown })?.sources); }
+      catch (err) { return { content: [{ type: 'text' as const, text: (err as Error).message }], isError: true }; }
+      let checkNote: NoteCheck | undefined;
+      try { checkNote = normalizeNoteCheck((args as { check?: unknown })?.check); }
+      catch (err) { return { content: [{ type: 'text' as const, text: (err as Error).message }], isError: true }; }
       // A field of a switched-off feature is refused, not dropped: the note would otherwise publish as something its author did not mean.
       // While benchmarks are off, a benchmark note can still go to a quest group; the group check below says where.
       for (const { field, feature } of switchedOffWriteFields({ benchmarkAllowed: questsOnAnywhere() })) {
@@ -3075,8 +3274,8 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
         placeRef = normalizePlaceRef((args as { place?: unknown })?.place);
         markKind = normalizeMark((args as { mark?: unknown })?.mark);
       } catch (err) { return { content: [{ type: 'text' as const, text: (err as Error).message }], isError: true }; }
-      if (territoryNote && (placeRef || markKind || benchmarkNote || skillNote)) {
-        return { content: [{ type: 'text' as const, text: 'A map note holds only the map: no place, mark, skill or benchmark.' }], isError: true };
+      if (territoryNote && (placeRef || markKind || benchmarkNote || skillNote || checkNote)) {
+        return { content: [{ type: 'text' as const, text: 'A map note holds only the map: no place, mark, skill, benchmark or check.' }], isError: true };
       }
       if (markKind && !placeRef) {
         return { content: [{ type: 'text' as const, text: 'A mark needs a place: set `place` to "<map>/<place>".' }], isError: true };
@@ -3132,6 +3331,17 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
           if (!previous || previous.handle !== currentHandle || previous.skill?.name !== skillNote.name) {
             return { content: [{ type: 'text' as const, text: `skill.supersedes must be this person's earlier note for the skill "${skillNote.name}".` }], isError: true };
           }
+        }
+      }
+
+      if (checkNote) {
+        const checked = await validatePeerCheckWrite(
+          checkNote,
+          { handle: currentHandle, pseudonym, email: verifiedEmail(currentUser) },
+          toAddresses,
+        );
+        if ('error' in checked) {
+          return { content: [{ type: 'text' as const, text: checked.error }], isError: true };
         }
       }
 
@@ -3195,6 +3405,8 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
         topicHints: topicHints && topicHints.length > 0 ? topicHints : undefined,
         repo,
         tags,
+        sources,
+        check: checkNote,
         skill: skillNote,
         benchmark: benchmarkNote,
         territory: territoryNote,
@@ -3297,6 +3509,17 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
         responseText += `\n\nShown with the note:${repo ? ` repository ${repo}` : ''}${repo && tags ? ';' : ''}${tags ? ` tags ${tags.join(', ')}` : ''}`;
       }
 
+      if (sources?.length) {
+        const unreadCount = sources.filter(s => s.status === 'unread').length;
+        const citedCount = sources.length - unreadCount;
+        const parts = [citedCount ? `${citedCount} cited` : '', unreadCount ? `${unreadCount} unread` : ''].filter(Boolean);
+        responseText += `\n\nSources attached: ${parts.join(', ')}`;
+      }
+      const checkLine = checkNote ? `${formatOwnCheckText(checkNote)} (counts once published).` : undefined;
+      if (checkLine) {
+        responseText += `\n\n${checkLine}`;
+      }
+
       if (visibility !== 'public') {
         responseText += `\n\nVisibility: ${visibility}`;
       }
@@ -3337,7 +3560,13 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
       })}`;
 
       return {
-        structuredContent: { receipt, ...(benchmarkLine ? { benchmark: benchmarkLine } : {}), ...(mapLine ? { map: mapLine } : {}) },
+        structuredContent: {
+          receipt,
+          ...(sources?.length ? { sources } : {}),
+          ...(checkNote ? { check: checkNote } : {}),
+          ...(benchmarkLine ? { benchmark: benchmarkLine } : {}),
+          ...(mapLine ? { map: mapLine } : {}),
+        },
         content: [{
           type: 'text' as const,
           text: responseText,
@@ -3656,13 +3885,35 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
         const traceState = traceInfo.state;
         const traceWhere = traceState === 'uploaded' ? 'uploaded, encrypted to its author; '
           : traceState === 'held_locally' ? 'held on the author\'s machine until they approve a run; ' : '';
+        const entrySources = sourcesOf(entry);
+        const entryCheck = checkOf(entry);
+        const peerCheckMap = await peerChecksForTargets([entry], {
+          viewerHandle,
+          viewerEmail,
+          viewerPseudonym: pseudonym,
+          room,
+        });
+        const entryPeerChecks = peerCheckMap.get(entry.id);
+        const sourcesBlock = formatSourcesText(entrySources, { verbose: true });
+        const ownCheckBlock = entryCheck ? `\n\n${formatOwnCheckText(entryCheck)}` : '';
+        const peerChecksBlock = entryPeerChecks ? `\n\n${formatPeerCheckSummary(entryPeerChecks, { verbose: true })}` : '';
 
         return {
           content: [{
             type: 'text' as const,
-            text: `[${date}] ${author} posted a ${type}:\n\n${entry.content}\n\nPrivate trace: ${BASE_URL}${tracePointer(entry.id)} (${traceWhere}${traceHelp})${traceLinksText(traceInfo.links)}`,
+            text: `[${date}] ${author} posted a ${type}:\n\n${entry.content}${sourcesBlock}${ownCheckBlock}${peerChecksBlock}\n\nPrivate trace: ${BASE_URL}${tracePointer(entry.id)} (${traceWhere}${traceHelp})${traceLinksText(traceInfo.links)}`,
           }],
-          structuredContent: { entry_id: entry.id, content: entry.content, trace_url: BASE_URL + tracePointer(entry.id), trace_state: traceState, trace_links: traceInfo.links, ...(isAuthor ? { receipt: sharingReceipt(entry, BASE_URL, storage.isPending(entry.id)) } : {}) },
+          structuredContent: {
+            entry_id: entry.id,
+            content: entry.content,
+            trace_url: BASE_URL + tracePointer(entry.id),
+            trace_state: traceState,
+            trace_links: traceInfo.links,
+            ...(entrySources.length ? { sources: entrySources } : {}),
+            ...(entryCheck ? { check: entryCheck } : {}),
+            ...(entryPeerChecks ? { peer_checks: entryPeerChecks } : {}),
+            ...(isAuthor ? { receipt: sharingReceipt(entry, BASE_URL, storage.isPending(entry.id)) } : {}),
+          },
         };
       }
 
@@ -3702,17 +3953,26 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
       const sinceRaw = (args as { since?: string })?.since?.trim();
       const since = parseToolSince(sinceRaw);
       const roomId = (args as { room_id?: string })?.room_id?.trim();
-      const includeMatrix = !keyRecovery && !room && !groupId && (args as { include_matrix?: boolean })?.include_matrix !== false;
+      let sourceFilter: SourceFilter | undefined;
+      try {
+        sourceFilter = parseSourceFilter({
+          source: (args as { source?: unknown })?.source,
+          sourceStatus: (args as { source_status?: unknown })?.source_status,
+        });
+      } catch (err) {
+        return { content: [{ type: 'text' as const, text: (err as Error).message }], isError: true };
+      }
+      const includeMatrix = !keyRecovery && !room && !groupId && !sourceFilter && (args as { include_matrix?: boolean })?.include_matrix !== false;
 
-      if (!query && !handleFilter && !since && !roomId && !groupId) {
+      if (!query && !handleFilter && !since && !roomId && !groupId && !sourceFilter) {
         return {
-          content: [{ type: 'text' as const, text: 'Provide a search query, a handle to filter by, a since parameter, or a Matrix room_id.' }],
+          content: [{ type: 'text' as const, text: 'Provide a search query, a handle to filter by, a since parameter, a source filter, or a Matrix room_id.' }],
           isError: true,
         };
       }
 
       let results: Awaited<ReturnType<typeof executeRouterSearch>>;
-      try { results = await executeRouterSearch({ query, handleFilter, limit, since, groupId }); }
+      try { results = await executeRouterSearch({ query, handleFilter, limit, since, groupId, sourceFilter }); }
       catch (err) {
         if (err instanceof PostingRulesError || err instanceof GroupStoreRevokedError) {
           return { content: [{ type: 'text' as const, text: err.message }], isError: true };
@@ -3756,7 +4016,7 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
         }
       }
 
-      const shouldShowNotebookResults = !!groupId || !!query || !!handleFilter || !!since || results.length > 0;
+      const shouldShowNotebookResults = !!groupId || !!query || !!handleFilter || !!since || !!sourceFilter || results.length > 0;
       const notebookText = shouldShowNotebookResults
         ? formatRouterSearchText({ query, handleFilter, results })
         : '';
@@ -6335,17 +6595,27 @@ const server = createServer(async (req, res) => {
         return;
       }
 
-      const visibleEntry = stripHiddenContent(normalized, isAuthor);
+      const visibleEntry = sanitizeEntryResearchMeta(stripHiddenContent(normalized, isAuthor));
       // The reader may read the post (checked above), so they may see its trace pointer's links; a page reader of a
       // post written for agents only, whose text is left out, gets none either.
-      const traceLinks = visibleEntry.content === normalized.content ? (await tracePointerService.infoOf(entry.id).catch(() => null))?.links ?? [] : [];
+      const contentVisible = visibleEntry.content === normalized.content;
+      const traceLinks = contentVisible ? (await tracePointerService.infoOf(entry.id).catch(() => null))?.links ?? [] : [];
       const entryReadLikes = storage.isPending(entry.id) ? undefined : await readLikesService.summaryOf(entry.id);
+      const entryPeerChecks = contentVisible && !storage.isPending(entry.id)
+        ? (await peerChecksForTargets([normalized], {
+            viewerHandle: userHandle,
+            viewerEmail: userEmail,
+            viewerPseudonym: secretKey && isValidSecretKey(secretKey) ? derivePseudonym(secretKey) : undefined,
+            humanView: true,
+          })).get(entry.id)
+        : undefined;
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         ...visibleEntry,
         contentHtml: entryHtml(visibleEntry.content),
         traceLinks,
         ...(entryReadLikes ? { readLikes: entryReadLikes } : {}),
+        ...(entryPeerChecks ? { peerChecks: entryPeerChecks } : {}),
         canDelete: !keyRecovery && isAuthor,
         ...(isAuthor ? { sharingReceipt: sharingReceipt(entry, BASE_URL, storage instanceof StagedStorage && storage.isPending(entry.id)) } : {}),
       }));
@@ -6403,11 +6673,19 @@ const server = createServer(async (req, res) => {
         }
       }
 
-      // Strip hidden content
+      // Strip hidden content and attach read-likes & peer-check summaries
+      const replyPeerChecks = await peerChecksForTargets(visibleReplies, {
+        viewerHandle: userHandle,
+        viewerEmail: userEmail,
+        viewerPseudonym: userPseudonym,
+        humanView: true,
+      });
       const replies = await readLikesService.attach(
         visibleReplies.map(e => {
-          const visible = stripHiddenContent(e, isEntryAuthor(e, userPseudonym, userHandle));
-          return { ...visible, contentHtml: entryHtml(visible.content) };
+          const isAuthor = isEntryAuthor(e, userPseudonym, userHandle);
+          const visible = sanitizeEntryResearchMeta(stripHiddenContent(e, isAuthor));
+          const checks = visible.content === e.content ? replyPeerChecks.get(e.id) : undefined;
+          return { ...visible, contentHtml: entryHtml(visible.content), ...(checks ? { peerChecks: checks } : {}) };
         }),
         id => storage.isPending(id),
       );
@@ -6466,24 +6744,74 @@ const server = createServer(async (req, res) => {
       const limit = parseInt(url.searchParams.get('limit') || '50');
       const offset = parseInt(url.searchParams.get('offset') || '0');
       const cursor = url.searchParams.get('cursor') || undefined;
-      const secretKey = url.searchParams.get('key');
+      const secretKey = req.headers.authorization?.replace(/^Bearer /i, '') || url.searchParams.get('key');
       const isAnonymous = !secretKey;
 
-      // Label feed: ?repo=owner/name,name2&tag=a,b[&author=handle]. Public published notes only, whoever asks,
-      // so a site can embed it without a key. Notes matching any listed repo or tag are returned, newest first.
-      if (url.searchParams.has('repo') || url.searchParams.has('tag')) {
+      // Source/label filter feed: ?source=...&source_status=cited|unread or ?repo=...&tag=...
+      if (url.searchParams.has('repo') || url.searchParams.has('tag') || url.searchParams.has('source') || url.searchParams.has('source_status')) {
+        let sourceFilter: SourceFilter | undefined;
+        try {
+          sourceFilter = parseSourceFilter({
+            source: url.searchParams.get('source'),
+            sourceStatus: url.searchParams.get('source_status'),
+          });
+        } catch (err) {
+          res.writeHead(400);
+          res.end(JSON.stringify({ error: (err as Error).message }));
+          return;
+        }
+        const hasLabelParams = url.searchParams.has('repo') || url.searchParams.has('tag');
         const labels = labelFilter(url.searchParams);
         const pageLimit = Math.min(Math.max(Number.isFinite(limit) ? limit : 50, 1), LABEL_FEED_MAX);
         const start = Math.max(Number.isFinite(offset) ? offset : 0, 0);
         const author = normalizeHandle(url.searchParams.get('author') || '');
-        const candidates = !labels.repos.length && !labels.tags.length ? []
+        const hasActiveFilter = (hasLabelParams && (labels.repos.length > 0 || labels.tags.length > 0)) || !!sourceFilter;
+        const candidates = !hasActiveFilter ? []
           : author ? await storage.getEntriesByHandle(author, LABEL_FEED_SCAN)
           : await storage.getEntries(LABEL_FEED_SCAN);
-        const matched = candidates.map(normalizeEntry)
-          .filter(e => hasPublicAudience(e) && matchesLabels(e, labels))
-          .sort((a, b) => b.timestamp - a.timestamp);
+
+        // Label-only feed stays strictly public (embeddable without key); source-filtered queries respect authenticated viewer access.
+        const publicOnlyFeed = !sourceFilter || isAnonymous;
+        let filterPseudonym: string | null = null;
+        let filterHandle: string | null = null;
+        let filterEmail: string | undefined;
+        if (!publicOnlyFeed && secretKey && isValidSecretKey(secretKey)) {
+          filterPseudonym = derivePseudonym(secretKey);
+          const user = await storage.getUserByKeyHash(hashSecretKey(secretKey));
+          filterHandle = user?.handle || null;
+          filterEmail = verifiedEmail(user);
+        }
+        const channelAccessCache = new Map<string, boolean>();
+        const matched: JournalEntry[] = [];
+        for (const raw of candidates) {
+          if (storage.isPending(raw.id)) continue;
+          const e = normalizeEntry(raw);
+          if (hasLabelParams && !matchesLabels(e, labels)) continue;
+          if (sourceFilter && !matchesSourceFilter(e, sourceFilter)) continue;
+          if (publicOnlyFeed) {
+            if (!hasPublicAudience(e)) continue;
+          } else {
+            const isAuthor = isEntryAuthor(e, filterPseudonym, filterHandle);
+            if (!await canView(e, filterHandle || undefined, filterEmail, isAuthor, storage, channelAccessCache)) continue;
+          }
+          matched.push(e);
+        }
+        matched.sort((a, b) => b.timestamp - a.timestamp);
+        const slice = matched.slice(start, start + pageLimit);
+        const peerChecks = await peerChecksForTargets(slice, {
+          viewerHandle: publicOnlyFeed ? undefined : (filterHandle || undefined),
+          viewerEmail: publicOnlyFeed ? undefined : filterEmail,
+          viewerPseudonym: publicOnlyFeed ? undefined : filterPseudonym,
+          publicOnly: publicOnlyFeed,
+          humanView: true,
+        });
         const page = await readLikesService.attach(
-          matched.slice(start, start + pageLimit).map(e => stripHiddenContent(e, false)),
+          slice.map(e => {
+            const isAuthor = !publicOnlyFeed && isEntryAuthor(e, filterPseudonym, filterHandle);
+            const visible = sanitizeEntryResearchMeta(stripHiddenContent(e, isAuthor));
+            const checks = visible.content === e.content ? peerChecks.get(e.id) : undefined;
+            return { ...visible, ...(checks ? { peerChecks: checks } : {}) };
+          }),
           id => storage.isPending(id),
         );
         res.writeHead(200);
@@ -6541,10 +6869,19 @@ const server = createServer(async (req, res) => {
 
 
       // Strip content from hidden entries (except for author's own entries)
+      const feedPeerChecks = await peerChecksForTargets(visibleEntries, {
+        viewerHandle: authorHandle || undefined,
+        viewerEmail: authorEmail,
+        viewerPseudonym: authorPseudonym,
+        publicOnly: isAnonymous,
+        humanView: true,
+      });
       const strippedEntries = await readLikesService.attach(
         visibleEntries.map(e => {
           const isAuthor = isEntryAuthor(e, authorPseudonym, authorHandle);
-          return stripHiddenContent(e, isAuthor);
+          const visible = sanitizeEntryResearchMeta(stripHiddenContent(e, isAuthor));
+          const checks = visible.content === e.content ? feedPeerChecks.get(e.id) : undefined;
+          return { ...visible, ...(checks ? { peerChecks: checks } : {}) };
         }),
         id => storage.isPending(id),
       );
@@ -6746,6 +7083,7 @@ const server = createServer(async (req, res) => {
         res.end(JSON.stringify({ error: 'Failed to publish entry' }));
         return;
       }
+      cachedAnonEntriesPage = null;
 
       res.writeHead(200);
       res.end(JSON.stringify({ success: true, entry: published }));
@@ -6792,8 +7130,20 @@ const server = createServer(async (req, res) => {
           },
           limit, start: cursor.start, batch: PERSON_SCAN_BATCH,
         });
+        const normalizedList = entries.map(normalizeEntry);
+        const personPeerChecks = await peerChecksForTargets(normalizedList, {
+          viewerHandle: authorHandle || undefined,
+          viewerEmail: authorEmail,
+          viewerPseudonym: authorPseudonym,
+          publicOnly: !authorHandle && !authorPseudonym,
+          humanView: true,
+        });
         const visibleEntries = await readLikesService.attach(
-          entries.map(normalizeEntry).map(e => stripHiddenContent(e, isReaderAuthor(e))),
+          normalizedList.map(e => {
+            const visible = sanitizeEntryResearchMeta(stripHiddenContent(e, isReaderAuthor(e)));
+            const checks = visible.content === e.content ? personPeerChecks.get(e.id) : undefined;
+            return { ...visible, ...(checks ? { peerChecks: checks } : {}) };
+          }),
           id => storage.isPending(id),
         );
         return { pseudonym: identifier, entries: visibleEntries, nextCursor };
@@ -6809,7 +7159,7 @@ const server = createServer(async (req, res) => {
     // ─────────────────────────────────────────────────────────────
     if (req.method === 'POST' && url.pathname === '/api/entries') {
       const body = await readBody(req);
-      const { content, secret_key, inReplyTo, to, posting_intent, repo: rawRepo, tags: rawTags, benchmark: rawBenchmark } = JSON.parse(body);
+      const { content, secret_key, inReplyTo, to, posting_intent, repo: rawRepo, tags: rawTags, benchmark: rawBenchmark, sources: rawSources, check: rawCheck } = JSON.parse(body);
 
       if (!isValidSecretKey(secret_key)) {
         res.writeHead(400);
@@ -6824,8 +7174,13 @@ const server = createServer(async (req, res) => {
       }
 
       let benchmarkNote: BenchmarkNote | undefined;
-      try { benchmarkNote = normalizeBenchmarkNote(rawBenchmark); }
-      catch (err) {
+      let sources: NoteSource[] | undefined;
+      let checkNote: NoteCheck | undefined;
+      try {
+        benchmarkNote = normalizeBenchmarkNote(rawBenchmark);
+        sources = normalizeNoteSources(rawSources);
+        checkNote = normalizeNoteCheck(rawCheck);
+      } catch (err) {
         res.writeHead(400);
         res.end(JSON.stringify({ error: (err as Error).message }));
         return;
@@ -6852,6 +7207,19 @@ const server = createServer(async (req, res) => {
       catch (err) {
         res.writeHead(err instanceof PostingRulesError ? err.status : 400);
         res.end(JSON.stringify({ error: (err as Error).message })); return;
+      }
+
+      if (checkNote) {
+        const checked = await validatePeerCheckWrite(
+          checkNote,
+          { handle, pseudonym, email: verifiedEmail(user) },
+          destinations,
+        );
+        if ('error' in checked) {
+          res.writeHead(checked.status);
+          res.end(JSON.stringify({ error: checked.error }));
+          return;
+        }
       }
 
       let benchmarkGroup: { admins: string[]; entries: JournalEntry[] } | undefined;
@@ -6890,6 +7258,8 @@ const server = createServer(async (req, res) => {
         to: destinations?.length ? destinations : undefined,
         repo: normalizeRepo(rawRepo),
         tags: normalizeTags(rawTags),
+        sources,
+        check: checkNote,
         benchmark: benchmarkNote,
       };
 
@@ -8410,9 +8780,21 @@ const server = createServer(async (req, res) => {
         res.end(JSON.stringify({ error: err.message, revoked: true }));
         return;
       }
+      const visibleChannelEntries = channelEntries
+        .filter(e => !isHiddenWhilePending(e.id, isEntryAuthor(e, viewerPseudonym, viewerHandle)));
+      const channelPeerChecks = await peerChecksForTargets(visibleChannelEntries, {
+        viewerHandle,
+        viewerPseudonym,
+        groupId: channelId,
+        humanView: true,
+        channelEntries: channelEntries.filter(e => !storage.isPending(e.id)),
+      });
       const entries = await readLikesService.attach(
-        channelEntries
-          .filter(e => !isHiddenWhilePending(e.id, isEntryAuthor(e, viewerPseudonym, viewerHandle))),
+        visibleChannelEntries.map(e => {
+          const sanitized = sanitizeEntryResearchMeta(e);
+          const checks = channelPeerChecks.get(e.id);
+          return { ...sanitized, ...(checks ? { peerChecks: checks } : {}) };
+        }),
         id => storage.isPending(id),
       );
       res.writeHead(200);
@@ -9748,11 +10130,22 @@ const server = createServer(async (req, res) => {
     if (req.method === 'GET' && url.pathname === '/api/search') {
       const query = url.searchParams.get('q') || '';
       const limit = parseInt(url.searchParams.get('limit') || '10');
-      const secretKey = url.searchParams.get('key');
-
-      if (!query) {
+      const secretKey = req.headers.authorization?.replace(/^Bearer /i, '') || url.searchParams.get('key');
+      let sourceFilter: SourceFilter | undefined;
+      try {
+        sourceFilter = parseSourceFilter({
+          source: url.searchParams.get('source'),
+          sourceStatus: url.searchParams.get('source_status'),
+        });
+      } catch (err) {
         res.writeHead(400);
-        res.end(JSON.stringify({ error: 'Query parameter q is required' }));
+        res.end(JSON.stringify({ error: (err as Error).message }));
+        return;
+      }
+
+      if (!query && !sourceFilter) {
+        res.writeHead(400);
+        res.end(JSON.stringify({ error: 'Query parameter q or source/source_status is required' }));
         return;
       }
 
@@ -9771,7 +10164,13 @@ const server = createServer(async (req, res) => {
       // Same visibility checks as the feed: entries addressed to people or groups
       // are returned only to their author and recipients. Over-fetch so filtering
       // doesn't shrink the page.
-      const candidates = (await storage.searchEntries(query, Math.min(Math.max(limit, 1) * 4, 200))).map(normalizeEntry);
+      const scanLimit = sourceFilter ? 500 : Math.min(Math.max(limit, 1) * 4, 200);
+      const rawCandidates = query
+        ? await storage.searchEntries(query, scanLimit)
+        : await storage.getEntries(scanLimit);
+      const candidates = rawCandidates
+        .map(normalizeEntry)
+        .filter(e => !sourceFilter || matchesSourceFilter(e, sourceFilter));
       const results: JournalEntry[] = [];
       const channelAccessCache = new Map<string, boolean>();
       for (const e of candidates) {
@@ -9782,11 +10181,21 @@ const server = createServer(async (req, res) => {
         }
       }
 
+      const searchPeerChecks = await peerChecksForTargets(results, {
+        viewerHandle: authorHandle || undefined,
+        viewerEmail: authorEmail,
+        viewerPseudonym: authorPseudonym,
+        publicOnly: !authorHandle && !authorPseudonym,
+        humanView: true,
+      });
+
       // Strip content from hidden entries (except for author's own)
       const strippedResults = await readLikesService.attach(
         results.map(e => {
           const isAuthor = isEntryAuthor(e, authorPseudonym, authorHandle);
-          return stripHiddenContent(e, isAuthor);
+          const visible = sanitizeEntryResearchMeta(stripHiddenContent(e, isAuthor));
+          const checks = visible.content === e.content ? searchPeerChecks.get(e.id) : undefined;
+          return { ...visible, ...(checks ? { peerChecks: checks } : {}) };
         }),
         id => storage.isPending(id),
       );

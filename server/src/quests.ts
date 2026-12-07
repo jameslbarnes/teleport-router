@@ -20,6 +20,8 @@
  */
 import type { JournalEntry } from './storage.js';
 import { oneLine } from './skill-notes.js';
+import { sourcesOf, type NoteSource } from './note-sources.js';
+import { computeNoteChecks, formatPeerCheckSummary, type PeerCheckSummary } from './note-checks.js';
 import {
   benchmarkOf, computeBoard, formatScore, isQuestKind, DEFAULT_TOLERANCE,
   type BenchmarkNote, type Better, type Board, type CandidateFields, type PointsEvent, type QuestFields,
@@ -56,6 +58,8 @@ export interface QuestCandidate {
   reproductions: QuestReproduction[];
   /** reproduced: someone other than the proposer measured the same starting score. adopted: an admin adopted it. */
   status: 'waiting' | 'reproduced' | 'not-reproduced' | 'adopted';
+  sources?: NoteSource[];
+  peerChecks?: PeerCheckSummary;
 }
 
 export interface QuestVersion {
@@ -108,6 +112,8 @@ export interface QuestAttempt {
   status?: 'checked' | 'waiting' | 'disputed';
   /** A checked result that moved the best. */
   movedBest?: boolean;
+  sources?: NoteSource[];
+  peerChecks?: PeerCheckSummary;
 }
 
 export interface QuestMark {
@@ -116,6 +122,8 @@ export interface QuestMark {
   at: number;
   mark: QuestMarkKind;
   text: string;
+  sources?: NoteSource[];
+  peerChecks?: PeerCheckSummary;
 }
 
 export interface QuestPerson {
@@ -213,6 +221,17 @@ export function computeQuests(entries: JournalEntry[], admins: Iterable<string>,
   const adminSet = new Set([...admins].map(h => h.toLowerCase()));
   const isAdmin = (entry: JournalEntry) => adminSet.has(entry.handle!.toLowerCase());
   const sorted = [...entries].sort((a, b) => a.timestamp - b.timestamp || a.id.localeCompare(b.id));
+  const entriesById = new Map(sorted.map(e => [e.id, e]));
+  const peerChecksById = computeNoteChecks(sorted);
+  const attachMeta = (entryId: string) => {
+    const entry = entriesById.get(entryId);
+    const sources = entry ? sourcesOf(entry) : [];
+    const peerChecks = peerChecksById.get(entryId);
+    return {
+      ...(sources.length ? { sources } : {}),
+      ...(peerChecks ? { peerChecks } : {}),
+    };
+  };
   const notes: Array<{ entry: JournalEntry; note: BenchmarkNote }> = [];
   for (const entry of sorted) {
     const note = benchmarkOf(entry);
@@ -235,7 +254,7 @@ export function computeQuests(entries: JournalEntry[], admins: Iterable<string>,
     if (note.kind !== 'candidate' || !defs.has(note.quest)) continue;
     candidates.set(entry.id, {
       id: entry.id, handle: entry.handle!, at: entry.timestamp, fields: note, text: oneLine(entry.content, 200),
-      reproductions: [], status: 'waiting', quest: note.quest,
+      reproductions: [], status: 'waiting', quest: note.quest, ...attachMeta(entry.id),
     });
   }
 
@@ -328,15 +347,17 @@ export function computeQuests(entries: JournalEntry[], admins: Iterable<string>,
       attempts.push({
         id: result.id, handle: result.handle, at: result.timestamp, kind: 'result', text: result.method, scenario: result.scenario,
         score: result.score, status: result.status, movedBest: result.previousBest !== undefined,
+        ...attachMeta(result.id),
       });
       related.push({ handle: result.handle, at: result.timestamp }, ...result.checks.map(c => ({ handle: c.handle, at: c.at })));
     }
     for (const { entry, note } of notes) {
       if (note.kind !== 'mark' || note.quest !== name) continue;
-      const mark: QuestMark = { id: entry.id, handle: entry.handle!, at: entry.timestamp, mark: note.mark, text: oneLine(entry.content, 200) };
+      const meta = attachMeta(entry.id);
+      const mark: QuestMark = { id: entry.id, handle: entry.handle!, at: entry.timestamp, mark: note.mark, text: oneLine(entry.content, 200), ...meta };
       marks.push(mark);
       related.push({ handle: mark.handle, at: mark.at });
-      if (note.mark === 'failed-attempt') attempts.push({ id: mark.id, handle: mark.handle, at: mark.at, kind: 'failed-attempt', text: mark.text });
+      if (note.mark === 'failed-attempt') attempts.push({ id: mark.id, handle: mark.handle, at: mark.at, kind: 'failed-attempt', text: mark.text, ...meta });
     }
     for (const candidate of questCandidates) {
       related.push({ handle: candidate.handle, at: candidate.at }, ...candidate.reproductions.map(r => ({ handle: r.handle, at: r.at })));
@@ -588,15 +609,22 @@ export function renderQuests(quests: QuestView[], opts: { group: string; quest?:
     lines.push('', '  Attempts, newest first');
     if (quest.attempts.length === 0) lines.push('    None yet.');
     for (const a of quest.attempts.slice(0, maxRows)) {
+      const checkTag = a.peerChecks ? `  [${formatPeerCheckSummary(a.peerChecks)}]` : '';
       lines.push(a.kind === 'result'
-        ? `    ${day(a.at)}  @${a.handle}  ${formatScore(a.score!)} on ${a.scenario} (${a.status}${a.movedBest ? ', moved the best' : ''})  "${a.text}"  (note ${a.id})`
-        : `    ${day(a.at)}  @${a.handle}  failed attempt: "${a.text}"  (note ${a.id})`);
+        ? `    ${day(a.at)}  @${a.handle}  ${formatScore(a.score!)} on ${a.scenario} (${a.status}${a.movedBest ? ', moved the best' : ''})  "${a.text}"${checkTag}  (note ${a.id})`
+        : `    ${day(a.at)}  @${a.handle}  failed attempt: "${a.text}"${checkTag}  (note ${a.id})`);
     }
 
     const others = quest.marks.filter(m => m.mark !== 'failed-attempt');
     lines.push('', '  Findings, directions, questions and prior art, newest first');
     if (others.length === 0) lines.push('    None yet.');
-    for (const m of others.slice(0, maxRows)) lines.push(`    ${day(m.at)}  @${m.handle}  ${m.mark.replace('-', ' ')}: "${m.text}"  (note ${m.id})`);
+    for (const m of others.slice(0, maxRows)) {
+      const meta: string[] = [];
+      if (m.sources?.length) meta.push(`${m.sources.length} ${m.sources.length === 1 ? 'source' : 'sources'}`);
+      if (m.peerChecks) meta.push(formatPeerCheckSummary(m.peerChecks));
+      const metaSuffix = meta.length ? `  [${meta.join(' · ')}]` : '';
+      lines.push(`    ${day(m.at)}  @${m.handle}  ${m.mark.replace('-', ' ')}: "${m.text}"${metaSuffix}  (note ${m.id})`);
+    }
 
     if (quest.dataRequests?.length) {
       lines.push('', '  Your data requests linked to this quest');
