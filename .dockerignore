@@ -1,0 +1,29 @@
+# Exclude monorepo client/adapter/plugin trees, docs, evidence archives, and
+# local caches from the Router enclave Docker build context.
+.git
+.github
+.agents
+.claude
+.claude-plugin
+
+# Client fork, Paseo plugins, CRM backend, docs, and enclave evidence archives
+paseo
+adapters
+plugins
+relationship-hub
+evidences
+docs
+roadmap
+subhost
+scripts
+
+# Dependencies, local build outputs, and secrets (rebuilt cleanly in Docker)
+**/node_modules
+**/dist
+web/.astro
+onboarding-assets
+.env
+.env.*
+*-credentials.json
+docker-compose*.yml
+*.log

@@ -4,8 +4,36 @@ on:
   push:
     branches: [master, main]
     tags: ['v*']
+    paths-ignore:
+      - 'paseo/**'
+      - 'relationship-hub/**'
+      - 'adapters/paseo-router-messages/**'
+      - 'adapters/paseo-etherea-feed/**'
+      - 'evidences/**'
+      - 'docs/**'
+      - 'roadmap/**'
+      - 'README.md'
+      - 'CLAUDE.md'
+      - 'VERIFICATION-REPORT.md'
+      - '.github/workflows/paseo-desktop.yml'
+      - '.github/workflows/pages.yml'
+      - '.github/workflows/perf.yml'
   pull_request:
     branches: [master, main]
+    paths-ignore:
+      - 'paseo/**'
+      - 'relationship-hub/**'
+      - 'adapters/paseo-router-messages/**'
+      - 'adapters/paseo-etherea-feed/**'
+      - 'evidences/**'
+      - 'docs/**'
+      - 'roadmap/**'
+      - 'README.md'
+      - 'CLAUDE.md'
+      - 'VERIFICATION-REPORT.md'
+      - '.github/workflows/paseo-desktop.yml'
+      - '.github/workflows/pages.yml'
+      - '.github/workflows/perf.yml'
   workflow_dispatch:
     inputs:
       deploy:
