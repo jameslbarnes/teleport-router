@@ -47,6 +47,7 @@ import { FirestoreStorage, MemoryStorage, StagedStorage, type Storage, type Jour
 import { personPage, personPageAnswer, personPageCursor, mergePersonNotes, personNotesSource, PERSON_SCAN_ALL } from './person-paging.js';
 import { withGroupStore, MemoryGroupStore, GroupStoreRevokedError, groupPrefix, GROUP_GRANT_ACTIONS, type GroupStoreResolver } from './group-store.js';
 import type { tinyCloudGroups } from './tinycloud-group-store.js';
+import { storageNotice, storageWatch, StorageFullError } from './tinycloud-storage.js';
 import { authorStorage, recordCodec } from './author-store.js';
 import { startLinkJob, type LinkJob } from './author-link-job.js';
 import { discordGroups, DiscordGroupError } from './discord-groups.js';
@@ -1310,6 +1311,14 @@ const traceAgentPair = traceAgentPairing({
   baseUrl: BASE_URL,
   host: process.env.TINYCLOUD_HOST || 'https://tee.node.tinycloud.xyz',
 });
+/**
+ * What to tell this person about their own TinyCloud storage, where their notes are saved, when it is full
+ * or nearly full; null otherwise (nearly always). Nothing is looked up: Router answers from what it learned
+ * when TinyCloud last refused or reported on that space.
+ */
+function storageNoticeFor(user: User | null | undefined): string | null {
+  return storageNotice(storageWatch, user?.handle, user?.tinycloud?.space);
+}
 /** A post as this reader may see it now, with the feed's rules: a waiting post for its author only, a private group's for current members. */
 async function visibleToReader(id: string, actor: { pseudonym: string; user: User | null }): Promise<JournalEntry | null> {
   const entry = await storage.getEntry(id);
@@ -3033,7 +3042,10 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
         const view = postingRulesView(rules);
         // The guide is about 7,000 characters. Send it when it is needed, not on every read.
         const wantsGuide = args?.include_guide === true || !rules;
-        return { content: [{ type: 'text' as const, text: JSON.stringify(wantsGuide ? view : { rules: view.rules, revision: view.revision, effective_instructions: view.effective_instructions }) }] };
+        // Agents read the rules at the start of each session, so a full or nearly full TinyCloud space is said there.
+        const notice = storageNoticeFor(user);
+        const storageField = notice ? { storage_notice: `${notice} Tell the person this once in this conversation, in plain words.` } : {};
+        return { content: [{ type: 'text' as const, text: JSON.stringify(wantsGuide ? { ...view, ...storageField } : { rules: view.rules, revision: view.revision, effective_instructions: view.effective_instructions, ...storageField }) }] };
       } catch (err) {
         return { content: [{ type: 'text' as const, text: err instanceof PostingRulesError ? err.message : 'Could not load or save your rules. Please retry.' }], isError: true };
       }
@@ -3324,6 +3336,10 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
         mapLine = `On the map: ${markKind ? `${markKind.replace('-', ' ')} at ` : ''}"${label}" (${placeRef}), shown there once it publishes.`;
         responseText += `\n\n${mapLine}`;
       }
+      // A full TinyCloud space holds this note up; a nearly full one will soon. Say so, and where to make room.
+      const storageNote = storageNoticeFor(currentUser);
+      const storageLineText = storageNote ? `Storage: ${storageNote}` : undefined;
+      if (storageLineText) responseText += `\n\n${storageLineText}`;
 
       const { queryUsed, results: relatedResults } = await buildRelatedResults({
         entryText: entry.trim(),
@@ -3337,7 +3353,7 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
       })}`;
 
       return {
-        structuredContent: { receipt, ...(benchmarkLine ? { benchmark: benchmarkLine } : {}), ...(mapLine ? { map: mapLine } : {}) },
+        structuredContent: { receipt, ...(benchmarkLine ? { benchmark: benchmarkLine } : {}), ...(mapLine ? { map: mapLine } : {}), ...(storageLineText ? { storage: storageLineText } : {}) },
         content: [{
           type: 'text' as const,
           text: responseText,
@@ -5341,16 +5357,22 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
           : !noticeRecorded(e) ? 'waiting for sharing notice; countdown not started'
           : timeUntilPublish > 0
             ? `publishes in ${Math.round(timeUntilPublish / 60000)} min`
-            : 'publishing soon';
+            : storage.publishFailure(e.id) instanceof StorageFullError
+              ? 'waiting: the TinyCloud storage it is saved to is full; publishes once there is room'
+              : 'publishing soon';
         if (!isEntryAuthor(e, pseudonym, handle) && !isHeldByAutomatedReview(e, now)) {
           const heldBy = e.moderationHeldBy ? ` by @${e.moderationHeldBy}` : '';
           return `[${e.id}] ${author} (${timeStr}${heldBy}):\n(content hidden: only entries held by automated review can be read before they publish)`;
         }
         return `[${e.id}] ${author} (${timeStr}):\n${e.content.slice(0, 500)}${e.content.length > 500 ? '...' : ''}`;
       });
+      // When the person's own notes wait on full storage, say where to make room.
+      const heldUp = entries.some(e => isEntryAuthor(e, pseudonym, handle) && storage.publishFailure(e.id) instanceof StorageFullError);
+      // The notice is extra: a failed lookup must not cost the person their list of waiting notes.
+      const storageNote = heldUp ? storageNoticeFor(await storage.getUserByKeyHash(keyHash).catch(() => null)) : null;
 
       return {
-        content: [{ type: 'text' as const, text: `${entries.length} pending entries:\n\n${lines.join('\n\n---\n\n')}` }],
+        content: [{ type: 'text' as const, text: `${entries.length} pending entries:\n\n${lines.join('\n\n---\n\n')}${storageNote ? `\n\nStorage: ${storageNote}` : ''}` }],
       };
     }
 

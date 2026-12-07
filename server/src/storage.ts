@@ -11,6 +11,7 @@ import { tracePointer } from './trace-pointer.js';
 import type { AuthorBinding } from './author-store.js';
 import { nextPostingRules, type PostingRules, type PostingRulesDraft } from './posting-rules.js';
 import { prepareNotice, noticeRecorded, recordNotice, SharingNoticeError, type SharingNotice } from './sharing-notice.js';
+import { StorageFullError } from './tinycloud-storage.js';
 
 // Visibility levels for entries
 export type EntryVisibility = 'public' | 'private' | 'ai-only';
@@ -1889,6 +1890,8 @@ export class StagedStorage implements Storage {
   private pendingConversations: Map<string, Conversation> = new Map();
   private publishingEntries = new Map<string, Promise<JournalEntry | null>>();
   private publishingConversations = new Map<string, Promise<Conversation>>();
+  /** Why each waiting note's last try to publish failed, so its author can be told (a full TinyCloud space, say). */
+  private publishFailures = new Map<string, unknown>();
   private published: Storage & Record<string, any>;
   private publishDelayMs: number;
   private publishInterval: NodeJS.Timeout | null = null;
@@ -1928,6 +1931,7 @@ export class StagedStorage implements Storage {
     // An unavailable author's store must not stop other authors from publishing.
     // All failures leave the original waiting record available for retry/recovery.
     const jobs: Promise<unknown>[] = [];
+    for (const id of this.publishFailures.keys()) if (!this.pending.has(id)) this.publishFailures.delete(id);
     for (const [id, entry] of this.pending) if (entry.publishAt && entry.publishAt <= now && !entry.moderationHeld && noticeRecorded(entry)) jobs.push(this.publishEntry(id));
     for (const [id, conversation] of this.pendingConversations) if (conversation.publishAt && conversation.publishAt <= now) {
       let task = this.publishingConversations.get(id);
@@ -1943,8 +1947,16 @@ export class StagedStorage implements Storage {
       jobs.push(task);
     }
     const results = await Promise.allSettled(jobs);
-    const failed = results.filter(r => r.status === 'rejected').length;
-    if (failed) console.error(`[Storage] ${failed} publications failed; waiting records retained`);
+    const failures = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+    if (failures.length) {
+      const full = failures.filter(r => r.reason instanceof StorageFullError).length;
+      console.error(`[Storage] ${failures.length} publications failed${full ? ` (${full} because TinyCloud storage is full)` : ''}; waiting records retained`);
+    }
+  }
+
+  /** Why this waiting note did not publish on its last try, if it failed. */
+  publishFailure(id: string): unknown {
+    return this.pending.has(id) ? this.publishFailures.get(id) : undefined;
   }
 
   async addEntry(entry: Omit<JournalEntry, 'id'>, stagingDelayMs?: number, options?: { notice?: boolean }): Promise<JournalEntry> {
@@ -2086,7 +2098,10 @@ export class StagedStorage implements Storage {
     if (!noticeRecorded(entry)) throw new SharingNoticeError('Show the sharing notice in the conversation, then record its delivery with router_record_sharing_notice before publishing.');
     const task = (async () => {
       const { publishAt, moderationHeld, moderationHoldReason, moderationHeldBy, scheduledPublishAt, ...publishedEntry } = entry;
-      const saved = await this.published.addEntry(publishedEntry);
+      let saved: JournalEntry;
+      try { saved = await this.published.addEntry(publishedEntry); }
+      catch (err) { this.publishFailures.set(id, err); throw err; }
+      this.publishFailures.delete(id);
       this.pending.delete(id);
       if (this.onPublishCallback) {
         try { this.onPublishCallback(saved); }
