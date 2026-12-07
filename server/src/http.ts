@@ -67,7 +67,7 @@ import { normalizeSkillNote, currentSkills, isSkillNote, skillKey, renderSkillIn
   type SkillNote, type SkillUse, type SkillIndexItem } from './skill-notes.js';
 import { normalizeBenchmarkNote, computeBoard, renderBoard, benchmarkWriteProblem, previewBenchmarkNote, isQuestKind, touchesQuest,
   type BenchmarkNote } from './benchmarks.js';
-import { computeQuests, renderQuests, questWriteProblem, previewQuestNote, QUEST_HISTORY_LIMIT, type QuestView } from './quests.js';
+import { computeQuests, renderQuests, questWriteProblem, previewQuestNote, QUEST_HISTORY_LIMIT, type QuestView, type QuestDataRequest } from './quests.js';
 import { normalizeTerritoryNote, normalizePlaceRef, normalizeMark, computeMaps, renderMaps, placeWriteProblem,
   type TerritoryNote, type MarkKind, type MapView } from './research-map.js';
 import { skillNotesOn, benchmarksOn, researchMapsOn, switchedOffTool, switchedOffWriteFields, switchedOffFieldMessage, writeSchemaFor,
@@ -354,7 +354,8 @@ export const SYSTEM_SKILLS: Skill[] = [
             guards: { type: 'array', items: { type: 'string' }, description: 'For a quest: names of scenarios whose numbers must not get worse.' },
             budget: { type: 'string', description: 'For a quest: what members may spend on it, and the cap, one line.' },
             status: { type: 'string', enum: ['open', 'done', 'stopped'], description: 'For a quest: open unless it is done or stopped.' },
-            adopts: { type: 'string', description: 'For a scenario, with quest: the candidate note it adopts. Someone other than the candidate’s proposer must have reproduced its starting score.' },
+            adopts: { type: 'string', description: 'For a scenario, with quest: the candidate note it adopts. Someone other than the candidate’s proposer must have reproduced its starting score, unless self_checked is true.' },
+            self_checked: { type: 'boolean', description: 'For an adopting scenario: set true to adopt a candidate solo before another member reproduces it (0 adoption points until reproduced).' },
             why: { type: 'string', description: 'For a candidate: why this number stands for the quest’s goal.' },
             cost: { type: 'string', description: 'For a candidate: what one run costs (time, tokens or money).' },
             noise: { type: 'number', description: 'For a candidate: run-to-run noise in the metric’s units, if measured.' },
@@ -2219,18 +2220,29 @@ async function groupMapData(rawGroupId: string, handle: string): Promise<{ group
   return { groupId, maps: computeMaps(entries, admins, benchmarksOn() ? computeBoard(entries, admins) : undefined) };
 }
 
-type GroupQuests = { groupId: string; name: string; quests: QuestView[] };
+type GroupQuests = { groupId: string; name: string; viewerIsAdmin: boolean; memberCount: number; quests: QuestView[] };
 
 /**
  * Quests worked out for a current member: in one private group, or, with no group named, in every
  * private group of theirs where quests are on. Membership is checked before anything else is said
  * about a named group.
  */
-async function groupQuestData(handle: string, rawGroupId?: string): Promise<{ groups: GroupQuests[] } | { error: string }> {
+async function groupQuestData(
+  handle: string,
+  rawGroupId?: string,
+  actor?: { user: User | null; pseudonym: string; keyHash: string },
+): Promise<{ groups: GroupQuests[] } | { error: string }> {
   const named = rawGroupId !== undefined;
   const ids = named
     ? [rawGroupId!.trim().toLowerCase().replace(/^#/, '')]
     : (await storage.getSubscribedChannels(handle)).map(c => c.id).filter(id => questsOnIn(id));
+  let viewerRequests: Array<QuestDataRequest & { quest: string; questGroup?: string }> = [];
+  if (actor) {
+    try {
+      const res = await handleTraceAccess(actor, { action: 'quest_list' }) as { requests?: Array<QuestDataRequest & { quest: string; questGroup?: string }> };
+      if (Array.isArray(res?.requests)) viewerRequests = res.requests;
+    } catch { /* trace store issues never block reading quests */ }
+  }
   const groups: GroupQuests[] = [];
   for (const groupId of ids) {
     const group = isValidChannelId(groupId) ? await storage.getChannel(groupId) : null;
@@ -2252,7 +2264,19 @@ async function groupQuestData(handle: string, rawGroupId?: string): Promise<{ gr
       continue;
     }
     const admins = current.subscribers.filter(s => s.role === 'admin').map(s => s.handle);
-    groups.push({ groupId, name: current.name, quests: computeQuests(entries, admins) });
+    const computed = computeQuests(entries, admins).map(q => {
+      const linked = viewerRequests
+        .filter(r => r.quest === q.name && (!r.questGroup || r.questGroup === groupId))
+        .map(({ quest: _q, questGroup: _g, ...rest }) => rest);
+      return linked.length ? { ...q, dataRequests: linked } : q;
+    });
+    groups.push({
+      groupId,
+      name: current.name,
+      viewerIsAdmin: admins.some(a => a.toLowerCase() === handle.toLowerCase()),
+      memberCount: current.subscribers.length,
+      quests: computed,
+    });
   }
   return { groups };
 }
@@ -3443,7 +3467,7 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
       const groupId = typeof a.group_id === 'string' && a.group_id.trim() ? a.group_id : undefined;
       const quest = typeof a.quest === 'string' && a.quest.trim() ? a.quest.trim().toLowerCase() : undefined;
       if (quest && !groupId) return say('Name the group as well: group_id and quest.', true);
-      const loaded = await groupQuestData(viewer.handle, groupId);
+      const loaded = await groupQuestData(viewer.handle, groupId, { user: viewer, pseudonym, keyHash });
       if ('error' in loaded) return say(loaded.error, true);
       if (loaded.groups.length === 0) return say('None of the person’s private groups has quests switched on.');
       // Text only, like the board and the map.
@@ -6785,7 +6809,7 @@ const server = createServer(async (req, res) => {
     // ─────────────────────────────────────────────────────────────
     if (req.method === 'POST' && url.pathname === '/api/entries') {
       const body = await readBody(req);
-      const { content, secret_key, inReplyTo, to, posting_intent, repo: rawRepo, tags: rawTags } = JSON.parse(body);
+      const { content, secret_key, inReplyTo, to, posting_intent, repo: rawRepo, tags: rawTags, benchmark: rawBenchmark } = JSON.parse(body);
 
       if (!isValidSecretKey(secret_key)) {
         res.writeHead(400);
@@ -6796,6 +6820,14 @@ const server = createServer(async (req, res) => {
       if (!content || content.trim().length === 0) {
         res.writeHead(400);
         res.end(JSON.stringify({ error: 'Content cannot be empty' }));
+        return;
+      }
+
+      let benchmarkNote: BenchmarkNote | undefined;
+      try { benchmarkNote = normalizeBenchmarkNote(rawBenchmark); }
+      catch (err) {
+        res.writeHead(400);
+        res.end(JSON.stringify({ error: (err as Error).message }));
         return;
       }
 
@@ -6822,6 +6854,29 @@ const server = createServer(async (req, res) => {
         res.end(JSON.stringify({ error: (err as Error).message })); return;
       }
 
+      let benchmarkGroup: { admins: string[]; entries: JournalEntry[] } | undefined;
+      if (benchmarkNote) {
+        const refuse = (status: number, error: string) => { res.writeHead(status); res.end(JSON.stringify({ error })); };
+        if (!handle) { refuse(400, `A benchmark note is shared under a handle. Choose one at ${BASE_URL}/join.`); return; }
+        const dests = destinations || [];
+        const groupId = dests.length === 1 && dests[0].startsWith('#') ? dests[0].slice(1).toLowerCase() : '';
+        const group = groupId && isValidChannelId(groupId) ? await storage.getChannel(groupId) : null;
+        if (!group || !isInviteOnlyGroup(group) || !group.subscribers.some(s => s.handle === handle)) {
+          refuse(403, 'A benchmark note goes to exactly one private group you belong to, and nowhere else: set `to` to ["#group"].');
+          return;
+        }
+        if (!questsOnIn(groupId)) {
+          if (touchesQuest(benchmarkNote)) { refuse(403, `Quests are not switched on in #${groupId}. Nothing was posted.`); return; }
+          if (!benchmarksOn()) { refuse(403, switchedOffFieldMessage('Benchmarks', 'benchmark')); return; }
+        }
+        const admins = group.subscribers.filter(s => s.role === 'admin').map(s => s.handle);
+        const entries = (await storage.getChannelEntries(groupId, questsOnIn(groupId) ? QUEST_HISTORY_LIMIT : 500)).filter(e => !storage.isPending(e.id));
+        const problem = benchmarkWriteProblem(benchmarkNote, handle, entries, admins)
+          || questWriteProblem(benchmarkNote, handle, entries, admins);
+        if (problem) { refuse(400, problem); return; }
+        benchmarkGroup = { admins, entries };
+      }
+
       // Auto-detect reflections by content length (500+ chars = essay/reflection)
       const isReflection = content.trim().length >= 500;
 
@@ -6835,6 +6890,7 @@ const server = createServer(async (req, res) => {
         to: destinations?.length ? destinations : undefined,
         repo: normalizeRepo(rawRepo),
         tags: normalizeTags(rawTags),
+        benchmark: benchmarkNote,
       };
 
       if (parentEntry) {
@@ -6864,8 +6920,20 @@ const server = createServer(async (req, res) => {
         });
       }
 
+      const benchmarkPreview = benchmarkNote && benchmarkGroup && handle
+        ? [
+          isQuestKind(benchmarkNote) ? '' : previewBenchmarkNote(benchmarkNote, handle, benchmarkGroup.entries, benchmarkGroup.admins),
+          touchesQuest(benchmarkNote) ? previewQuestNote(benchmarkNote, handle, benchmarkGroup.entries, benchmarkGroup.admins) : '',
+        ].filter(Boolean).join(' ') || undefined
+        : undefined;
+
       res.writeHead(201);
-      res.end(JSON.stringify({ entry, pseudonym, receipt: sharingReceipt(entry, BASE_URL, storage instanceof StagedStorage && storage.isPending(entry.id)) }));
+      res.end(JSON.stringify({
+        entry,
+        pseudonym,
+        receipt: sharingReceipt(entry, BASE_URL, storage instanceof StagedStorage && storage.isPending(entry.id)),
+        ...(benchmarkPreview ? { benchmarkPreview } : {}),
+      }));
       return;
     }
 
@@ -8283,14 +8351,18 @@ const server = createServer(async (req, res) => {
         res.end(JSON.stringify({ error: 'That group ID could not be read.' }));
         return;
       }
-      const loaded = await groupQuestData(viewer.handle, groupId);
+      const loaded = await groupQuestData(viewer.handle, groupId, { user: viewer, pseudonym: derivePseudonym(key), keyHash: hashSecretKey(key) });
       if ('error' in loaded) {
         res.writeHead(403);
         res.end(JSON.stringify({ error: loaded.error }));
         return;
       }
       res.writeHead(200, { 'Cache-Control': 'no-store' });
-      res.end(JSON.stringify({ viewer: viewer.handle, groups: loaded.groups }));
+      res.end(JSON.stringify({
+        viewer: viewer.handle,
+        capabilities: { questWrites: true, soloQuests: true, questTraceRequests: true },
+        groups: loaded.groups,
+      }));
       return;
     }
 

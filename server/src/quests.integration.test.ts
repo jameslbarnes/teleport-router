@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
+import { SigningKey } from 'ethers';
 import { generateSecretKey } from './identity.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
@@ -176,7 +177,12 @@ describe('quests in chosen groups', () => {
     expect((await api('/api/quests')).status).toBe(401);
     const all = await (await api('/api/quests', undefined, member.key)).json() as any;
     expect(all.viewer).toBe(member.handle);
+    expect(all.capabilities).toEqual({ questWrites: true, soloQuests: true, questTraceRequests: true });
     expect(all.groups.map((g: any) => g.groupId)).toEqual([lab]);
+    expect(all.groups[0].viewerIsAdmin).toBe(false);
+    expect(all.groups[0].memberCount).toBe(3);
+    const adminView = await (await api('/api/quests', undefined, admin.key)).json() as any;
+    expect(adminView.groups[0].viewerIsAdmin).toBe(true);
     const [quest] = all.groups[0].quests;
     expect(quest).toMatchObject({ name: 'agent-naming', stage: 'climbing', aimReached: true, benchmark: { scenario: 'first-try-pointing', best: { score: 81 } } });
     expect(quest.candidates[0]).toMatchObject({ id: candidateId, status: 'adopted' });
@@ -185,6 +191,101 @@ describe('quests in chosen groups', () => {
     expect((await api(`/api/channels/${other}/quests`, undefined, member.key)).status).toBe(403);
     const one = await (await api(`/api/channels/${lab}/quests`, undefined, checker.key)).json() as any;
     expect(one.groups[0].quests[0].name).toBe('agent-naming');
+  });
+
+  it('accepts validated quest notes directly through POST /api/entries and supports solo self-checked adoption', async () => {
+    const restWrite = async (key: string, content: string, benchmark: Record<string, unknown>, to = [`#${lab}`]) => {
+      const res = await api('/api/entries', { secret_key: key, content, to, posting_intent: 'user-requested', benchmark });
+      const data = await res.json() as any;
+      if (!res.ok) return { status: res.status, error: data.error as string, id: '' };
+      if (data.receipt?.notification_required) {
+        expect((await api(`/api/entries/${data.entry.id}/notice`, {
+          notice_id: data.receipt.notice_id, notice_sha256: data.receipt.notice_sha256,
+          evidence_kind: 'client_reported', conversation_ref: 'synthetic-quest-rest',
+        }, key)).ok).toBe(true);
+      }
+      expect((await api(`/api/entries/${data.entry.id}/publish`, {}, key)).ok).toBe(true);
+      return { status: res.status, error: '', id: data.entry.id as string, preview: data.benchmarkPreview as string | undefined };
+    };
+
+    // Non-admin cannot start a quest over REST.
+    const denied = await restWrite(member.key, 'Unauthorized quest', { kind: 'quest', quest: 'solo-bench', goal: 'Not allowed' });
+    expect(denied.status).toBe(400);
+    expect(denied.error).toMatch(/Only an admin/);
+
+    // Admin starts a solo quest, proposes a candidate, adopts it with self_checked: true, and logs a solo result.
+    const q = await restWrite(admin.key, 'Solo quest started from column', { kind: 'quest', quest: 'solo-bench', goal: 'Cut startup latency', aim: 1.5 });
+    expect(q.status).toBe(201);
+    expect(q.preview).toContain('solo-bench');
+
+    const cand = await restWrite(admin.key, 'Baseline measurement', {
+      kind: 'candidate', quest: 'solo-bench', scenario: 'startup-ms', title: 'Cold start seconds',
+      metric: 'seconds', better: 'lower', baseline: 2.8, noise: 0.1, how_to_score: 'Median of 10 cold starts',
+    });
+    expect(cand.status).toBe(201);
+
+    const adopted = await restWrite(admin.key, 'Adopting solo for now', {
+      kind: 'scenario', scenario: 'startup-ms', title: 'Cold start seconds', region: 'speed',
+      metric: 'seconds', better: 'lower', baseline: 2.8, how_to_score: 'Median of 10 cold starts',
+      quest: 'solo-bench', adopts: cand.id, self_checked: true,
+    });
+    expect(adopted.status).toBe(201);
+    expect(adopted.preview).toContain('self-checked');
+
+    const soloRes = await restWrite(admin.key, 'Preloaded cache', {
+      kind: 'result', scenario: 'startup-ms', score: 2.1, method: 'Preload index at boot',
+    });
+    expect(soloRes.status).toBe(201);
+
+    const after = await (await api(`/api/channels/${lab}/quests`, undefined, admin.key)).json() as any;
+    const solo = after.groups[0].quests.find((x: any) => x.name === 'solo-bench');
+    expect(solo.stage).toBe('climbing');
+    expect(solo.benchmark.selfChecked).toBe(true);
+    expect(solo.benchmark.best).toBeUndefined();
+    expect(solo.benchmark.selfBest).toMatchObject({ score: 2.1, handle: admin.handle });
+    expect(solo.people.find((p: any) => p.handle === admin.handle)?.points).toBe(0);
+  });
+
+  it('links trace requests to a quest and exposes them strictly to requester and owner only', async () => {
+    // Member writes a note in the quest group, admin sends a quest-linked trace request for it.
+    const noteRes = await api('/api/entries', { secret_key: member.key, content: `Session note for data request ${tag}`, to: [`#${lab}`], posting_intent: 'user-requested' });
+    const noteData = await noteRes.json() as any;
+    if (noteData.receipt?.notification_required) {
+      expect((await api(`/api/entries/${noteData.entry.id}/notice`, {
+        notice_id: noteData.receipt.notice_id, notice_sha256: noteData.receipt.notice_sha256,
+        evidence_kind: 'client_reported', conversation_ref: 'synthetic-quest-trace',
+      }, member.key)).ok).toBe(true);
+    }
+    expect((await api(`/api/entries/${noteData.entry.id}/publish`, {}, member.key)).ok).toBe(true);
+
+    const reqRes = await api('/api/trace-access', {
+      action: 'request',
+      entry_id: noteData.entry.id,
+      quest: 'agent-naming',
+      answer_public_key: SigningKey.computePublicKey('0x' + '11'.repeat(32), true),
+      app: { code: 'function analyze(trace, info) { return String(info.bytes); }', purpose: 'Measure pointing turns for agent-naming quest' },
+    }, admin.key);
+    const createdReq = await reqRes.json() as any;
+    expect(reqRes.ok, JSON.stringify(createdReq)).toBe(true);
+    expect(createdReq.quest).toBe('agent-naming');
+    expect(createdReq.quest_group).toBe(lab);
+
+    // Requester (admin) sees it as sent.
+    const adminQuests = await (await api(`/api/channels/${lab}/quests`, undefined, admin.key)).json() as any;
+    const adminQuest = adminQuests.groups[0].quests.find((q: any) => q.name === 'agent-naming');
+    expect(adminQuest.dataRequests).toHaveLength(1);
+    expect(adminQuest.dataRequests[0]).toMatchObject({ direction: 'sent', state: 'pending', entryId: noteData.entry.id });
+
+    // Owner (member) sees it as incoming.
+    const memberQuests = await (await api(`/api/channels/${lab}/quests`, undefined, member.key)).json() as any;
+    const memberQuest = memberQuests.groups[0].quests.find((q: any) => q.name === 'agent-naming');
+    expect(memberQuest.dataRequests).toHaveLength(1);
+    expect(memberQuest.dataRequests[0]).toMatchObject({ direction: 'incoming', state: 'pending', entryId: noteData.entry.id });
+
+    // Third member (checker) NEVER sees another pair's private trace requests.
+    const checkerQuests = await (await api(`/api/channels/${lab}/quests`, undefined, checker.key)).json() as any;
+    const checkerQuest = checkerQuests.groups[0].quests.find((q: any) => q.name === 'agent-naming');
+    expect(checkerQuest.dataRequests).toBeUndefined();
   });
 
   it('keeps a quest in view behind more than 500 newer notes', async () => {

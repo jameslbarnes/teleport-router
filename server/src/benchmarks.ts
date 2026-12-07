@@ -68,6 +68,8 @@ export interface ScenarioFields {
   quest?: string;
   /** With `quest`: the candidate note this scenario adopts. */
   adopts?: string;
+  /** With `adopts`: adopt a candidate solo before a second member reproduces it (0 points until reproduced). */
+  selfChecked?: boolean;
 }
 
 export type QuestStatus = 'open' | 'done' | 'stopped';
@@ -300,6 +302,10 @@ export function normalizeBenchmarkNote(input: unknown): BenchmarkNote | undefine
     if (note.adopts && !note.quest) throw new Error('benchmark.adopts needs benchmark.quest: the quest whose candidate this scenario adopts.');
     if (note.quest && !note.adopts) {
       throw new Error('A scenario becomes a quest\'s benchmark by adopting a candidate: set benchmark.adopts to the candidate note\'s ID, once someone other than its proposer has reproduced its starting score.');
+    }
+    if (flag(pick('self_checked', 'selfChecked'))) {
+      if (!note.adopts) throw new Error('benchmark.self_checked goes only with benchmark.adopts when adopting a quest candidate solo.');
+      note.selfChecked = true;
     }
     return note;
   }

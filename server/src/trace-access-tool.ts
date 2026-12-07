@@ -54,6 +54,8 @@ export function traceAccessTool(providers: readonly AttestedProvider[]) {
       model_key: { type: 'string', description: 'Required exactly when model is given: your own API key at that provider, made for this with a small spending limit. It stays in your conversation log. Router seals it at once and passes it to one run only.' },
     } : {}),
     request_id: { type: 'string' }, revision: { type: 'string', description: 'Required when declining or withholding.' },
+    quest: { type: 'string', description: 'Optional, for request or request_set: quest slug (e.g. "agent-naming") that this data request serves. Only you and the trace owner see it on the quest.' },
+    quest_group: { type: 'string', description: 'Optional, with quest: the private group ID holding the quest (derived from the post\'s group when omitted).' },
   }, required: ['action'] };
   return { description, inputSchema };
 }

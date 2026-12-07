@@ -73,9 +73,9 @@ export function switchedOffWriteFields(opts: { benchmarkAllowed?: boolean } = {}
 
 /** The part of the `benchmark` field's description that only members of a quest group read. */
 export const QUEST_KINDS_DESCRIPTION = ' In groups with quests (see router_quests): kind "quest": a group admin starts or changes a quest. "candidate": you propose a benchmark for a quest, with your starting score. '
-  + '"reproduction": you measured someone else’s candidate again. "mark": a finding, failed attempt, direction, question or prior art for a quest. A group admin adopts a candidate with a "scenario" that names the quest and the candidate.';
+  + '"reproduction": you measured someone else’s candidate again. "mark": a finding, failed attempt, direction, question or prior art for a quest. A group admin adopts a candidate with a "scenario" that names the quest and the candidate (or adds self_checked: true for solo progress before a second member reproduces it).';
 const QUEST_KINDS = ['quest', 'candidate', 'reproduction', 'mark'];
-const QUEST_ONLY_PROPERTIES = ['quest', 'goal', 'aim', 'guards', 'budget', 'status', 'adopts', 'why', 'cost', 'noise', 'could_mislead',
+const QUEST_ONLY_PROPERTIES = ['quest', 'goal', 'aim', 'guards', 'budget', 'status', 'adopts', 'self_checked', 'why', 'cost', 'noise', 'could_mislead',
   'stands_in_for_judgment', 'agreement', 'candidate', 'mark'];
 
 /**

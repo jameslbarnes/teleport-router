@@ -65,6 +65,8 @@ export interface QuestVersion {
   adoptedBy: string;
   at: number;
   current: boolean;
+  /** True when adopted solo before another member reproduced the candidate (0 adoption points until reproduced). */
+  selfChecked?: boolean;
 }
 
 export interface QuestBenchmark {
@@ -76,7 +78,11 @@ export interface QuestBenchmark {
   minGain?: number;
   testSetSha256?: string;
   howToScore?: string;
+  /** True while the adopted candidate has not yet been reproduced by a second member. */
+  selfChecked?: boolean;
   best?: { score: number; handle: string; replicated: boolean; noteId: string };
+  /** Best unverified (waiting) result when it beats `best` or when no peer-checked result exists yet (0 points). */
+  selfBest?: { score: number; handle: string; noteId: string };
   waiting: number;
   disputed: number;
 }
@@ -119,6 +125,21 @@ export interface QuestPerson {
   points: number;
 }
 
+/** A trace request linked to this quest, visible ONLY to its owner or requester. */
+export interface QuestDataRequest {
+  requestId: string;
+  entryId: string;
+  direction: 'incoming' | 'sent';
+  state: string;
+  requester: string;
+  owner: string;
+  purpose: string;
+  objective?: string;
+  role?: string;
+  groupId?: string;
+  createdAt: number;
+}
+
 export interface QuestView {
   name: string;
   goal: string;
@@ -146,6 +167,8 @@ export interface QuestView {
   people: QuestPerson[];
   /** Newest first. */
   events: PointsEvent[];
+  /** Viewer-scoped trace requests linked to this quest (incoming or sent by the viewer only). */
+  dataRequests?: QuestDataRequest[];
 }
 
 /**
@@ -241,19 +264,22 @@ export function computeQuests(entries: JournalEntry[], admins: Iterable<string>,
   }
 
   // Adoptions: scenarios by admins that name a quest and one of its candidates, measure exactly what
-  // was reproduced, and come after someone other than the proposer had reproduced it. Anything else
-  // is an ordinary scenario.
+  // was reproduced, and come either after someone other than the proposer had reproduced it, or
+  // explicitly marked self_checked for solo progress (0 adoption points until reproduced).
   const adoptions = new Map<string, QuestVersion[]>();
   for (const { entry, note } of notes) {
     if (note.kind !== 'scenario' || !note.quest || !note.adopts || !isAdmin(entry)) continue;
     const candidate = candidates.get(note.adopts);
     if (!candidate || candidate.quest !== note.quest || adoptionMismatch(note, candidate.fields).length) continue;
     if (scenarioNotes.get(note.name) !== 1) continue;
-    if (!heldBy(history.get(candidate.id) ?? [], entry.timestamp)) continue;
+    const reproducedAtAdoption = heldBy(history.get(candidate.id) ?? [], entry.timestamp);
+    if (!reproducedAtAdoption && !note.selfChecked) continue;
     if (candidate.fields.standsInForJudgment && !candidate.fields.agreement) continue;
     candidate.status = 'adopted';
+    const verifiedNow = reproducedAtAdoption || candidate.reproductions.some(r => r.confirms);
     adoptions.set(note.quest, [...(adoptions.get(note.quest) ?? []), {
       scenario: note.name, candidate: candidate.id, noteId: entry.id, adoptedBy: entry.handle!, at: entry.timestamp, current: false,
+      ...(!verifiedNow ? { selfChecked: true } : {}),
     }]);
   }
 
@@ -267,11 +293,17 @@ export function computeQuests(entries: JournalEntry[], admins: Iterable<string>,
     let benchmark: QuestBenchmark | undefined;
     if (scenario) {
       const s = scenario.fields;
+      const waitingResults = scenario.results.filter(r => r.status === 'waiting');
+      const topWaiting = waitingResults[0];
+      const selfBeatsChecked = topWaiting && (!scenario.best
+        || (s.better === 'lower' ? topWaiting.score < scenario.best.score - EPS : topWaiting.score > scenario.best.score + EPS));
       benchmark = {
         scenario: s.name, title: s.title, metric: s.metric, better: s.better, baseline: s.baseline, minGain: s.minGain,
         testSetSha256: s.testSetSha256, howToScore: s.howToScore,
+        ...(versions[0]?.selfChecked ? { selfChecked: true } : {}),
         best: scenario.best ? { score: scenario.best.score, handle: scenario.best.handle, replicated: scenario.best.replicated, noteId: scenario.best.id } : undefined,
-        waiting: scenario.results.filter(r => r.status === 'waiting').length,
+        ...(selfBeatsChecked ? { selfBest: { score: topWaiting.score, handle: topWaiting.handle, noteId: topWaiting.id } } : {}),
+        waiting: waitingResults.length,
         disputed: scenario.results.filter(r => r.status === 'disputed').length,
       };
     }
@@ -316,7 +348,7 @@ export function computeQuests(entries: JournalEntry[], admins: Iterable<string>,
 
     const events: PointsEvent[] = [];
     for (const candidate of questCandidates) {
-      const first = versions.filter(v => v.candidate === candidate.id).sort((a, b) => a.at - b.at)[0];
+      const first = versions.filter(v => v.candidate === candidate.id && !v.selfChecked).sort((a, b) => a.at - b.at)[0];
       if (first) {
         events.push({ at: first.at, handle: candidate.handle, points: QUEST_POINTS.adoptedCandidate, region: name, scenario: first.scenario, noteId: candidate.id,
           what: `proposed "${candidate.fields.title}", adopted as the benchmark of the quest ${name}` });
@@ -393,8 +425,8 @@ export function questWriteProblem(note: BenchmarkNote, author: string, entries: 
   if (!isAdmin) return 'Only an admin of the group can adopt a benchmark for a quest.';
   const candidate = quest.candidates.find(c => c.id === note.adopts);
   if (!candidate) return `benchmark.adopts must be a candidate for the quest "${quest.name}" in this group.`;
-  if (!candidate.reproductions.some(r => r.confirms)) {
-    return `Someone other than @${candidate.handle} must reproduce the candidate's starting score (${formatScore(candidate.fields.baseline)}) before it can be adopted.`;
+  if (!candidate.reproductions.some(r => r.confirms) && !note.selfChecked) {
+    return `Someone other than @${candidate.handle} must reproduce the candidate's starting score (${formatScore(candidate.fields.baseline)}) before it can be adopted, or set benchmark.self_checked to true for a self-checked solo benchmark (0 points until another member reproduces it).`;
   }
   if (candidate.fields.standsInForJudgment && !candidate.fields.agreement) {
     return 'This candidate stands in for a person\'s judgment. Before it can be adopted, a candidate must state its measured agreement with members\' own calls on cases it has not seen (benchmark.agreement).';
@@ -438,7 +470,8 @@ export function previewQuestNote(note: BenchmarkNote, author: string, entries: J
     const candidate = quest?.candidates.find(c => c.id === note.adopts);
     if (!quest || !candidate) return '';
     const version = quest.versions.length + 1;
-    return `Quest "${quest.name}": this adopts @${candidate.handle}'s candidate "${candidate.fields.title}" as ${version === 1 ? 'its first benchmark' : `version ${version} of its benchmark`}. `
+    const solo = !candidate.reproductions.some(r => r.confirms) && note.selfChecked;
+    return `Quest "${quest.name}": this adopts @${candidate.handle}'s candidate "${candidate.fields.title}" as ${version === 1 ? 'its first benchmark' : `version ${version} of its benchmark`}${solo ? ' (self-checked: 0 adoption points until another member reproduces it)' : ''}. `
       + `The quest climbs on it once it publishes${version > 1 ? '; earlier versions keep their own boards' : ''}.`;
   }
   return '';
@@ -459,7 +492,13 @@ function benchmarkLine(quest: QuestView): string {
       : 'Searching: no candidate benchmark yet.';
   }
   const facts = [`${b.metric}, ${b.better} is better`];
-  facts.push(b.best ? `best ${formatScore(b.best.score)} by @${b.best.handle}${b.best.replicated ? ', replicated' : ''}` : 'no checked result yet');
+  if (b.selfChecked) facts.push('self-checked, waiting for reproduction');
+  facts.push(b.best
+    ? `best ${formatScore(b.best.score)} by @${b.best.handle}${b.best.replicated ? ', replicated' : ''}`
+    : b.selfBest
+      ? `self-checked best ${formatScore(b.selfBest.score)} by @${b.selfBest.handle} (unverified, 0 pts)`
+      : 'no checked result yet');
+  if (b.best && b.selfBest) facts.push(`self-checked ${formatScore(b.selfBest.score)} by @${b.selfBest.handle} (unverified)`);
   if (b.baseline !== undefined) facts.push(`baseline ${formatScore(b.baseline)}`);
   if (quest.aim !== undefined) facts.push(`aim ${formatScore(quest.aim)}${quest.aimReached ? ' (reached)' : ''}`);
   if (b.waiting) facts.push(`${b.waiting} waiting for a check`);
@@ -559,6 +598,13 @@ export function renderQuests(quests: QuestView[], opts: { group: string; quest?:
     if (others.length === 0) lines.push('    None yet.');
     for (const m of others.slice(0, maxRows)) lines.push(`    ${day(m.at)}  @${m.handle}  ${m.mark.replace('-', ' ')}: "${m.text}"  (note ${m.id})`);
 
+    if (quest.dataRequests?.length) {
+      lines.push('', '  Your data requests linked to this quest');
+      for (const dr of quest.dataRequests.slice(0, maxRows)) {
+        const who = dr.direction === 'incoming' ? `from ${dr.requester}` : `to ${dr.owner}`;
+        lines.push(`    ${day(dr.createdAt)}  [${dr.direction} · ${dr.state}] ${who} on note ${dr.entryId}: "${oneLine(dr.objective || dr.purpose, 140)}"  (request ${dr.requestId.slice(0, 12)})`);
+      }
+    }
     if (quest.events.length) {
       lines.push('', '  Recent points');
       for (const e of quest.events.slice(0, maxRows)) lines.push(`    ${day(e.at)}  @${e.handle} +${e.points}  ${e.what}`);
