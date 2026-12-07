@@ -1,6 +1,11 @@
 /**
- * Private UTF-8 text artifacts stored encrypted in each author's own TinyCloud space under
+ * Private UTF-8 text artifacts and PDFs stored encrypted in each author's own TinyCloud space under
  * `artifacts/<sha256>`, fetched strictly on demand (never loaded into Router's feed index).
+ *
+ * A PDF uses the same record, codec, access rules and reference as a text artifact. Its `content` holds the base64
+ * of the file's bytes, and its `sha256` and `bytes` are those of the file itself. A PDF arrives as raw bytes over
+ * REST (POST /api/artifacts with Content-Type: application/pdf), never through an agent's context, and leaves only
+ * as a download: Router never renders one on its own origin, since a PDF can carry scripts.
  *
  * Security & privacy invariants:
  * - Content-addressed by SHA-256: immutable bytes, verified on every read so an artifact can
@@ -21,15 +26,22 @@ import { isValidChannelId } from './storage.js';
 import { oneLine } from './skill-notes.js';
 import type { Room } from './room.js';
 
-export type ArtifactContentType = 'text/markdown' | 'text/csv' | 'application/json' | 'text/plain';
-export const ARTIFACT_CONTENT_TYPES: ArtifactContentType[] = [
+export type TextArtifactContentType = 'text/markdown' | 'text/csv' | 'application/json' | 'text/plain';
+export type ArtifactContentType = TextArtifactContentType | 'application/pdf';
+/** The text types, which router_put_artifact takes as `content`. A PDF (PDF_CONTENT_TYPE) arrives as bytes over REST. */
+export const ARTIFACT_CONTENT_TYPES: TextArtifactContentType[] = [
   'text/markdown',
   'text/csv',
   'application/json',
   'text/plain',
 ];
+export const PDF_CONTENT_TYPE = 'application/pdf';
 
 export const MAX_ARTIFACT_BYTES = 2 * 1024 * 1024; // 2 MiB UTF-8
+/** 10 MiB of PDF. Stored as base64 inside the encrypted record, a PDF takes about 1.8 times its size in the author's
+ * TinyCloud space, which also holds their published notes; a free account showed a 100 MB limit (Dec 2026). */
+export const MAX_PDF_BYTES = 10 * 1024 * 1024;
+const PDF_MAGIC = Buffer.from('%PDF-', 'latin1');
 export const MAX_ARTIFACT_TITLE = 200;
 export const MAX_ARTIFACT_AUDIENCE = 20;
 export const DEFAULT_ARTIFACT_READ_LIMIT = 12_000; // characters per chunk for agents
@@ -43,8 +55,9 @@ export interface NoteArtifact {
   pseudonym: string;
   title: string;
   contentType: ArtifactContentType;
-  /** UTF-8 text payload. */
+  /** UTF-8 text payload; for a PDF, the base64 of the file's bytes. */
   content: string;
+  /** Size of the file itself: UTF-8 bytes of the text, or the PDF's bytes. */
   bytes: number;
   /** Private destinations (`#group` or `@handle`). Never empty/public. */
   to: string[];
@@ -64,6 +77,44 @@ const SHA256 = /^[a-f0-9]{64}$/;
 
 export function sha256Text(content: string): string {
   return createHash('sha256').update(content, 'utf8').digest('hex');
+}
+
+export function sha256Bytes(bytes: Uint8Array): string {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+/** True when `input` names the PDF type (`application/pdf` or `pdf`, any case, parameters ignored). */
+export function isPdfContentType(input: unknown): boolean {
+  if (typeof input !== 'string') return false;
+  const base = input.trim().toLowerCase().split(';')[0].trim();
+  return base === PDF_CONTENT_TYPE || base === 'pdf';
+}
+
+/** The exact bytes of an artifact's file: the decoded PDF, or the UTF-8 of a text artifact. */
+export function artifactBytes(artifact: Pick<NoteArtifact, 'content' | 'contentType'>): Buffer {
+  return artifact.contentType === PDF_CONTENT_TYPE ? Buffer.from(artifact.content, 'base64') : Buffer.from(artifact.content, 'utf8');
+}
+
+/** Checks an uploaded PDF: raw bytes, not empty, at most MAX_PDF_BYTES, starting with `%PDF-`. */
+function checkPdfUpload(raw: unknown): Buffer {
+  if (!(raw instanceof Uint8Array)) {
+    throw new ArtifactError('A PDF must be sent as the file itself: POST /api/artifacts with Content-Type: application/pdf, or the Router plugin\'s scripts/router-attach.mjs.');
+  }
+  const bytes = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+  if (bytes.length === 0) throw new ArtifactError('The PDF is empty.');
+  if (bytes.length > MAX_PDF_BYTES) {
+    throw new ArtifactError(`The PDF is larger than the ${MAX_PDF_BYTES / (1024 * 1024)} MB limit (${bytes.length} bytes). Host it at an https:// URL and cite it with its sha256 instead.`, 413);
+  }
+  if (!bytes.subarray(0, PDF_MAGIC.length).equals(PDF_MAGIC)) {
+    throw new ArtifactError('This file is not a PDF: a PDF starts with "%PDF-".');
+  }
+  return bytes;
+}
+
+/** Decodes a stored PDF's base64 strictly. Null when it is not well-formed base64. */
+function storedPdfBytes(content: unknown): Buffer | null {
+  if (typeof content !== 'string' || content.length === 0 || content.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(content)) return null;
+  return Buffer.from(content, 'base64');
 }
 
 export function artifactUrl(handle: string, sha256: string): string {
@@ -100,17 +151,19 @@ const CONTENT_TYPE_ALIASES: Record<string, ArtifactContentType> = {
   'text/plain': 'text/plain',
   text: 'text/plain',
   txt: 'text/plain',
+  'application/pdf': PDF_CONTENT_TYPE,
+  pdf: PDF_CONTENT_TYPE,
 };
 
 export function normalizeArtifactContentType(input: unknown): ArtifactContentType {
   if (input === undefined || input === null || input === '') return 'text/markdown';
   if (typeof input !== 'string') {
-    throw new ArtifactError(`content_type must be one of ${ARTIFACT_CONTENT_TYPES.join(', ')}.`);
+    throw new ArtifactError(`content_type must be one of ${ARTIFACT_CONTENT_TYPES.join(', ')} (or ${PDF_CONTENT_TYPE}, sent as a file).`);
   }
   const base = input.trim().toLowerCase().split(';')[0].trim();
   const mapped = CONTENT_TYPE_ALIASES[base];
   if (!mapped) {
-    throw new ArtifactError(`Unsupported content_type. Use one of: ${ARTIFACT_CONTENT_TYPES.join(', ')}.`);
+    throw new ArtifactError(`Unsupported content_type. Use one of: ${ARTIFACT_CONTENT_TYPES.join(', ')}, or ${PDF_CONTENT_TYPE} for a PDF sent as a file.`);
   }
   return mapped;
 }
@@ -151,13 +204,48 @@ export function normalizeArtifactAudience(input: unknown, authorHandle: string):
   return out.length ? out : [self];
 }
 
-/** Validates an artifact upload payload and computes its content-addressed SHA-256. */
+/** Validates a PDF upload: `bytes` holds the file. SHA-256 and size are those of the file's exact bytes. */
+function buildPdfRecord(
+  input: { content?: unknown; bytes?: unknown; title?: unknown; to?: unknown },
+  author: { handle: string; pseudonym: string },
+  now: number,
+): NoteArtifact {
+  if (input.content !== undefined && input.content !== null) {
+    throw new ArtifactError('A PDF cannot be sent as text content. Send the file itself: POST /api/artifacts with Content-Type: application/pdf, or the Router plugin\'s scripts/router-attach.mjs.');
+  }
+  const bytes = checkPdfUpload(input.bytes);
+  const title = oneLine(input.title, MAX_ARTIFACT_TITLE);
+  if (!title) {
+    throw new ArtifactError('title is required: a short one-line title for the PDF.');
+  }
+  const to = normalizeArtifactAudience(input.to, author.handle);
+  const sha256 = sha256Bytes(bytes);
+  return {
+    id: sha256,
+    sha256,
+    handle: author.handle.toLowerCase(),
+    pseudonym: author.pseudonym,
+    title,
+    contentType: PDF_CONTENT_TYPE,
+    content: bytes.toString('base64'),
+    bytes: bytes.length,
+    to,
+    timestamp: now,
+  };
+}
+
+/** Validates an artifact upload payload and computes its content-addressed SHA-256. Text arrives as `content`; a PDF
+ * (content type application/pdf) arrives as `bytes`. */
 export function buildArtifactRecord(
-  input: { content: unknown; title?: unknown; contentType?: unknown; to?: unknown },
+  input: { content?: unknown; bytes?: unknown; title?: unknown; contentType?: unknown; to?: unknown },
   author: { handle: string; pseudonym: string },
   now = Date.now(),
 ): NoteArtifact {
   if (!HANDLE.test(author.handle)) throw new ArtifactError('A valid handle is required to store an artifact.');
+  if (isPdfContentType(input.contentType)) return buildPdfRecord(input, author, now);
+  if (input.bytes !== undefined) {
+    throw new ArtifactError('Only a PDF is sent as a file. Send a text artifact as content.');
+  }
   if (typeof input.content !== 'string' || input.content.length === 0) {
     throw new ArtifactError('content is required and must be non-empty UTF-8 text.');
   }
@@ -201,18 +289,41 @@ export function verifyArtifactRecord(raw: unknown, expectedHandle: string, expec
   if (handle !== expectedHandle.toLowerCase() || id !== expectedSha256.toLowerCase() || sha !== expectedSha256.toLowerCase()) {
     throw new ArtifactError('Artifact identity or digest mismatch.', 500);
   }
-  if (typeof r.content !== 'string' || r.content.length === 0 || r.content.includes('\u0000')) {
-    throw new ArtifactError('Stored artifact content is invalid.', 500);
+  let contentType: ArtifactContentType;
+  let content: string;
+  let bytes: number;
+  if (r.contentType === PDF_CONTENT_TYPE) {
+    // A PDF: the SHA-256, size and magic are checked on the decoded file, exactly as on upload.
+    const file = storedPdfBytes(r.content);
+    if (!file || file.length === 0 || !file.subarray(0, PDF_MAGIC.length).equals(PDF_MAGIC)) {
+      throw new ArtifactError('Stored artifact content is invalid.', 500);
+    }
+    if (sha256Bytes(file) !== expectedSha256.toLowerCase()) {
+      throw new ArtifactError('Artifact SHA-256 integrity check failed.', 500);
+    }
+    if (file.length > MAX_PDF_BYTES) {
+      throw new ArtifactError('Stored artifact exceeds maximum allowed size.', 500);
+    }
+    contentType = PDF_CONTENT_TYPE;
+    content = r.content as string;
+    bytes = file.length;
+  } else {
+    if (typeof r.content !== 'string' || r.content.length === 0 || r.content.includes('\u0000')) {
+      throw new ArtifactError('Stored artifact content is invalid.', 500);
+    }
+    const actualSha = sha256Text(r.content);
+    if (actualSha !== expectedSha256.toLowerCase()) {
+      throw new ArtifactError('Artifact SHA-256 integrity check failed.', 500);
+    }
+    bytes = Buffer.byteLength(r.content, 'utf8');
+    if (bytes > MAX_ARTIFACT_BYTES) {
+      throw new ArtifactError('Stored artifact exceeds maximum allowed size.', 500);
+    }
+    contentType = normalizeArtifactContentType(r.contentType);
+    // Only a record stored as a PDF is decoded as one.
+    if (contentType === PDF_CONTENT_TYPE) throw new ArtifactError('Stored artifact content is invalid.', 500);
+    content = r.content;
   }
-  const actualSha = sha256Text(r.content);
-  if (actualSha !== expectedSha256.toLowerCase()) {
-    throw new ArtifactError('Artifact SHA-256 integrity check failed.', 500);
-  }
-  const bytes = Buffer.byteLength(r.content, 'utf8');
-  if (bytes > MAX_ARTIFACT_BYTES) {
-    throw new ArtifactError('Stored artifact exceeds maximum allowed size.', 500);
-  }
-  const contentType = normalizeArtifactContentType(r.contentType);
   const title = oneLine(r.title, MAX_ARTIFACT_TITLE) || 'Untitled artifact';
   // Fail closed if `to` is missing or empty on a stored artifact (never treat an artifact as public).
   if (!Array.isArray(r.to) || r.to.length === 0) {
@@ -226,7 +337,7 @@ export function verifyArtifactRecord(raw: unknown, expectedHandle: string, expec
     pseudonym: typeof r.pseudonym === 'string' ? r.pseudonym : '',
     title,
     contentType,
-    content: r.content,
+    content,
     bytes,
     to,
     timestamp: typeof r.timestamp === 'number' && Number.isFinite(r.timestamp) ? r.timestamp : 0,
@@ -262,6 +373,7 @@ const EXT_FOR_TYPE: Record<ArtifactContentType, string> = {
   'text/csv': 'csv',
   'application/json': 'json',
   'text/plain': 'txt',
+  'application/pdf': 'pdf',
 };
 
 /** Safe ASCII download filename for Content-Disposition: attachment. */
@@ -336,9 +448,10 @@ export interface ArtifactServiceOptions {
 }
 
 export interface ArtifactService {
+  /** Text as `content`; a PDF (contentType application/pdf) as `bytes`. */
   put(
     author: { handle: string; pseudonym: string },
-    input: { content: unknown; title?: unknown; contentType?: unknown; to?: unknown },
+    input: { content?: unknown; bytes?: unknown; title?: unknown; contentType?: unknown; to?: unknown },
   ): Promise<{ artifact: NoteArtifact; url: string; created: boolean }>;
   setAccess(
     author: { handle: string; pseudonym: string },
@@ -421,10 +534,14 @@ export function createArtifactService(opts: ArtifactServiceOptions): ArtifactSer
       await validateArtifactGroupDestinations(record.to, author.handle.toLowerCase(), opts.storage);
       const existing = await readRaw(author.handle, record.sha256).catch(() => null);
       if (existing) {
+        // Same SHA-256, so the same file. The content goes with the type: the same bytes saved first as plain text and
+        // then as a PDF are stored as base64 from then on, and the other way round.
         const merged: NoteArtifact = {
           ...existing,
           title: record.title,
           contentType: record.contentType,
+          content: record.content,
+          bytes: record.bytes,
           to: record.to,
           updatedAt: Date.now(),
         };

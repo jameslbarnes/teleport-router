@@ -516,6 +516,29 @@
             return m ? { handle: m[1].toLowerCase(), sha256: m[2].toLowerCase() } : null;
         }
 
+        // Router answers with a PDF's bytes only as a download. This page never shows a PDF, since a script inside
+        // one could run on Router's origin: it saves the file as plain bytes, which no browser renders here.
+        function isPdfResponse(res) {
+            return (res.headers.get('content-type') || '').toLowerCase().split(';')[0].trim() === 'application/pdf';
+        }
+
+        function formatFileSize(bytes) {
+            if (bytes < 1024) return `${bytes} bytes`;
+            if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+            return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+        }
+
+        function saveBlob(blob, filename) {
+            const objectUrl = URL.createObjectURL(blob);
+            const link = document.createElement('a');
+            link.href = objectUrl;
+            link.download = filename;
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+            setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+        }
+
         async function toggleArtifactViewer(ref, panel, button) {
             if (!panel.hidden && panel.dataset.loaded === '1') {
                 panel.hidden = true;
@@ -537,6 +560,28 @@
                 if (!res.ok) {
                     const data = await res.json().catch(() => ({}));
                     throw new Error(data.error || 'This artifact is not available to your account.');
+                }
+                if (isPdfResponse(res)) {
+                    // A PDF: its file name, size and a Download button, never its pages.
+                    const file = new Blob([await res.blob()], { type: 'application/octet-stream' });
+                    const nameMatch = /filename="([^"]+)"/.exec(res.headers.get('content-disposition') || '');
+                    const filename = nameMatch ? nameMatch[1] : `artifact-${ref.sha256.slice(0, 12)}.pdf`;
+                    const meta = document.createElement('p');
+                    meta.className = 'r-meta';
+                    meta.textContent = `${filename} · PDF · ${formatFileSize(file.size)} · sha256:${ref.sha256.slice(0, 12)}`;
+                    const why = document.createElement('p');
+                    why.className = 'r-status';
+                    why.textContent = 'Router does not open PDFs on its pages, because a PDF can carry scripts. Download it and open it in your own PDF reader.';
+                    const save = document.createElement('button');
+                    save.type = 'button';
+                    save.className = 'copy-link-action';
+                    save.textContent = 'Download';
+                    save.addEventListener('click', () => saveBlob(file, filename));
+                    panel.replaceChildren(meta, why, save);
+                    panel.dataset.loaded = '1';
+                    panel.hidden = false;
+                    button.textContent = 'Hide';
+                    return;
                 }
                 const data = await res.json();
                 const meta = document.createElement('p');
@@ -585,18 +630,12 @@
                     const data = await res.json().catch(() => ({}));
                     throw new Error(data.error || 'This artifact is not available to your account.');
                 }
-                const blob = await res.blob();
+                const pdf = isPdfResponse(res);
+                const blob = pdf ? new Blob([await res.blob()], { type: 'application/octet-stream' }) : await res.blob();
                 const disposition = res.headers.get('content-disposition') || '';
                 const nameMatch = /filename="([^"]+)"/.exec(disposition);
-                const filename = nameMatch ? nameMatch[1] : `artifact-${ref.sha256.slice(0, 12)}.txt`;
-                const objectUrl = URL.createObjectURL(blob);
-                const link = document.createElement('a');
-                link.href = objectUrl;
-                link.download = filename;
-                document.body.appendChild(link);
-                link.click();
-                link.remove();
-                setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+                const filename = nameMatch ? nameMatch[1] : `artifact-${ref.sha256.slice(0, 12)}.${pdf ? 'pdf' : 'txt'}`;
+                saveBlob(blob, filename);
             } catch (err) {
                 const msg = document.createElement('p');
                 msg.className = 'r-status r-status--error';
