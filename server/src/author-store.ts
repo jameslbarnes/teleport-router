@@ -242,7 +242,7 @@ export function authorStorage(base: Storage, resolveStore: AuthorStoreResolver |
         const raw = await attempt('a read', () => store.get(key));
         if (raw === null) return;
         try {
-          const value = codec.decode(raw, binding, kind, id, binding.minRecordVersion || 1);
+          const value = codec.decode(raw, binding, kind, id, binding.minRecordVersion || 1) as RecordValue;
           if (!belongs(value, state.user) || ('handle' in value && value.handle && value.handle !== state.user.handle))
             throw new Error('Author identity mismatch');
           const existing = index(kind).get(id);

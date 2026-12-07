@@ -2,9 +2,10 @@ import { createCipheriv, createDecipheriv, createECDH, createHmac, hkdfSync, ran
 import { computeAddress, SigningKey } from 'ethers';
 import type { NetworkRecovery } from './openkey-recovery.js';
 import type { JournalEntry, Conversation, Summary } from './storage.js';
+import type { NoteArtifact } from './note-artifacts.js';
 
-export type RecordKind = 'posts' | 'conversations' | 'summaries';
-export type RecordValue = JournalEntry | Conversation | Summary;
+export type RecordKind = 'posts' | 'conversations' | 'summaries' | 'artifacts';
+export type RecordValue = JournalEntry | Conversation | Summary | NoteArtifact;
 export interface RecordContext { ownerDid: string; space: string; prefix: string; networkRecovery?: NetworkRecovery }
 export const RECOVERY_KEY = 'recovery-v1';
 export const canonical = (v: unknown): string => JSON.stringify(v, (_key, value) => value && typeof value === 'object' && !Array.isArray(value)
