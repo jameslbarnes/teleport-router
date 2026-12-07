@@ -1,0 +1,1037 @@
+import { describe, it, expect, beforeEach, afterEach, onTestFinished } from "vitest";
+import { execFileSync } from "child_process";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync, mkdirSync } from "fs";
+import { join } from "path";
+import { tmpdir } from "os";
+import { createServer } from "node:net";
+import { promisify } from "node:util";
+import {
+  buildWorktreeSetupDetail,
+  runWorktreeAutoTerminals,
+  spawnWorkspaceScript,
+} from "./worktree-bootstrap.js";
+import { ensureWorkspaceServicePortPlan } from "./workspace-service-port-registry.js";
+import { buildServiceTunnelExposureId } from "./tunnels/index.js";
+import { TunnelManager } from "./tunnels/index.js";
+import { WorkspaceScriptRuntimeStore } from "./workspace-script-runtime-store.js";
+import {
+  createWorktree as createWorktreePrimitive,
+  type WorktreeConfig,
+  resolveWorktreeRuntimeEnv,
+} from "../utils/worktree.js";
+import type { TerminalManager } from "../terminal/terminal-manager.js";
+import type { TerminalSession } from "../terminal/terminal.js";
+
+interface CreateAgentWorktreeTestOptions {
+  cwd: string;
+  branchName: string;
+  baseBranch: string;
+  worktreeSlug: string;
+  paseoHome?: string;
+}
+
+interface CreateAgentWorktreeTestResult {
+  worktree: WorktreeConfig;
+  shouldBootstrap: boolean;
+}
+
+async function cleanupTerminalManager(terminalManager: TerminalManager): Promise<void> {
+  const terminalsByCwd = await Promise.all(
+    terminalManager.listDirectories().map((cwd) => terminalManager.getTerminals(cwd)),
+  );
+  const terminals = terminalsByCwd.flat();
+  await Promise.all(terminals.map((terminal) => killTerminal(terminalManager, terminal)));
+  terminalManager.killAll();
+}
+
+function killTerminal(terminalManager: TerminalManager, terminal: TerminalSession): Promise<void> {
+  return terminalManager.killTerminalAndWait(terminal.id, {
+    gracefulTimeoutMs: 100,
+    forceTimeoutMs: 100,
+  });
+}
+
+async function createBootstrapWorktreeForTest(
+  options: CreateAgentWorktreeTestOptions,
+): Promise<CreateAgentWorktreeTestResult> {
+  const worktree = await createWorktreePrimitive({
+    cwd: options.cwd,
+    worktreeSlug: options.worktreeSlug,
+    source: {
+      kind: "branch-off",
+      baseBranch: options.baseBranch,
+      branchName: options.branchName,
+    },
+
+    paseoHome: options.paseoHome,
+  });
+  return { worktree, shouldBootstrap: true };
+}
+
+describe("workspace setup detail", () => {
+  it("serializes output only in command logs while retaining the legacy string field", () => {
+    const detail = buildWorktreeSetupDetail({
+      worktree: { worktreePath: "/workspace", branchName: "feature" },
+      results: [
+        {
+          command: "echo ready",
+          cwd: "/workspace",
+          stdout: "ready\n",
+          stderr: "",
+          exitCode: 0,
+          durationMs: 10,
+        },
+      ],
+    });
+    const serialized = JSON.stringify(detail);
+    expect(JSON.parse(serialized)).toMatchObject({
+      log: "",
+      commands: [{ log: "ready\n", status: "completed", exitCode: 0 }],
+    });
+    expect(serialized.split("ready\\n")).toHaveLength(2);
+  });
+  it("retains bounded per-command output and truncation without an aggregate copy", () => {
+    const detail = buildWorktreeSetupDetail({
+      worktree: { worktreePath: "/workspace", branchName: "feature" },
+      results: [
+        {
+          command: "large-output",
+          cwd: "/workspace",
+          stdout: "prefix-" + "x".repeat(100000) + "-suffix",
+          stderr: "",
+          exitCode: 0,
+          durationMs: 10,
+        },
+      ],
+    });
+    expect(detail.log).toBe("");
+    expect(detail.truncated).toBe(true);
+    expect(detail.commands[0]?.log).toContain("prefix-");
+    expect(detail.commands[0]?.log).toContain("-suffix");
+    expect(detail.commands[0]?.log).toContain("...<output truncated in the middle>...");
+    expect(Buffer.byteLength(detail.commands[0]!.log)).toBeLessThanOrEqual(64 * 1024);
+  });
+});
+
+describe("runWorktreeAutoTerminals", () => {
+  let tempDir: string;
+  let repoDir: string;
+  let paseoHome: string;
+  let realTerminalManagers: TerminalManager[];
+
+  beforeEach(() => {
+    realTerminalManagers = [];
+    tempDir = realpathSync(mkdtempSync(join(tmpdir(), "worktree-bootstrap-test-")));
+    repoDir = join(tempDir, "repo");
+    paseoHome = join(tempDir, "paseo-home");
+
+    mkdirSync(repoDir, { recursive: true });
+    execFileSync("git", ["init", "-b", "main"], { cwd: repoDir, stdio: "pipe" });
+    execFileSync("git", ["config", "user.email", "test@test.com"], { cwd: repoDir, stdio: "pipe" });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir, stdio: "pipe" });
+    writeFileSync(join(repoDir, "file.txt"), "hello\n");
+    execFileSync("git", ["add", "."], { cwd: repoDir, stdio: "pipe" });
+    execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", "initial"], {
+      cwd: repoDir,
+      stdio: "pipe",
+    });
+  });
+
+  afterEach(async () => {
+    await Promise.all(realTerminalManagers.map(cleanupTerminalManager));
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it("waits for terminal output before sending bootstrap commands", async () => {
+    writeFileSync(
+      join(repoDir, "paseo.json"),
+      JSON.stringify({
+        worktree: {
+          terminals: [
+            {
+              name: "Ready Terminal",
+              command: "echo ready",
+            },
+          ],
+        },
+      }),
+    );
+    execFileSync("git", ["add", "paseo.json"], { cwd: repoDir, stdio: "pipe" });
+    execFileSync(
+      "git",
+      ["-c", "commit.gpgsign=false", "commit", "-m", "add terminal bootstrap config"],
+      {
+        cwd: repoDir,
+        stdio: "pipe",
+      },
+    );
+
+    const worktreeBootstrap = await createBootstrapWorktreeForTest({
+      cwd: repoDir,
+      branchName: "feature-terminal-readiness",
+      baseBranch: "main",
+      worktreeSlug: "feature-terminal-readiness",
+      paseoHome,
+    });
+
+    let readyAt = 0;
+    let sendAt = 0;
+    let outputListener: ((chunk: { data: string }) => void) | null = null;
+
+    await runWorktreeAutoTerminals({
+      workspaceId: "ws-terminal-readiness",
+      worktree: worktreeBootstrap.worktree,
+      workspaceCwd: worktreeBootstrap.worktree.worktreePath,
+      runtimeEnv: await resolveWorktreeRuntimeEnv(worktreeBootstrap.worktree),
+      terminalManager: {
+        async getTerminals() {
+          return [];
+        },
+        async createTerminal(options) {
+          setTimeout(() => {
+            readyAt = Date.now();
+            outputListener?.({ data: "$ " });
+          }, 25);
+          return {
+            id: "term-ready",
+            name: options.name ?? "Terminal",
+            cwd: options.cwd,
+            send: () => {
+              sendAt = Date.now();
+            },
+            subscribe: (listener) => {
+              outputListener = (chunk) => listener({ type: "output", data: chunk.data });
+              return () => {
+                outputListener = null;
+              };
+            },
+            onExit: () => () => {},
+            onCommandFinished: () => () => {},
+            onTitleChange: () => () => {},
+            getSize: () => ({ rows: 0, cols: 0 }),
+            getTitle: () => undefined,
+            getExitInfo: () => null,
+            hasOutput: () => false,
+
+            kill: () => {},
+            killAndWait: async () => {},
+          };
+        },
+        registerCwdEnv() {},
+        getTerminal() {
+          return undefined;
+        },
+        killTerminal() {},
+        async killTerminalAndWait() {},
+        listDirectories() {
+          return [];
+        },
+        killAll() {},
+        subscribeTerminalsChanged() {
+          return () => {};
+        },
+      },
+    });
+
+    expect(readyAt).toBeGreaterThan(0);
+    expect(sendAt).toBeGreaterThan(0);
+    expect(sendAt).toBeGreaterThanOrEqual(readyAt);
+  });
+
+  interface CreateTerminalCall {
+    cwd: string;
+    name?: string;
+    title?: string;
+    env?: Record<string, string>;
+  }
+
+  interface StubTerminalRecord {
+    id: string;
+    triggerExit: (exitCode: number) => void;
+    triggerCommandFinished: (exitCode: number) => void;
+    sentInputs: string[];
+  }
+
+  function createStubTerminalManager(
+    createTerminalCalls: CreateTerminalCall[],
+    terminalRecords: StubTerminalRecord[] = [],
+  ): TerminalManager {
+    let terminalCounter = 0;
+    const sessionsById = new Map<string, TerminalSession>();
+
+    return {
+      async getTerminals() {
+        return [];
+      },
+      async createTerminal(options: CreateTerminalCall): Promise<TerminalSession> {
+        createTerminalCalls.push(options);
+        terminalCounter += 1;
+        const terminalId = `term-${terminalCounter}`;
+        let exitHandler: ((info: { exitCode: number | null }) => void) | null = null;
+        let commandFinishedHandler: ((info: { exitCode: number | null }) => void) | null = null;
+        const sentInputs: string[] = [];
+        terminalRecords.push({
+          id: terminalId,
+          sentInputs,
+          triggerCommandFinished: (exitCode) => {
+            commandFinishedHandler?.({ exitCode });
+          },
+          triggerExit: (exitCode) => {
+            if (exitHandler) {
+              exitHandler({ exitCode });
+            }
+          },
+        });
+
+        const session: TerminalSession = {
+          id: terminalId,
+          name: options.name ?? "Terminal",
+          cwd: options.cwd,
+          send: (message) => {
+            if (message.type === "input") {
+              sentInputs.push(message.data);
+            }
+          },
+          subscribe: () => () => {},
+          onExit: (handler) => {
+            exitHandler = handler;
+            return () => {
+              if (exitHandler === handler) {
+                exitHandler = null;
+              }
+            };
+          },
+          onCommandFinished: (handler) => {
+            commandFinishedHandler = handler;
+            return () => {
+              if (commandFinishedHandler === handler) {
+                commandFinishedHandler = null;
+              }
+            };
+          },
+          hasOutput: () => true,
+
+          kill: () => {},
+          onTitleChange: () => () => {},
+          onActivityChange: () => () => {},
+          getSize: () => ({ rows: 1, cols: 1 }),
+          getTitle: () => undefined,
+          getActivity: () => null,
+          setActivity: () => {},
+          getExitInfo: () => null,
+          killAndWait: async () => {},
+        };
+        sessionsById.set(terminalId, session);
+        return session;
+      },
+      registerCwdEnv() {},
+      validateTerminalActivityToken() {
+        return "unknown" as const;
+      },
+      getTerminal(id) {
+        return sessionsById.get(id);
+      },
+      async getTerminalState() {
+        return null;
+      },
+      setTerminalTitle() {
+        return false;
+      },
+      async setTerminalActivity() {
+        return false;
+      },
+      killTerminal() {},
+      async killTerminalAndWait() {},
+      async captureTerminal() {
+        return { lines: [], totalLines: 0 };
+      },
+      listDirectories() {
+        return [];
+      },
+      killAll() {},
+      subscribeTerminalsChanged() {
+        return () => {};
+      },
+      subscribeTerminalActivity() {
+        return () => {};
+      },
+    };
+  }
+
+  function assertServiceTerminalCallSelfEnv(params: {
+    createTerminalCalls: CreateTerminalCall[];
+    terminalRecords: StubTerminalRecord[];
+    repoDir: string;
+  }): void {
+    const { createTerminalCalls, terminalRecords, repoDir: testRepoDir } = params;
+    expect(createTerminalCalls).toHaveLength(1);
+    expect(createTerminalCalls[0]?.cwd).toBe(testRepoDir);
+    expect(createTerminalCalls[0]?.name).toBe("api");
+    expect(terminalRecords[0]?.sentInputs).toEqual(["npm run api\r"]);
+    expect(createTerminalCalls[0]?.env).not.toHaveProperty("PORT");
+    const apiPort = createTerminalCalls[0]?.env?.PASEO_PORT;
+    expect(apiPort).toEqual(expect.stringMatching(/^\d+$/));
+    expect(createTerminalCalls[0]?.env?.HOST).toBe("127.0.0.1");
+    expect(createTerminalCalls[0]?.env?.PASEO_URL).toBe(`http://localhost:${apiPort}`);
+    expect(createTerminalCalls[0]?.env?.PASEO_SERVICE_API_PORT).toBe(apiPort);
+    expect(createTerminalCalls[0]?.env?.PASEO_SERVICE_API_URL).toBe(`http://localhost:${apiPort}`);
+  }
+
+  async function assertServiceTerminalCallPeerEnv(params: {
+    createTerminalCalls: CreateTerminalCall[];
+    repoDir: string;
+  }): Promise<void> {
+    const { createTerminalCalls, repoDir: testRepoDir } = params;
+    const plannedPorts = await ensureWorkspaceServicePortPlan({
+      workspaceId: testRepoDir,
+      services: [{ scriptName: "api" }, { scriptName: "app-server" }],
+      allocatePort: async () => {
+        throw new Error("Peer env test should reuse the existing service port plan");
+      },
+    });
+    const plannedAppServerPort = plannedPorts.get("app-server");
+    if (plannedAppServerPort === undefined) {
+      throw new Error("Expected app-server to be present in the service port plan");
+    }
+    expect(createTerminalCalls[0]?.env?.PASEO_SERVICE_APP_SERVER_PORT).toBe(
+      String(plannedAppServerPort),
+    );
+    expect(createTerminalCalls[0]?.env?.PASEO_SERVICE_APP_SERVER_URL).toBe(
+      `http://localhost:${plannedAppServerPort}`,
+    );
+  }
+
+  async function assertServiceTerminalCallEnv(params: {
+    createTerminalCalls: CreateTerminalCall[];
+    terminalRecords: StubTerminalRecord[];
+    repoDir: string;
+  }): Promise<void> {
+    assertServiceTerminalCallSelfEnv(params);
+    await assertServiceTerminalCallPeerEnv({
+      createTerminalCalls: params.createTerminalCalls,
+      repoDir: params.repoDir,
+    });
+  }
+
+  function commitPaseoScripts(
+    scripts: Record<string, { command: string; type?: "script" | "service" }>,
+    message = "add script config",
+  ): void {
+    writeFileSync(join(repoDir, "paseo.json"), JSON.stringify({ scripts }));
+    execFileSync("git", ["add", "paseo.json"], { cwd: repoDir, stdio: "pipe" });
+    execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-m", message], {
+      cwd: repoDir,
+      stdio: "pipe",
+    });
+  }
+
+  it("spawns plain scripts in persistent shell terminals without env injection", async () => {
+    commitPaseoScripts({
+      web: {
+        command: "npm run dev",
+      },
+    });
+
+    const runtimeStore = new WorkspaceScriptRuntimeStore();
+    const createTerminalCalls: CreateTerminalCall[] = [];
+    const terminalRecords: StubTerminalRecord[] = [];
+
+    const result = await spawnWorkspaceScript({
+      repoRoot: repoDir,
+      workspaceId: repoDir,
+      branchName: "feature-socket-service",
+      scriptName: "web",
+      runtimeStore,
+      terminalManager: createStubTerminalManager(createTerminalCalls, terminalRecords),
+    });
+
+    expect(result).toBeDefined();
+    expect(createTerminalCalls).toHaveLength(1);
+    expect(createTerminalCalls[0]?.cwd).toBe(repoDir);
+    expect(createTerminalCalls[0]?.name).toBe("web");
+    expect(createTerminalCalls[0]?.title).toBe("web");
+    expect(createTerminalCalls[0]?.env).toBeUndefined();
+    expect(terminalRecords[0]?.sentInputs).toEqual(["npm run dev\r"]);
+    expect(runtimeStore.get({ workspaceId: repoDir, scriptName: "web" })).toMatchObject({
+      type: "script",
+      lifecycle: "running",
+      exitCode: null,
+      terminalId: "term-1",
+      port: null,
+    });
+  });
+
+  it("records plain script exit codes from shell command completion without terminal exit", async () => {
+    commitPaseoScripts(
+      {
+        typecheck: {
+          command: 'node -e "process.exit(7)"',
+        },
+      },
+      "add one-off script config",
+    );
+
+    const runtimeStore = new WorkspaceScriptRuntimeStore();
+    const createTerminalCalls: CreateTerminalCall[] = [];
+    const terminalRecords: StubTerminalRecord[] = [];
+    const terminalManager = createStubTerminalManager(createTerminalCalls, terminalRecords);
+
+    const result = await spawnWorkspaceScript({
+      repoRoot: repoDir,
+      workspaceId: repoDir,
+      branchName: "feature-script-exit",
+      scriptName: "typecheck",
+      runtimeStore,
+      terminalManager,
+    });
+
+    expect(createTerminalCalls).toHaveLength(1);
+    terminalRecords[0]?.triggerCommandFinished(7);
+    expect(runtimeStore.get({ workspaceId: repoDir, scriptName: "typecheck" })).toMatchObject({
+      type: "script",
+      lifecycle: "stopped",
+      terminalId: result.terminalId,
+      exitCode: 7,
+    });
+    expect(terminalRecords[0]?.sentInputs).toEqual(['node -e "process.exit(7)"\r']);
+  });
+
+  it("reuses a live terminal when rerunning after plain script completion", async () => {
+    commitPaseoScripts(
+      {
+        typecheck: {
+          command: "npm run typecheck",
+        },
+      },
+      "add one-off script config",
+    );
+
+    const runtimeStore = new WorkspaceScriptRuntimeStore();
+    const createTerminalCalls: CreateTerminalCall[] = [];
+    const terminalRecords: StubTerminalRecord[] = [];
+    const terminalManager = createStubTerminalManager(createTerminalCalls, terminalRecords);
+
+    const firstResult = await spawnWorkspaceScript({
+      repoRoot: repoDir,
+      workspaceId: repoDir,
+      branchName: "feature-script-rerun",
+      scriptName: "typecheck",
+      runtimeStore,
+      terminalManager,
+    });
+
+    terminalRecords[0]?.triggerCommandFinished(7);
+    expect(runtimeStore.get({ workspaceId: repoDir, scriptName: "typecheck" })).toMatchObject({
+      type: "script",
+      lifecycle: "stopped",
+      terminalId: firstResult.terminalId,
+      exitCode: 7,
+    });
+
+    const secondResult = await spawnWorkspaceScript({
+      repoRoot: repoDir,
+      workspaceId: repoDir,
+      branchName: "feature-script-rerun",
+      scriptName: "typecheck",
+      runtimeStore,
+      terminalManager,
+    });
+
+    expect(secondResult.terminalId).toBe(firstResult.terminalId);
+    expect(createTerminalCalls).toHaveLength(1);
+    expect(terminalRecords[0]?.sentInputs).toEqual(["npm run typecheck\r", "npm run typecheck\r"]);
+    expect(runtimeStore.get({ workspaceId: repoDir, scriptName: "typecheck" })).toMatchObject({
+      type: "script",
+      lifecycle: "running",
+      terminalId: firstResult.terminalId,
+      exitCode: null,
+    });
+    terminalRecords[0]?.triggerCommandFinished(0);
+    expect(runtimeStore.get({ workspaceId: repoDir, scriptName: "typecheck" })).toMatchObject({
+      type: "script",
+      lifecycle: "stopped",
+      terminalId: firstResult.terminalId,
+      exitCode: 0,
+    });
+  });
+
+  it("tracks command completion when reusing a live terminal from a stopped plain script entry", async () => {
+    commitPaseoScripts(
+      {
+        typecheck: {
+          command: "npm run typecheck",
+        },
+      },
+      "add one-off script config",
+    );
+
+    const runtimeStore = new WorkspaceScriptRuntimeStore();
+    const createTerminalCalls: CreateTerminalCall[] = [];
+    const terminalRecords: StubTerminalRecord[] = [];
+    const terminalManager = createStubTerminalManager(createTerminalCalls, terminalRecords);
+    const existingTerminal = await terminalManager.createTerminal({
+      cwd: repoDir,
+      name: "typecheck",
+      title: "typecheck",
+    });
+    runtimeStore.set({
+      workspaceId: repoDir,
+      scriptName: "typecheck",
+      type: "script",
+      lifecycle: "stopped",
+      terminalId: existingTerminal.id,
+      exitCode: 1,
+    });
+
+    const result = await spawnWorkspaceScript({
+      repoRoot: repoDir,
+      workspaceId: repoDir,
+      branchName: "feature-script-existing-terminal",
+      scriptName: "typecheck",
+      runtimeStore,
+      terminalManager,
+    });
+
+    expect(result.terminalId).toBe(existingTerminal.id);
+    expect(createTerminalCalls).toHaveLength(1);
+    expect(terminalRecords[0]?.sentInputs).toEqual(["npm run typecheck\r"]);
+
+    terminalRecords[0]?.triggerCommandFinished(0);
+
+    expect(runtimeStore.get({ workspaceId: repoDir, scriptName: "typecheck" })).toMatchObject({
+      type: "script",
+      lifecycle: "stopped",
+      terminalId: existingTerminal.id,
+      exitCode: 0,
+    });
+  });
+
+  it("uses terminal exit as a fallback before shell command completion", async () => {
+    commitPaseoScripts(
+      {
+        typecheck: {
+          command: "npm run typecheck",
+        },
+      },
+      "add one-off script config",
+    );
+
+    const runtimeStore = new WorkspaceScriptRuntimeStore();
+    const createTerminalCalls: CreateTerminalCall[] = [];
+    const terminalRecords: StubTerminalRecord[] = [];
+    const terminalManager = createStubTerminalManager(createTerminalCalls, terminalRecords);
+
+    const result = await spawnWorkspaceScript({
+      repoRoot: repoDir,
+      workspaceId: repoDir,
+      branchName: "feature-script-terminal-exit",
+      scriptName: "typecheck",
+      runtimeStore,
+      terminalManager,
+    });
+
+    terminalRecords[0]?.triggerExit(9);
+
+    expect(runtimeStore.get({ workspaceId: repoDir, scriptName: "typecheck" })).toMatchObject({
+      type: "script",
+      lifecycle: "stopped",
+      terminalId: result.terminalId,
+      exitCode: 9,
+    });
+  });
+
+  it("rejects duplicate plain script starts while running", async () => {
+    commitPaseoScripts(
+      {
+        typecheck: {
+          command: 'node -e "setTimeout(() => {}, 30000)"',
+        },
+      },
+      "add long-running one-off script",
+    );
+
+    const runtimeStore = new WorkspaceScriptRuntimeStore();
+    const createTerminalCalls: CreateTerminalCall[] = [];
+    const terminalManager = createStubTerminalManager(createTerminalCalls);
+
+    await spawnWorkspaceScript({
+      repoRoot: repoDir,
+      workspaceId: repoDir,
+      branchName: "feature-script-duplicate",
+      scriptName: "typecheck",
+      runtimeStore,
+      terminalManager,
+    });
+
+    await expect(
+      spawnWorkspaceScript({
+        repoRoot: repoDir,
+        workspaceId: repoDir,
+        branchName: "feature-script-duplicate",
+        scriptName: "typecheck",
+        runtimeStore,
+        terminalManager,
+      }),
+    ).rejects.toThrow("Script 'typecheck' is already running");
+    expect(createTerminalCalls).toHaveLength(1);
+  });
+
+  it("spawns services with allocated ports and injected peer service env vars", async () => {
+    commitPaseoScripts(
+      {
+        api: {
+          type: "service",
+          command: "npm run api",
+        },
+        "app-server": {
+          type: "service",
+          command: "npm run app",
+        },
+      },
+      "add service script config",
+    );
+
+    const runtimeStore = new WorkspaceScriptRuntimeStore();
+    const createTerminalCalls: CreateTerminalCall[] = [];
+    const terminalRecords: StubTerminalRecord[] = [];
+
+    const result = await spawnWorkspaceScript({
+      repoRoot: repoDir,
+      workspaceId: repoDir,
+      branchName: "feature-socket-service",
+      scriptName: "api",
+      runtimeStore,
+      terminalManager: createStubTerminalManager(createTerminalCalls, terminalRecords),
+    });
+
+    expect(result.scriptName).toBe("api");
+    expect(result.port).toEqual(expect.any(Number));
+    await assertServiceTerminalCallEnv({
+      createTerminalCalls,
+      terminalRecords,
+      repoDir,
+    });
+    expect(runtimeStore.get({ workspaceId: repoDir, scriptName: "api" })).toMatchObject({
+      type: "service",
+      lifecycle: "running",
+      exitCode: null,
+      port: result.port,
+    });
+  });
+
+  it("starts a service added to paseo.json without restarting the daemon", async () => {
+    const backend = {
+      type: "service" as const,
+      command: "uv run uvicorn app.main:app --reload --port $PASEO_PORT",
+    };
+    commitPaseoScripts({ "backend-dev": backend });
+
+    const runtimeStore = new WorkspaceScriptRuntimeStore();
+    const createTerminalCalls: CreateTerminalCall[] = [];
+    const terminalRecords: StubTerminalRecord[] = [];
+    const options = {
+      repoRoot: repoDir,
+      workspaceId: repoDir,
+      branchName: "feature-added-service",
+      runtimeStore,
+      terminalManager: createStubTerminalManager(createTerminalCalls, terminalRecords),
+    };
+    const backendResult = await spawnWorkspaceScript({ ...options, scriptName: "backend-dev" });
+
+    writeFileSync(
+      join(repoDir, "paseo.json"),
+      JSON.stringify({
+        scripts: {
+          "backend-dev": backend,
+          web: { type: "service", command: "pnpm run dev -- --port $PASEO_PORT" },
+        },
+      }),
+    );
+    const webResult = await spawnWorkspaceScript({ ...options, scriptName: "web" });
+
+    expect(webResult.port).toEqual(expect.any(Number));
+    expect(webResult.port).not.toBe(backendResult.port);
+    expect(terminalRecords[1]?.sentInputs).toEqual(["pnpm run dev -- --port $PASEO_PORT\r"]);
+    expect(createTerminalCalls[1]?.env?.PASEO_PORT).toBe(String(webResult.port));
+    expect(createTerminalCalls[1]?.env?.PASEO_SERVICE_BACKEND_DEV_PORT).toBe(
+      String(backendResult.port),
+    );
+    expect(runtimeStore.listRunningServices()).toHaveLength(2);
+    expect(runtimeStore.get({ workspaceId: repoDir, scriptName: "backend-dev" })).toMatchObject({
+      lifecycle: "running",
+      terminalId: backendResult.terminalId,
+      port: backendResult.port,
+    });
+  });
+
+  it("refreshes a stopped service port on respawn and closes any active tunnel on exit and respawn", async () => {
+    writeFileSync(
+      join(repoDir, "paseo.json"),
+      JSON.stringify({
+        scripts: {
+          api: {
+            type: "service",
+            command: "npm run api",
+          },
+          worker: {
+            type: "service",
+            command: "npm run worker",
+          },
+        },
+      }),
+    );
+    execFileSync("git", ["add", "paseo.json"], { cwd: repoDir, stdio: "pipe" });
+    execFileSync(
+      "git",
+      ["-c", "commit.gpgsign=false", "commit", "-m", "add respawn service script config"],
+      {
+        cwd: repoDir,
+        stdio: "pipe",
+      },
+    );
+
+    const runtimeStore = new WorkspaceScriptRuntimeStore();
+    const tunnelManager = new TunnelManager();
+    const closedExposures: string[] = [];
+    tunnelManager.registerProvider({
+      id: "cloudflared",
+      pluginId: "cloudflared-tunnel",
+      label: "Cloudflare Tunnel",
+      status: async () => ({ status: "available" }),
+      open(exposureId, _target, callbacks) {
+        callbacks.onEvent({
+          type: "ready",
+          url: "https://api.trycloudflare.com",
+          stability: "ephemeral",
+        });
+        return {
+          async close() {
+            closedExposures.push(exposureId);
+            callbacks.onClosed();
+          },
+        };
+      },
+    });
+    const createTerminalCalls: CreateTerminalCall[] = [];
+    const terminalRecords: StubTerminalRecord[] = [];
+    const terminalManager = createStubTerminalManager(createTerminalCalls, terminalRecords);
+
+    const firstResult = await spawnWorkspaceScript({
+      repoRoot: repoDir,
+      workspaceId: repoDir,
+      branchName: "feature-respawn-service",
+      scriptName: "api",
+      runtimeStore,
+      terminalManager,
+      tunnelManager,
+    });
+
+    const workerResult = await spawnWorkspaceScript({
+      repoRoot: repoDir,
+      workspaceId: repoDir,
+      branchName: "feature-respawn-service",
+      scriptName: "worker",
+      runtimeStore,
+      terminalManager,
+      tunnelManager,
+    });
+
+    expect(firstResult.port).toEqual(expect.any(Number));
+    const firstPort = firstResult.port;
+    if (firstPort === null) {
+      throw new Error("Expected first service spawn to return a port");
+    }
+    const workerPort = workerResult.port;
+    if (workerPort === null) {
+      throw new Error("Expected worker service spawn to return a port");
+    }
+
+    const exposureId = buildServiceTunnelExposureId(repoDir, "api");
+    await tunnelManager.expose({
+      id: exposureId,
+      providerId: "cloudflared",
+      host: "127.0.0.1",
+      port: firstPort,
+    });
+    expect(tunnelManager.getExposure(exposureId)?.state).toBe("ready");
+
+    const firstTerminal = terminalRecords[0];
+    if (!firstTerminal) {
+      throw new Error("Expected first terminal record");
+    }
+    firstTerminal.triggerExit(0);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(runtimeStore.get({ workspaceId: repoDir, scriptName: "api" })).toMatchObject({
+      lifecycle: "stopped",
+      exitCode: 0,
+      port: null,
+    });
+    expect(closedExposures).toEqual([exposureId]);
+    expect(tunnelManager.getExposure(exposureId)).toBeNull();
+
+    // Open a lingering tunnel before respawn to verify respawn also closes it before binding a new port.
+    await tunnelManager.expose({
+      id: exposureId,
+      providerId: "cloudflared",
+      host: "127.0.0.1",
+      port: firstPort,
+    });
+
+    // A released ephemeral port can be allocated again. Occupy the old port so
+    // this journey requires a different port when the service is restarted.
+    const occupiedPort = createServer();
+    onTestFinished(() => promisify(occupiedPort.close.bind(occupiedPort))());
+    await new Promise<void>((resolve, reject) => {
+      occupiedPort.once("error", reject);
+      occupiedPort.listen(firstPort, "127.0.0.1", resolve);
+    });
+
+    const secondResult = await spawnWorkspaceScript({
+      repoRoot: repoDir,
+      workspaceId: repoDir,
+      branchName: "feature-respawn-service",
+      scriptName: "api",
+      runtimeStore,
+      terminalManager,
+      tunnelManager,
+    });
+
+    expect(closedExposures).toEqual([exposureId, exposureId]);
+    expect(tunnelManager.getExposure(exposureId)).toBeNull();
+    expect(secondResult.port).toEqual(expect.any(Number));
+    const secondPort = secondResult.port;
+    if (secondPort === null) {
+      throw new Error("Expected second service spawn to return a port");
+    }
+    expect(secondPort).not.toBe(firstPort);
+    expect(createTerminalCalls[2]?.env?.PASEO_PORT).toBe(String(secondPort));
+    expect(createTerminalCalls[2]?.env?.PASEO_URL).toBe(`http://localhost:${secondPort}`);
+    expect(createTerminalCalls[2]?.env?.PASEO_SERVICE_WORKER_PORT).toBe(String(workerPort));
+    expect(runtimeStore.get({ workspaceId: repoDir, scriptName: "api" })).toMatchObject({
+      lifecycle: "running",
+      port: secondPort,
+    });
+  });
+
+  it("fails normalized service env name collisions before terminal creation", async () => {
+    writeFileSync(
+      join(repoDir, "paseo.json"),
+      JSON.stringify({
+        scripts: {
+          "app-server": {
+            type: "service",
+            command: "npm run app-server",
+          },
+          "app.server": {
+            type: "service",
+            command: "npm run app-dot-server",
+          },
+        },
+      }),
+    );
+    execFileSync("git", ["add", "paseo.json"], { cwd: repoDir, stdio: "pipe" });
+    execFileSync(
+      "git",
+      ["-c", "commit.gpgsign=false", "commit", "-m", "add colliding service config"],
+      {
+        cwd: repoDir,
+        stdio: "pipe",
+      },
+    );
+
+    const runtimeStore = new WorkspaceScriptRuntimeStore();
+    const createTerminalCalls: CreateTerminalCall[] = [];
+
+    await expect(
+      spawnWorkspaceScript({
+        repoRoot: repoDir,
+        workspaceId: repoDir,
+        branchName: "feature-collision-service",
+        scriptName: "app-server",
+        runtimeStore,
+        terminalManager: createStubTerminalManager(createTerminalCalls),
+      }),
+    ).rejects.toThrow("Service env name collision for APP_SERVER: app-server, app.server");
+
+    expect(createTerminalCalls).toHaveLength(0);
+
+    writeFileSync(
+      join(repoDir, "paseo.json"),
+      JSON.stringify({
+        scripts: {
+          "app-server": {
+            type: "service",
+            command: "npm run app-server",
+          },
+          worker: {
+            type: "service",
+            command: "npm run worker",
+          },
+        },
+      }),
+    );
+
+    await spawnWorkspaceScript({
+      repoRoot: repoDir,
+      workspaceId: repoDir,
+      branchName: "feature-collision-service",
+      scriptName: "app-server",
+      runtimeStore,
+      terminalManager: createStubTerminalManager(createTerminalCalls),
+    });
+
+    const plan = await ensureWorkspaceServicePortPlan({
+      workspaceId: repoDir,
+      services: [{ scriptName: "app-server" }, { scriptName: "worker" }],
+      allocatePort: async () => {
+        throw new Error("Collision recovery should reuse the fixed service port plan");
+      },
+    });
+
+    expect(Array.from(plan.keys())).toEqual(["app-server", "worker"]);
+    expect(createTerminalCalls).toHaveLength(1);
+    expect(createTerminalCalls[0]?.env).toHaveProperty("PASEO_SERVICE_APP_SERVER_PORT");
+    expect(createTerminalCalls[0]?.env).toHaveProperty("PASEO_SERVICE_WORKER_PORT");
+  });
+
+  it("binds services to the network when the daemon listens on a non-loopback host", async () => {
+    writeFileSync(
+      join(repoDir, "paseo.json"),
+      JSON.stringify({
+        scripts: {
+          web: {
+            type: "service",
+            command: "npm run dev",
+          },
+        },
+      }),
+    );
+    execFileSync("git", ["add", "paseo.json"], { cwd: repoDir, stdio: "pipe" });
+    execFileSync(
+      "git",
+      ["-c", "commit.gpgsign=false", "commit", "-m", "add remote service script config"],
+      {
+        cwd: repoDir,
+        stdio: "pipe",
+      },
+    );
+
+    const runtimeStore = new WorkspaceScriptRuntimeStore();
+    const createTerminalCalls: CreateTerminalCall[] = [];
+
+    const result = await spawnWorkspaceScript({
+      repoRoot: repoDir,
+      workspaceId: repoDir,
+      branchName: "feature-remote-service",
+      scriptName: "web",
+      daemonListenHost: "100.64.0.20",
+      runtimeStore,
+      terminalManager: createStubTerminalManager(createTerminalCalls),
+    });
+
+    expect(createTerminalCalls).toHaveLength(1);
+    expect(createTerminalCalls[0]?.env?.HOST).toBe("0.0.0.0");
+    expect(createTerminalCalls[0]?.env?.PASEO_URL).toBe(`http://localhost:${result.port}`);
+  });
+});
