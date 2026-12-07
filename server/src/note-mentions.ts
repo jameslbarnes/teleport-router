@@ -57,10 +57,10 @@ export type NoteMentionResult =
 
 const MAX_GROUP_NOTES_READ = 300;
 const MAX_RELEVANT = 8;
-const MAX_RECENT = 6;
 const MAX_THREAD = 5;
 const MAX_NOTE_CHARS = 2500;
-const MAX_TOTAL_CHARS = 40000;
+/** About 15,000 words: room for a busy day's notes after the best word matches. */
+const MAX_TOTAL_CHARS = 90000;
 const MAX_ANSWER_TOKENS = 900;
 
 /** Same shape as a Router handle: lowercase letters, digits and inner dashes or underscores. */
@@ -187,7 +187,8 @@ export function createNoteMentionAnswerer(options: NoteMentionOptions) {
       .filter(e => !storage.isPending(e.id) && readableByGroup(e, groupId) && !hasPublicAudience(e) && !inThread.has(e.id) && e.handle !== agentHandle);
     const question = defuseSelfMention(entry.content, agentHandle).trim();
     const relevant = rankNotes(groupNotes, question).slice(0, MAX_RELEVANT);
-    const recent = groupNotes.filter(e => !relevant.includes(e)).slice(0, MAX_RECENT);
+    // Then the newest notes, as many as fit, so a question about today or this week sees all of it.
+    const recent = groupNotes.filter(e => !relevant.includes(e)).sort((a, b) => b.timestamp - a.timestamp);
 
     const sources: JournalEntry[] = [];
     let total = 0;

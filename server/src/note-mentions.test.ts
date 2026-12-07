@@ -158,6 +158,15 @@ describe('Router answers a mention in a group note', () => {
     expect(system).toContain('last 24 hours');
   });
 
+  it('gives the model a whole busy day of notes, not just a handful', async () => {
+    const { note, complete, answerer } = await setup();
+    for (let i = 0; i < 30; i++) await note('bob', `Day note ${i}: ${'detail '.repeat(150)}`, { to: ['#lab'], timestamp: Date.now() - i * 40 * 60 * 1000 });
+    const question = await note('alice', '@router what happened today?', { to: ['#lab'] });
+    await answerer.answer(question.id);
+    const { user } = complete.mock.calls[0][0];
+    for (let i = 0; i < 30; i++) expect(user).toContain(`Day note ${i}:`);
+  });
+
   it('never mentions itself, so its reply cannot trigger another answer', async () => {
     const { storage, note, answerer } = await setup({ complete: async () => 'Ask @router again later.' });
     const question = await note('alice', '@router loop?', { to: ['#lab'] });
