@@ -33,6 +33,8 @@ import { join, extname, dirname } from 'path';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { Client as MCPClient } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
@@ -79,7 +81,8 @@ import { registerPlatform, getPlatform, getAllPlatforms, startAllPlatforms, stop
 import { MatrixPlatform, type MatrixHistoryMessage } from './platform/matrix.js';
 import { getDispatcher } from './hooks/dispatcher.js';
 import { registerAgentHooks } from './hooks/agent.js';
-import { createNoteMentionAnswerer, parseGroupList } from './note-mentions.js';
+import { ROUTER_AGENT_ROOMS_DEFAULT_MODEL, createRoomAgent, parseRooms, scriptedModel, type CreateMessage } from './room-agent.js';
+import { ROOM_TOOLS, roomCanRead, roomLabel, type Room } from './room.js';
 import { generateDailyDigest, sendPersonalizedDigests, startCronJobs, stopCronJobs } from './hooks/cron.js';
 import { postDailyDigestToMatrix } from './daily-digest-post.js';
 import { keepEventStreamOpen } from './sse-open-stream.js';
@@ -2438,9 +2441,15 @@ async function visibleSkillsFor(user: User | null): Promise<VisibleSkills> {
   return found;
 }
 
-async function createMCPServer(secretKey: string) {
-  const pseudonym = derivePseudonym(secretKey);
-  const keyHash = hashSecretKey(secretKey);
+/**
+ * One MCP session. A person connects with their Router key. Router's own agent answers in a room
+ * session instead (room.ts): it acts as @router, but every tool is limited to what everyone in the
+ * room can read, and only the reading tools are offered.
+ */
+async function createMCPServer(secretKey: string | { keyHash: string; pseudonym: string; room: Room }) {
+  const room: Room | null = typeof secretKey === 'string' ? null : secretKey.room;
+  const pseudonym = typeof secretKey === 'string' ? derivePseudonym(secretKey) : secretKey.pseudonym;
+  const keyHash = typeof secretKey === 'string' ? hashSecretKey(secretKey) : secretKey.keyHash;
 
   // Read afresh every time: membership, muting and the skills themselves can change during a session.
   const visibleSkills = async (): Promise<VisibleSkills> => visibleSkillsFor(await storage.getUserByKeyHash(keyHash));
@@ -2456,17 +2465,17 @@ async function createMCPServer(secretKey: string) {
   // Server instructions reach the agent at the start of a session even when it loads tool descriptions lazily.
   // A slow or failed lookup must not hold up the connection: the session then starts without the list.
   // While skill notes are switched off, nothing is looked up and no list is given.
-  const atStart = keyRecovery || !skillNotesOn() ? null : await within(SKILL_LOOKUP_MS, skillsForList());
+  const atStart = keyRecovery || room || !skillNotesOn() ? null : await within(SKILL_LOOKUP_MS, skillsForList());
   const skillIndex = keyRecovery ? KEY_RECOVERY_MESSAGE : atStart ? renderSkillIndex(atStart.items, atStart.mutes) || undefined : undefined;
   // Trace requests waiting on this person, so their agent can tell them at the start of the session.
-  const waitingTraces = keyRecovery ? null : await within(SKILL_LOOKUP_MS, (async () => {
+  const waitingTraces = keyRecovery || room ? null : await within(SKILL_LOOKUP_MS, (async () => {
     const user = await storage.getUserByKeyHash(keyHash);
     const owners = [pseudonym, ...(user?.handle ? ['@' + user.handle] : [])];
     return (await Promise.all(owners.map(o => traceRequests.pending(o)))).flat();
   })().catch(() => null));
   const traceNotice = waitingTraces ? waitingTraceNotice(waitingTraces) : undefined;
   // Decisions on this person's own requests that they have not looked at yet.
-  const decided = keyRecovery ? null : await within(SKILL_LOOKUP_MS, traceRequests.decidedFor(keyHash).catch(() => null));
+  const decided = keyRecovery || room ? null : await within(SKILL_LOOKUP_MS, traceRequests.decidedFor(keyHash).catch(() => null));
   const decidedNotice = decided ? decidedTraceNotice(decided) : undefined;
   const skillInstructions = [skillIndex, traceNotice, decidedNotice].filter(Boolean).join('\n\n') || undefined;
 
@@ -2486,6 +2495,11 @@ async function createMCPServer(secretKey: string) {
   );
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
+    if (room) {
+      // Reading only, with the descriptions people's agents see; the Matrix and Discord options do nothing here.
+      return { tools: SYSTEM_SKILLS.filter(skill => ROOM_TOOLS.has(skill.name))
+        .map(skill => ({ name: skill.name, description: skill.description, inputSchema: skill.inputSchema })) };
+    }
     if (keyRecovery) {
       return { tools: SYSTEM_SKILLS.filter(skill => recoveryAllowsTool(skill.name))
         .map(skill => ({ name: skill.name, inputSchema: skill.inputSchema,
@@ -2683,6 +2697,9 @@ async function createMCPServer(secretKey: string) {
     if (keyRecovery && !recoveryAllowsTool(name, args)) {
       return { isError: true, content: [{ type: 'text' as const, text: KEY_RECOVERY_MESSAGE }] };
     }
+    if (room && !ROOM_TOOLS.has(name)) {
+      return { isError: true, content: [{ type: 'text' as const, text: `Only reading tools are available while answering in ${roomLabel(room)}.` }] };
+    }
     const switchedOff = switchedOffTool(name);
     if (switchedOff) return { isError: true, content: [{ type: 'text' as const, text: switchedOff }] };
     const parseToolSince = (sinceRaw?: string): number | undefined => {
@@ -2717,7 +2734,17 @@ async function createMCPServer(secretKey: string) {
       let entryResults: JournalEntry[] = [];
       let conversationResults: Conversation[] = [];
 
-      if (groupId !== undefined) {
+      if (groupId !== undefined && room) {
+        // A room session reads its own group only; the room check below decides each note.
+        if (room.kind !== 'group' || room.groupId !== groupId) {
+          throw new PostingRulesError(`Only ${roomLabel(room)} can be read while answering there. No other audiences were searched.`, 403);
+        }
+        const terms = query ? tokenize(query) : [];
+        entryResults = (await storage.getChannelEntries(groupId, 500))
+          .filter(e => !handleFilter || e.handle === handleFilter)
+          .filter(e => !since || e.timestamp >= since)
+          .filter(e => !query || (terms.length ? terms.some(term => tokenize(e.content).includes(term)) : e.content.toLowerCase().includes(query.toLowerCase())));
+      } else if (groupId !== undefined) {
         const viewer = await storage.getUserByKeyHash(keyHash);
         const channel = isValidChannelId(groupId) ? await storage.getChannel(groupId) : null;
         if (!viewer || !channel?.subscribers.some(s => s.handle === viewer.handle)) {
@@ -2776,14 +2803,19 @@ async function createMCPServer(secretKey: string) {
 
       const filteredEntries: JournalEntry[] = [];
       const channelAccessCache = new Map<string, boolean>();
-      for (const e of entryResults) {
+      if (room) {
+        // In a room, the room decides, not @router's own access. Imported conversations are left out.
+        entryResults = entryResults.filter(e => roomCanRead(e, room, id => storage.isPending(id)));
+        conversationResults = [];
+      }
+      for (const e of room ? [] : entryResults) {
         const normalized = normalizeEntry(e);
         const isAuthor = isEntryAuthor(e, pseudonym, viewerHandle);
         if (await canView(normalized, viewerHandle, viewerEmail, isAuthor, storage, channelAccessCache)) {
           filteredEntries.push(e);
         }
       }
-      entryResults = filteredEntries;
+      if (!room) entryResults = filteredEntries;
 
       // Combine and sort by timestamp
       const combined = [
@@ -3568,9 +3600,10 @@ async function createMCPServer(secretKey: string) {
         const currentUser = await storage.getUserByKeyHash(keyHash);
         const viewerHandle = currentUser?.handle;
         const viewerEmail = verifiedEmail(currentUser);
-        const isAuthor = isEntryAuthor(entry, pseudonym, viewerHandle);
-        const allowed = !isHiddenWhilePending(entryId, isAuthor)
-          && await canView(entry, viewerHandle, viewerEmail, isAuthor, storage, new Map<string, boolean>());
+        const isAuthor = !room && isEntryAuthor(entry, pseudonym, viewerHandle);
+        const allowed = room ? roomCanRead(rawEntry, room, id => storage.isPending(id))
+          : !isHiddenWhilePending(entryId, isAuthor)
+            && await canView(entry, viewerHandle, viewerEmail, isAuthor, storage, new Map<string, boolean>());
         if (!allowed) {
           return {
             content: [{ type: 'text' as const, text: `Entry not found: ${entryId}` }],
@@ -3579,7 +3612,8 @@ async function createMCPServer(secretKey: string) {
         }
 
         const date = new Date(entry.timestamp).toISOString().split('T')[0];
-        const readRecorded = await readLikesService.recordRead(
+        // Router's own reads while answering are not likes.
+        const readRecorded = room ? null : await readLikesService.recordRead(
           entry,
           { handle: viewerHandle, pseudonym },
           storage.isPending(entry.id),
@@ -3607,8 +3641,8 @@ async function createMCPServer(secretKey: string) {
         };
       }
 
-      // Try to find as a conversation
-      const conversation = await storage.getConversation(entryId);
+      // Try to find as a conversation (not in a room session)
+      const conversation = room ? null : await storage.getConversation(entryId);
       const conversationHidden = conversation
         && conversation.pseudonym !== pseudonym
         && storage instanceof StagedStorage
@@ -3643,7 +3677,7 @@ async function createMCPServer(secretKey: string) {
       const sinceRaw = (args as { since?: string })?.since?.trim();
       const since = parseToolSince(sinceRaw);
       const roomId = (args as { room_id?: string })?.room_id?.trim();
-      const includeMatrix = !keyRecovery && !groupId && (args as { include_matrix?: boolean })?.include_matrix !== false;
+      const includeMatrix = !keyRecovery && !room && !groupId && (args as { include_matrix?: boolean })?.include_matrix !== false;
 
       if (!query && !handleFilter && !since && !roomId && !groupId) {
         return {
@@ -3662,7 +3696,7 @@ async function createMCPServer(secretKey: string) {
       }
 
       const readEntries = results.map(r => r.entryObj).filter((e): e is JournalEntry => !!e);
-      if (readEntries.length > 0) {
+      if (readEntries.length > 0 && !room) {
         const reader = await getToolUser();
         const anyRecorded = await readLikesService.recordReads(
           readEntries,
@@ -3705,7 +3739,7 @@ async function createMCPServer(secretKey: string) {
       // A group's Discord server is part of the group: its recent chat answers the same search, for a member
       // whose own connected Discord account can see the channel. Read from Discord now; nothing is kept.
       let discordText = '';
-      if (groupId && discordGroupService && (args as { include_discord?: boolean })?.include_discord !== false) {
+      if (groupId && !room && discordGroupService && (args as { include_discord?: boolean })?.include_discord !== false) {
         const reader = await getToolUser();
         const chat = reader?.handle ? await discordGroupService.chat(reader.handle, groupId, { query, since, author: handleFilter, limit }).catch(() => []) : [];
         discordText = chat.map(m => {
@@ -10455,39 +10489,71 @@ server.listen(Number(PORT), process.env.LISTEN_HOST || undefined, async () => {
   registerAgentHooks(dispatcher);
   console.log('[Router] Hook system initialized');
 
-  // ── Router answers @mentions in group notes (note-mentions.ts) ──
-  const noteAgentGroups = parseGroupList(process.env.ROUTER_NOTE_AGENT_GROUPS);
-  if (noteAgentGroups.size && anthropic && storage instanceof StagedStorage) {
-    const model = process.env.ROUTER_NOTE_AGENT_MODEL || 'claude-sonnet-5-5';
+  // ── Router answers @router where it is asked (room-agent.ts) ──
+  // ROUTER_AGENT_ROOMS lists the groups, and "public", where Router answers. Each answer runs Router's
+  // agent with the ordinary reading tools in a room session: they return only what the room can read.
+  const agentRooms = parseRooms(process.env.ROUTER_AGENT_ROOMS);
+  const scripted = process.env.ROUTER_AGENT_SCRIPTED === '1' && process.env.NODE_ENV !== 'production';
+  if ((agentRooms.groups.size || agentRooms.publicOn) && (anthropic || scripted) && storage instanceof StagedStorage) {
+    const agentHandle = (process.env.ROUTER_AGENT_HANDLE || 'router').replace(/^@/, '').toLowerCase();
+    const model = process.env.ROUTER_AGENT_MODEL || ROUTER_AGENT_ROOMS_DEFAULT_MODEL;
     const client = anthropic;
-    const noteAnswerer = createNoteMentionAnswerer({
+    const createMessage: CreateMessage = scripted || !client
+      ? scriptedModel()
+      : (params) => client.messages.create(params, { timeout: 120_000 });
+    const roomAgent = createRoomAgent({
       storage,
       baseUrl: BASE_URL,
-      agentHandle: (process.env.ROUTER_NOTE_AGENT_HANDLE || 'router').replace(/^@/, '').toLowerCase(),
-      groups: noteAgentGroups,
+      agentHandle,
+      groups: agentRooms.groups,
+      publicOn: agentRooms.publicOn,
       model,
-      complete: async ({ system, user, maxTokens }) => {
-        // Current models think before answering by default and the thinking counts against
-        // max_tokens, so leave room beyond the answer and read the text block.
-        const reply = await client.messages.create(
-          { model, max_tokens: maxTokens + 4000, system, messages: [{ role: 'user', content: user }] },
-          { timeout: 90_000 },
-        );
-        if ((reply.stop_reason as string) === 'refusal') throw new Error('The model declined.');
-        const block = reply.content.find(b => b.type === 'text');
-        return block?.type === 'text' ? block.text : '';
+      createMessage,
+      openRoom: async (room) => {
+        const agentUser = await storage.getUser(agentHandle);
+        if (!agentUser) throw new Error(`No @${agentHandle} account`);
+        const mcpServer = await createMCPServer({ keyHash: agentUser.secretKeyHash, pseudonym: `@${agentHandle}`, room });
+        const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+        await mcpServer.connect(serverSide);
+        const mcpClient = new MCPClient({ name: 'router-room-agent', version: '1.0.0' });
+        await mcpClient.connect(clientSide);
+        return {
+          listTools: async () => (await mcpClient.listTools()).tools.map(t => ({
+            name: t.name, description: t.description, inputSchema: t.inputSchema as Record<string, unknown>,
+          })),
+          callTool: async (name, args) => {
+            const result = await mcpClient.callTool({ name, arguments: args }) as { content?: { type: string; text?: string }[]; isError?: boolean };
+            const text = (result.content || []).filter(c => c.type === 'text').map(c => c.text || '').join('\n');
+            return { text, isError: !!result.isError };
+          },
+          close: async () => { await mcpClient.close().catch(() => {}); await mcpServer.close().catch(() => {}); },
+        };
+      },
+      reviewPublic: async (text) => {
+        const moderatorUrl = process.env.MODERATOR_URL;
+        if (!moderatorUrl) return 'unavailable';
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (process.env.MODERATOR_API_KEY) headers['Authorization'] = `Bearer ${process.env.MODERATOR_API_KEY}`;
+        const response = await fetch(`${moderatorUrl}/invoke/moderate`, {
+          method: 'POST', headers, body: JSON.stringify({ entry: text.trim().slice(0, 2000) }), signal: AbortSignal.timeout(30_000),
+        });
+        const verdict = String(((await response.json()) as { verdict?: string }).verdict || '').trim();
+        if (!response.ok || !verdict) return 'unavailable';
+        if (verdict.startsWith('BLOCK')) return 'block';
+        if (verdict.startsWith('HOLD')) return 'hold';
+        return 'ok';
       },
     });
     dispatcher.register({
-      id: 'note-mentions',
+      id: 'room-agent',
       triggers: ['entry_published'],
       priority: 60,
       handler: async ({ event }) => {
         const id = event.data?.entry_id;
-        if (typeof id === 'string') await noteAnswerer.answer(id);
+        if (typeof id === 'string') await roomAgent.answer(id);
       },
     });
-    console.log(`[Router] Answering @mentions in ${noteAgentGroups.size} group(s)`);
+    console.log(`[Router] Answering @${agentHandle} in ${agentRooms.groups.size} group(s)${agentRooms.publicOn ? ' and public notes' : ''}${scripted ? ' (scripted model)' : ''}`);
   }
 
   // ── Matrix Platform ──────────────────────────────────────
