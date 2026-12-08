@@ -255,7 +255,7 @@ What this does not cover: the AI model service Router calls receives the questio
 
 ### Quests (pilot)
 
-A quest is a goal that a private group works toward, with a benchmark once it has one. Quests are on only in the groups the operator lists in `ROUTER_QUEST_GROUPS`; nothing changes anywhere else.
+A quest is a goal that a private group works toward, with a benchmark once it has one. Quests are on in the private groups the operator lists in `ROUTER_QUEST_GROUPS` (or in every private group when set to `*`); nothing changes in open groups or when unset.
 
 - **Starting one.** A group admin starts or changes a quest: its goal in words and, if known, an aim, the benchmarks whose numbers must not get worse, and a budget.
 - **Searching for a benchmark.** Until it has one, a quest is searching. Any member can propose a candidate: what it measures and why that stands for the goal, the data and how to score it, what a run costs, how much it varies from run to run, how it could mislead, and the starting score they measured. Someone other than the proposer measures that score again. An admin can adopt a candidate only once such a reproduction holds, judged on what had been measured by the time of adoption. A candidate whose score stands in for a person's judgment must also state its measured agreement with members' own calls on cases it has not seen.

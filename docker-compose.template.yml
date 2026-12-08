@@ -34,7 +34,7 @@ services:
       # The insights enclave, its own CVM (docker-compose.insights-enclave.yml). Unset: insights runs stay off.
       - INSIGHTS_ENCLAVE_URL
       - INSIGHTS_LINK_SECRET
-      # The private groups where quests are on, as group IDs separated by commas (DOCS.md, Quests). Unset: off everywhere.
+      # The private groups where quests are on, as group IDs separated by commas, or "*" for every private group (DOCS.md, Quests). Unset: off everywhere.
       - ROUTER_QUEST_GROUPS
       - SENDGRID_API_KEY
       - SENDGRID_FROM_EMAIL

@@ -21,9 +21,10 @@ export function researchMapsOn(): boolean {
 }
 
 /**
- * Quests: the private groups listed in ROUTER_QUEST_GROUPS (group IDs, separated by commas). Unset
- * or empty, quests are off everywhere. In a listed group, benchmark notes work even while
- * ROUTER_BENCHMARKS is off, because a quest climbs on a benchmark.
+ * Quests: the private groups listed in ROUTER_QUEST_GROUPS (group IDs, separated by commas, or
+ * "*" / "all" to enable quests in every private group). Unset or empty, quests are off everywhere.
+ * In a listed group, benchmark notes work even while ROUTER_BENCHMARKS is off, because a quest
+ * climbs on a benchmark.
  */
 export function questGroups(): Set<string> {
   return new Set((process.env.ROUTER_QUEST_GROUPS || '').split(',')
@@ -36,7 +37,9 @@ export function questsOnAnywhere(): boolean {
 }
 
 export function questsOnIn(groupId: string): boolean {
-  return questGroups().has(groupId.trim().toLowerCase().replace(/^#/, ''));
+  const groups = questGroups();
+  if (groups.has('*') || groups.has('all')) return true;
+  return groups.has(groupId.trim().toLowerCase().replace(/^#/, ''));
 }
 
 export const SKILL_NOTES_OFF_MESSAGE = 'Skill notes are switched off on this server.';
