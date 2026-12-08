@@ -77,27 +77,49 @@ function toPrivacySnapshot(settings: LocalPrivacySettings): PrivacySettingsSnaps
   };
 }
 
+function resolveCommandForExec(
+  command: string,
+  args: string[],
+  platform: NodeJS.Platform = process.platform,
+): { file: string; args: string[] } {
+  // Node.js 20.12+ / 22+ rejects spawning .cmd/.bat files directly without a shell (CVE-2024-27980 -> EINVAL).
+  if (platform === "win32" && /\.(cmd|bat)$/i.test(command)) {
+    return { file: process.env.ComSpec || "cmd.exe", args: ["/d", "/c", command, ...args] };
+  }
+  return { file: command, args };
+}
+
 function execCapture(
   command: string,
   args: string[],
   timeoutMs = 8_000,
 ): Promise<{ ok: boolean; stdout: string; stderr: string; code: number | null }> {
   return new Promise((resolve) => {
-    execFile(
-      command,
-      args,
-      { timeout: timeoutMs, windowsHide: true, maxBuffer: 512 * 1024 },
-      (error, stdout, stderr) => {
-        const out = String(stdout ?? "").trim();
-        const err = String(stderr ?? "").trim();
-        const code = error && typeof (error as { code?: unknown }).code === "number"
-          ? ((error as { code: number }).code)
-          : error
-            ? 1
-            : 0;
-        resolve({ ok: !error, stdout: out, stderr: err, code });
-      },
-    );
+    const target = resolveCommandForExec(command, args);
+    try {
+      execFile(
+        target.file,
+        target.args,
+        { timeout: timeoutMs, windowsHide: true, maxBuffer: 512 * 1024 },
+        (error, stdout, stderr) => {
+          const out = String(stdout ?? "").trim();
+          const err = String(stderr ?? "").trim();
+          const code = error && typeof (error as { code?: unknown }).code === "number"
+            ? ((error as { code: number }).code)
+            : error
+              ? 1
+              : 0;
+          resolve({ ok: !error, stdout: out, stderr: err, code });
+        },
+      );
+    } catch (error) {
+      resolve({
+        ok: false,
+        stdout: "",
+        stderr: error instanceof Error ? error.message : String(error),
+        code: 1,
+      });
+    }
   });
 }
 
@@ -256,10 +278,17 @@ async function defaultLoginClaude(
   const claude = await findExecutable("claude", home, platform);
   if (!claude) return { ok: false, output: "Claude is not installed yet." };
   return new Promise((resolve) => {
-    const child = spawn(claude.binary, ["auth", "login"], {
-      windowsHide: false,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    const target = resolveCommandForExec(claude.binary, ["auth", "login"], platform);
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(target.file, target.args, {
+        windowsHide: false,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (err) {
+      resolve({ ok: false, output: err instanceof Error ? err.message : String(err) });
+      return;
+    }
     let output = "";
     const append = (chunk: Buffer | string) => {
       output = (output + chunk.toString()).slice(-2000);
@@ -693,8 +722,16 @@ export class RouterOnboardingService {
       const groupDest = input.groupId ? `#${input.groupId.replace(/^#/, "")}` : undefined;
       let rules: Record<string, unknown>;
 
+      const baseFields = {
+        purpose: "",
+        share: "",
+        avoid: "Never include patient data (PHI), credentials, or confidential information.",
+        style: "",
+      };
+
       if (input.preset === "ask-group" && groupDest) {
         rules = {
+          ...baseFields,
           mode: "review",
           audience: "selected",
           destinations: [groupDest],
@@ -704,6 +741,7 @@ export class RouterOnboardingService {
         };
       } else if (input.preset === "auto-group" && groupDest) {
         rules = {
+          ...baseFields,
           mode: "automatic",
           audience: "selected",
           destinations: [groupDest],
@@ -713,18 +751,20 @@ export class RouterOnboardingService {
         };
       } else if (input.preset === "manual") {
         rules = {
+          ...baseFields,
           mode: "manual",
-          audience: groupDest ? "selected" : "private",
-          ...(groupDest ? { destinations: [groupDest] } : {}),
+          audience: groupDest ? "selected" : "ask",
+          destinations: groupDest ? [groupDest] : [],
           instructions:
             input.customInstructions?.trim() ||
             "Only write a Router note when I explicitly ask you to post one. Never include patient or confidential information.",
         };
       } else {
         rules = {
+          ...baseFields,
           mode: "review",
-          audience: groupDest ? "selected" : "private",
-          ...(groupDest ? { destinations: [groupDest] } : {}),
+          audience: groupDest ? "selected" : "ask",
+          destinations: groupDest ? [groupDest] : [],
           instructions:
             input.customInstructions?.trim() ||
             "Ask me before posting any note. Never include patient or confidential information.",

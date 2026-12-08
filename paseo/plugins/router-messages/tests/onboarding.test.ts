@@ -1,6 +1,7 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { applyRouterAgentConfiguration } from "../server/agent-bridge.js";
@@ -16,6 +17,8 @@ import {
 import { extractInviteToken, RouterOnboardingService } from "../server/onboarding.js";
 import { RouterMessages } from "../server/service.js";
 import { ReadState } from "../server/read-state.js";
+import * as messageContracts from "../shared/contracts.js";
+import * as onboardingContracts from "../shared/onboarding-contracts.js";
 
 const VALID_KEY = "abcdefghijklmnopqrstuvwxyzABCDEF0123456789";
 
@@ -351,6 +354,70 @@ describe("desktop notifications for Needs you", () => {
       expect(sent.some((n) => n.key === "router-needs-new-2" && n.body.includes("Quick question"))).toBe(true);
     } finally {
       service.close();
+    }
+  });
+});
+
+describe("plugin RPC contract names", () => {
+  const PASEO_RPC_NAME = /^[a-z][a-z0-9._-]*$/;
+
+  it("uses valid Paseo RPC names and matches every method called by onboarding-api.ts", async () => {
+    const definedNames = new Set<string>();
+    for (const mod of [messageContracts, onboardingContracts]) {
+      for (const value of Object.values(mod)) {
+        if (value && typeof value === "object" && "name" in value && "input" in value && "output" in value) {
+          const name = String((value as { name: unknown }).name);
+          expect(name).toMatch(PASEO_RPC_NAME);
+          definedNames.add(name);
+        }
+      }
+    }
+    expect(definedNames.size).toBeGreaterThanOrEqual(20);
+
+    const apiPath = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../../../packages/app/src/router/onboarding-api.ts",
+    );
+    const apiSource = await readFile(apiPath, "utf8");
+    const invoked = [...apiSource.matchAll(/"(router-messages\.[^"]+)"/g)].map((m) => m[1]);
+    expect(invoked.length).toBeGreaterThanOrEqual(10);
+    for (const method of invoked) {
+      expect(definedNames.has(method), `onboarding-api.ts calls undefined RPC ${method}`).toBe(true);
+    }
+  });
+});
+
+describe("savePostingRules server schema compliance", () => {
+  it("sends valid mode, audience, destinations array, and all 5 required text fields without a group", async () => {
+    const savedBodies: Record<string, unknown>[] = [];
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = new URL(String(input));
+      const json = (data: unknown) =>
+        new Response(JSON.stringify(data), { status: 200, headers: { "content-type": "application/json" } });
+      if (url.pathname === "/api/posting-rules" && (!init?.method || init.method === "GET")) {
+        return json({ revision: savedBodies.length, rules: savedBodies.at(-1) ?? null });
+      }
+      if (url.pathname === "/api/posting-rules" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body ?? "{}")) as { rules: Record<string, unknown> };
+        savedBodies.push(body.rules);
+        return json({ ok: true, revision: savedBodies.length });
+      }
+      return json({});
+    };
+
+    await saveStoredProfile({ routerKey: VALID_KEY, handle: "solo", baseUrl: "https://router.teleport.computer" }, tempHome);
+    const svc = new RouterOnboardingService({ home: tempHome, fetch: fakeFetch });
+
+    for (const preset of ["ask-group", "manual"] as const) {
+      const res = await svc.savePostingRules({ preset });
+      expect(res.ok).toBe(true);
+      const sent = savedBodies.at(-1)!;
+      expect(["public", "ask", "selected"]).toContain(sent.audience);
+      expect(sent.audience).toBe("ask");
+      expect(sent.destinations).toEqual([]);
+      for (const field of ["purpose", "share", "avoid", "style", "instructions"]) {
+        expect(typeof sent[field]).toBe("string");
+      }
     }
   });
 });

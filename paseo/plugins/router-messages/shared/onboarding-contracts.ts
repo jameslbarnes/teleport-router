@@ -81,13 +81,13 @@ export const invitePreviewSchema = z.object({
 export type InvitePreview = z.infer<typeof invitePreviewSchema>;
 
 export const inspectInvite = defineRpc({
-  name: "router-messages.onboarding.inspectInvite",
+  name: "router-messages.onboarding.inspect-invite",
   input: z.object({ invite: z.string().min(4).max(1000) }).strict(),
   output: z.discriminatedUnion("ok", [z.object({ ok, preview: invitePreviewSchema }), failureSchema]),
 });
 
 export const createAccountAndJoin = defineRpc({
-  name: "router-messages.onboarding.createAccountAndJoin",
+  name: "router-messages.onboarding.create-account-and-join",
   input: z
     .object({
       handle: z.string().min(3).max(20),
@@ -110,7 +110,7 @@ export const createAccountAndJoin = defineRpc({
 });
 
 export const signInExisting = defineRpc({
-  name: "router-messages.onboarding.signInExisting",
+  name: "router-messages.onboarding.sign-in-existing",
   input: z
     .object({
       routerKey: z.string().min(32).max(128),
@@ -130,7 +130,7 @@ export const signInExisting = defineRpc({
 });
 
 export const savePostingRulesRpc = defineRpc({
-  name: "router-messages.onboarding.savePostingRules",
+  name: "router-messages.onboarding.save-posting-rules",
   input: z
     .object({
       preset: z.enum(["ask-group", "auto-group", "manual", "custom"]),
@@ -142,7 +142,7 @@ export const savePostingRulesRpc = defineRpc({
 });
 
 export const savePrivacySettingsRpc = defineRpc({
-  name: "router-messages.onboarding.savePrivacy",
+  name: "router-messages.onboarding.save-privacy",
   input: z
     .object({
       default: privacyRuleSchema.optional(),
@@ -156,7 +156,7 @@ export const savePrivacySettingsRpc = defineRpc({
 });
 
 export const installAgentProvider = defineRpc({
-  name: "router-messages.onboarding.installProvider",
+  name: "router-messages.onboarding.install-provider",
   input: z.object({ provider: z.enum(["claude"]) }).strict(),
   output: z.discriminatedUnion("ok", [
     z.object({ ok, provider: providerReadinessSchema, summary: z.string() }),
@@ -165,7 +165,7 @@ export const installAgentProvider = defineRpc({
 });
 
 export const loginAgentProvider = defineRpc({
-  name: "router-messages.onboarding.loginProvider",
+  name: "router-messages.onboarding.login-provider",
   input: z.object({ provider: z.enum(["claude"]) }).strict(),
   output: z.discriminatedUnion("ok", [
     z.object({ ok, provider: providerReadinessSchema, summary: z.string() }),
@@ -174,7 +174,7 @@ export const loginAgentProvider = defineRpc({
 });
 
 export const setupStarterWorkspace = defineRpc({
-  name: "router-messages.onboarding.setupStarterWorkspace",
+  name: "router-messages.onboarding.setup-starter-workspace",
   input: z
     .object({
       folderName: z.string().min(1).max(60).default("Router Lab"),
@@ -199,7 +199,7 @@ export const completeOnboardingRpc = defineRpc({
 });
 
 export const exportRecoveryBackup = defineRpc({
-  name: "router-messages.onboarding.exportRecovery",
+  name: "router-messages.onboarding.export-recovery",
   input: z.object({ password: z.string().min(12).max(200) }).strict(),
   output: z.discriminatedUnion("ok", [
     z.object({ ok, savedPath: z.string(), filename: z.string() }),
@@ -208,7 +208,7 @@ export const exportRecoveryBackup = defineRpc({
 });
 
 export const createGroupInviteRpc = defineRpc({
-  name: "router-messages.group.createInvite",
+  name: "router-messages.group.create-invite",
   input: z
     .object({
       groupId: z.string().min(1).max(60),
