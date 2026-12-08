@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import { StyleSheet, useUnistyles } from "react-native-unistyles";
 import {
@@ -7,6 +7,7 @@ import {
   type OnboardingStatusData,
   type PluginRpcClient,
   type ProviderReadiness,
+  type ResearcherProfile,
 } from "./onboarding-api";
 import { ROUTER_STARTER_CARDS, type StarterCard } from "./starter-prompts";
 
@@ -57,6 +58,13 @@ export function RouterOnboardingWizard({
   const [showSignInExisting, setShowSignInExisting] = useState(false);
   const [existingKey, setExistingKey] = useState("");
   const [joinedGroup, setJoinedGroup] = useState<{ id: string; name: string; private: boolean } | null>(null);
+  const [researcher, setResearcher] = useState<ResearcherProfile | null>(initialStatus.researcher ?? null);
+  const [researcherQuery, setResearcherQuery] = useState("");
+  const [researcherMode, setResearcherMode] = useState<"author" | "work">("author");
+  const [researcherCandidates, setResearcherCandidates] = useState<ResearcherProfile[]>([]);
+  const [researcherSearching, setResearcherSearching] = useState(false);
+  const [researcherError, setResearcherError] = useState<string | null>(null);
+  const searchSeqRef = useRef(0);
 
   // Step 2: Agent provider
   const [providers, setProviders] = useState<ProviderReadiness[]>(initialStatus.providers);
@@ -111,6 +119,61 @@ export function RouterOnboardingWizard({
     if (res.ok) setProviders(res.providers);
   }, [client]);
 
+  useEffect(() => {
+    if (step !== "account" || showSignInExisting || researcher) {
+      setResearcherSearching(false);
+      return;
+    }
+    const trimmed = researcherQuery.trim();
+    if (trimmed.length < 2) {
+      setResearcherCandidates([]);
+      setResearcherSearching(false);
+      setResearcherError(null);
+      return;
+    }
+    const seq = ++searchSeqRef.current;
+    setResearcherSearching(true);
+    setResearcherError(null);
+    const timer = setTimeout(() => {
+      void routerOnboardingApi
+        .searchResearchers(client, { query: trimmed, mode: researcherMode })
+        .then((res) => {
+          if (seq !== searchSeqRef.current) return;
+          setResearcherSearching(false);
+          if (!res.ok) {
+            setResearcherCandidates([]);
+            setResearcherError(res.message);
+            return;
+          }
+          setResearcherCandidates(res.candidates);
+        });
+    }, 350);
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [client, researcher, researcherMode, researcherQuery, showSignInExisting, step]);
+
+  const handleSelectResearcher = async (candidate: ResearcherProfile) => {
+    setResearcher(candidate);
+    setResearcherCandidates([]);
+    setResearcherQuery("");
+    setResearcherError(null);
+    if (!displayName.trim()) {
+      setDisplayName(candidate.displayName);
+    }
+    const res = await routerOnboardingApi.saveResearcherProfile(client, candidate);
+    if (!res.ok) {
+      setResearcherError(res.message);
+    }
+  };
+
+  const handleClearResearcher = async () => {
+    setResearcher(null);
+    setResearcherCandidates([]);
+    setResearcherError(null);
+    await routerOnboardingApi.saveResearcherProfile(client, null);
+  };
+
   const handleCreateOrJoin = async () => {
     setError(null);
     setInfo(null);
@@ -122,12 +185,17 @@ export function RouterOnboardingWizard({
       invite: inviteInput.trim() || undefined,
       setupStorage: true,
     });
-    setBusy(false);
-    setBusyLabel(null);
     if (!res.ok) {
+      setBusy(false);
+      setBusyLabel(null);
       setError(res.message);
       return;
     }
+    if (researcher) {
+      await routerOnboardingApi.saveResearcherProfile(client, researcher);
+    }
+    setBusy(false);
+    setBusyLabel(null);
     setHandle(res.handle);
     if (res.joinedGroup) setJoinedGroup(res.joinedGroup);
     if (res.storageNote) setInfo(res.storageNote);
@@ -252,7 +320,13 @@ export function RouterOnboardingWizard({
           ? {
               starterPrompt: {
                 title: card.chatTitle,
-                prompt: card.buildPrompt({ groupId, groupName, handle }),
+                prompt: card.buildPrompt({
+                  groupId,
+                  groupName,
+                  handle,
+                  displayName: displayName.trim() || initialStatus.displayName,
+                  researcher: researcher ?? initialStatus.researcher,
+                }),
               },
             }
           : {}),
@@ -391,6 +465,162 @@ export function RouterOnboardingWizard({
                     <Text style={styles.hint}>
                       3–15 lowercase letters, numbers, or underscores. Teammates see this on your notes.
                     </Text>
+                  </View>
+
+                  <View testID="router-researcher-box" style={styles.researcherBox}>
+                    <View style={styles.rowBetween}>
+                      <Text style={styles.label}>Link your publications (optional)</Text>
+                      <View style={styles.badge}>
+                        <Text style={styles.badgeText}>OpenAlex</Text>
+                      </View>
+                    </View>
+                    <Text style={styles.hint}>
+                      Find your public author profile so your first agent can build your personal research harness. Saved locally only—nothing is shared until you approve.
+                    </Text>
+
+                    {researcher ? (
+                      <View testID="router-researcher-selected" style={styles.selectedResearcher}>
+                        <View style={styles.flex1}>
+                          <Text style={styles.choiceTitle}>{researcher.displayName}</Text>
+                          <Text style={styles.mutedSmall}>
+                            {[
+                              researcher.affiliation ?? researcher.hint,
+                              typeof researcher.worksCount === "number"
+                                ? `${researcher.worksCount} works`
+                                : null,
+                              researcher.orcid ? researcher.orcid.replace(/^https?:\/\/orcid\.org\//i, "ORCID ") : null,
+                            ]
+                              .filter(Boolean)
+                              .join(" · ") || researcher.openalexId}
+                          </Text>
+                        </View>
+                        <Pressable
+                          testID="router-researcher-clear"
+                          accessibilityRole="button"
+                          onPress={() => void handleClearResearcher()}
+                          style={styles.secondaryBtn}
+                        >
+                          <Text style={styles.secondaryBtnText}>Change</Text>
+                        </Pressable>
+                      </View>
+                    ) : (
+                      <>
+                        <View style={styles.inlineRow}>
+                          <Pressable
+                            testID="router-researcher-mode-author"
+                            accessibilityRole="radio"
+                            accessibilityState={{ selected: researcherMode === "author" }}
+                            onPress={() => setResearcherMode("author")}
+                            style={[styles.miniChip, researcherMode === "author" && styles.chipActive]}
+                          >
+                            <Text
+                              style={[
+                                styles.miniChipText,
+                                researcherMode === "author" && styles.chipTextActive,
+                              ]}
+                            >
+                              By name / ORCID
+                            </Text>
+                          </Pressable>
+                          <Pressable
+                            testID="router-researcher-mode-work"
+                            accessibilityRole="radio"
+                            accessibilityState={{ selected: researcherMode === "work" }}
+                            onPress={() => setResearcherMode("work")}
+                            style={[styles.miniChip, researcherMode === "work" && styles.chipActive]}
+                          >
+                            <Text
+                              style={[
+                                styles.miniChipText,
+                                researcherMode === "work" && styles.chipTextActive,
+                              ]}
+                            >
+                              By paper title / DOI
+                            </Text>
+                          </Pressable>
+                          {displayName.trim().length >= 3 && !researcherQuery.trim() ? (
+                            <Pressable
+                              testID="router-researcher-use-name"
+                              accessibilityRole="button"
+                              onPress={() => {
+                                setResearcherMode("author");
+                                setResearcherQuery(displayName.trim());
+                              }}
+                              style={styles.miniChip}
+                            >
+                              <Text style={styles.miniChipText}>
+                                Search &ldquo;{displayName.trim()}&rdquo;
+                              </Text>
+                            </Pressable>
+                          ) : null}
+                        </View>
+
+                        <TextInput
+                          testID="router-researcher-search"
+                          value={researcherQuery}
+                          onChangeText={setResearcherQuery}
+                          placeholder={
+                            researcherMode === "author"
+                              ? "Search your name or paste ORCID (e.g. 0000-0002-1825-0097)"
+                              : "Paste a paper title, DOI, or PMID"
+                          }
+                          placeholderTextColor={theme.colors.foregroundMuted}
+                          autoCorrect={false}
+                          style={styles.input}
+                        />
+
+                        {researcherSearching ? (
+                          <View style={styles.statusRow}>
+                            <ActivityIndicator size="small" color={theme.colors.accent} />
+                            <Text style={styles.hint}>Searching OpenAlex…</Text>
+                          </View>
+                        ) : null}
+
+                        {researcherError ? (
+                          <Text style={styles.errorText}>{researcherError}</Text>
+                        ) : null}
+
+                        {!researcherSearching &&
+                        !researcherError &&
+                        researcherQuery.trim().length >= 3 &&
+                        researcherCandidates.length === 0 ? (
+                          <Text style={styles.hint}>
+                            No matches yet. Common names work best with &ldquo;By paper title / DOI&rdquo; or an ORCID.
+                          </Text>
+                        ) : null}
+
+                        {researcherCandidates.length > 0 ? (
+                          <View style={styles.candidateList}>
+                            {researcherCandidates.slice(0, 6).map((cand, idx) => (
+                              <Pressable
+                                key={cand.openalexId}
+                                testID={`router-researcher-candidate-${idx}`}
+                                accessibilityRole="button"
+                                onPress={() => void handleSelectResearcher(cand)}
+                                style={styles.candidateRow}
+                              >
+                                <View style={styles.rowBetween}>
+                                  <Text style={styles.candidateName}>{cand.displayName}</Text>
+                                  {typeof cand.worksCount === "number" ? (
+                                    <Text style={styles.hint}>{cand.worksCount} works</Text>
+                                  ) : null}
+                                </View>
+                                <Text style={styles.hint} numberOfLines={2}>
+                                  {[
+                                    cand.affiliation ?? cand.hint,
+                                    cand.orcid
+                                      ? cand.orcid.replace(/^https?:\/\/orcid\.org\//i, "ORCID ")
+                                      : null,
+                                  ]
+                                    .filter(Boolean)
+                                    .join(" · ") || cand.openalexId}
+                                </Text>
+                              </Pressable>
+                            ))}
+                          </View>
+                        ) : null}
+                      </>
+                    )}
                   </View>
 
                   <View style={styles.actionsRow}>
@@ -695,28 +925,54 @@ export function RouterOnboardingWizard({
             <View style={styles.section}>
               <Text style={styles.h1}>You're all set{handle ? `, @${handle}` : ""}!</Text>
               <Text style={styles.lede}>
-                Your Router Lab folder is ready and your Router notebook is open on the right. Pick one of these quick wins to try your agent right now:
+                Your Router Lab folder is ready and your Router notebook is open on the right. Start your first thread below to personalize your research harness:
               </Text>
 
-              <View style={styles.starterGrid}>
-                {ROUTER_STARTER_CARDS.map((card) => (
-                  <Pressable
-                    key={card.id}
-                    testID={`router-starter-${card.id}`}
-                    accessibilityRole="button"
-                    disabled={busy}
-                    onPress={() => void launchWorkspace(card)}
-                    style={[styles.starterCard, busy && styles.disabled]}
-                  >
-                    <View style={styles.rowBetween}>
-                      <Text style={styles.choiceTitle}>{card.title}</Text>
-                      <View style={styles.badge}>
-                        <Text style={styles.badgeText}>{card.badge}</Text>
-                      </View>
+              {researcher ? (
+                <View style={styles.highlightBox}>
+                  <View style={styles.rowBetween}>
+                    <Text style={styles.label}>Linked OpenAlex profile: {researcher.displayName}</Text>
+                    <View style={[styles.badge, styles.badgeSuccess]}>
+                      <Text style={[styles.badgeText, styles.badgeTextSuccess]}>Ready</Text>
                     </View>
-                    <Text style={styles.mutedSmall}>{card.subtitle}</Text>
-                  </Pressable>
-                ))}
+                  </View>
+                  <Text style={styles.hint}>
+                    {researcher.affiliation
+                      ? `${researcher.affiliation} · `
+                      : ""}
+                    Your first agent can pull your recent papers, map your collaborators, and fill in your workspace automatically.
+                  </Text>
+                </View>
+              ) : null}
+
+              <View style={styles.starterGrid}>
+                {ROUTER_STARTER_CARDS.map((card) => {
+                  const featured = card.id === "build-research-harness";
+                  return (
+                    <Pressable
+                      key={card.id}
+                      testID={`router-starter-${card.id}`}
+                      accessibilityRole="button"
+                      disabled={busy}
+                      onPress={() => void launchWorkspace(card)}
+                      style={[
+                        styles.starterCard,
+                        featured && styles.starterCardFeatured,
+                        busy && styles.disabled,
+                      ]}
+                    >
+                      <View style={styles.rowBetween}>
+                        <Text style={styles.choiceTitle}>{card.title}</Text>
+                        <View style={[styles.badge, featured && styles.badgeSuccess]}>
+                          <Text style={[styles.badgeText, featured && styles.badgeTextSuccess]}>
+                            {card.badge}
+                          </Text>
+                        </View>
+                      </View>
+                      <Text style={styles.mutedSmall}>{card.subtitle}</Text>
+                    </Pressable>
+                  );
+                })}
               </View>
 
               <View style={styles.actionsRow}>
@@ -899,6 +1155,53 @@ const styles = StyleSheet.create((theme) => ({
     backgroundColor: theme.colors.surface1,
     gap: 4,
   },
+  starterCardFeatured: {
+    borderColor: theme.colors.accent,
+    borderWidth: 1.5,
+  },
+  researcherBox: {
+    padding: 14,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: theme.colors.border,
+    backgroundColor: theme.colors.surface1,
+    gap: 10,
+  },
+  selectedResearcher: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 12,
+    padding: 10,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: theme.colors.accent,
+    backgroundColor: theme.colors.surface0,
+  },
+  miniChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: theme.colors.border,
+    backgroundColor: theme.colors.surface0,
+  },
+  miniChipText: { fontSize: 12.5, color: theme.colors.foreground },
+  candidateList: {
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: theme.colors.border,
+    backgroundColor: theme.colors.surface0,
+    overflow: "hidden",
+  },
+  candidateRow: {
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderBottomWidth: 1,
+    borderColor: theme.colors.border,
+    gap: 2,
+  },
+  candidateName: { fontSize: 14, fontWeight: "600", color: theme.colors.foreground },
   chip: {
     paddingHorizontal: 12,
     paddingVertical: 7,

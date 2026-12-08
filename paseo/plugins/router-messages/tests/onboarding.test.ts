@@ -421,3 +421,199 @@ describe("savePostingRules server schema compliance", () => {
     }
   });
 });
+
+describe("OpenAlex researcher lookup and ARIA research harness scaffold", () => {
+  it("supports author typeahead, direct ORCID, direct DOI, and paper-title fallback", async () => {
+    const requestedUrls: string[] = [];
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      const json = (data: unknown) =>
+        new Response(JSON.stringify(data), { status: 200, headers: { "content-type": "application/json" } });
+
+      if (url.includes("/autocomplete/authors")) {
+        return json({
+          results: [
+            {
+              id: "https://openalex.org/A5012345678",
+              display_name: "Andrew Miller",
+              hint: "University of Illinois Urbana-Champaign, US",
+              works_count: 142,
+              cited_by_count: 9800,
+              external_id: "https://orcid.org/0000-0001-2345-6789",
+            },
+          ],
+        });
+      }
+      if (url.includes("/authors/https%3A%2F%2Forcid.org%2F0000-0002-1825-0097")) {
+        return json({
+          id: "https://openalex.org/A5099999999",
+          display_name: "Josiah Carberry",
+          orcid: "https://orcid.org/0000-0002-1825-0097",
+          works_count: 12,
+          cited_by_count: 42,
+          last_known_institutions: [{ display_name: "Brown University", country_code: "US" }],
+        });
+      }
+      if (url.includes("/works/https%3A%2F%2Fdoi.org%2F10.1145%2F2976749.2978399")) {
+        return json({
+          title: "The Honey Badger of BFT Protocols",
+          publication_year: 2016,
+          authorships: [
+            {
+              author: {
+                id: "https://openalex.org/A5012345678",
+                display_name: "Andrew Miller",
+                orcid: "https://orcid.org/0000-0001-2345-6789",
+              },
+              institutions: [{ display_name: "University of Illinois Urbana-Champaign" }],
+            },
+          ],
+        });
+      }
+      if (url.includes("/works?search=")) {
+        return json({
+          results: [
+            {
+              title: "HoneyBadgerBFT",
+              publication_year: 2016,
+              authorships: [
+                {
+                  author: { id: "https://openalex.org/A5012345678", display_name: "Andrew Miller" },
+                  institutions: [{ display_name: "UIUC" }],
+                },
+              ],
+            },
+          ],
+        });
+      }
+      return json({ error: "unexpected" }, 404);
+    };
+
+    const svc = new RouterOnboardingService({ home: tempHome, fetch: fakeFetch });
+
+    const byName = await svc.searchResearchers({ query: "Andrew Miller", mode: "author" });
+    expect(byName.ok).toBe(true);
+    if (byName.ok) {
+      expect(byName.candidates).toHaveLength(1);
+      expect(byName.candidates[0]).toMatchObject({
+        openalexId: "https://openalex.org/A5012345678",
+        displayName: "Andrew Miller",
+        affiliation: "University of Illinois Urbana-Champaign, US",
+        orcid: "https://orcid.org/0000-0001-2345-6789",
+        worksCount: 142,
+      });
+    }
+
+    const byOrcid = await svc.searchResearchers({ query: "0000-0002-1825-0097", mode: "author" });
+    expect(byOrcid.ok).toBe(true);
+    if (byOrcid.ok) {
+      expect(byOrcid.candidates[0]).toMatchObject({
+        openalexId: "https://openalex.org/A5099999999",
+        displayName: "Josiah Carberry",
+        affiliation: "Brown University, US",
+      });
+    }
+
+    const byDoi = await svc.searchResearchers({ query: "10.1145/2976749.2978399", mode: "author" });
+    expect(byDoi.ok).toBe(true);
+    if (byDoi.ok) {
+      expect(byDoi.candidates[0]).toMatchObject({
+        openalexId: "https://openalex.org/A5012345678",
+        displayName: "Andrew Miller",
+      });
+      expect(byDoi.candidates[0]?.hint).toContain("Honey Badger");
+    }
+
+    const byWork = await svc.searchResearchers({ query: "HoneyBadgerBFT", mode: "work" });
+    expect(byWork.ok).toBe(true);
+    if (byWork.ok) {
+      expect(byWork.candidates[0]?.displayName).toBe("Andrew Miller");
+    }
+    expect(requestedUrls.length).toBe(4);
+  });
+
+  it("persists researcher profile and scaffolds ARIA-style research harness without overwriting edits", async () => {
+    const svc = new RouterOnboardingService({
+      home: tempHome,
+      fetch: async () => new Response("{}", { status: 200 }),
+      probeProviders: async () => [],
+    });
+
+    const saved = await svc.saveResearcherProfile({
+      researcher: {
+        openalexId: "https://openalex.org/A5012345678",
+        displayName: "Andrew Miller",
+        affiliation: "University of Illinois Urbana-Champaign, US",
+        orcid: "https://orcid.org/0000-0001-2345-6789",
+        worksCount: 142,
+      },
+    });
+    expect(saved.ok).toBe(true);
+
+    const st = await svc.status();
+    expect(st.ok).toBe(true);
+    if (st.ok) {
+      expect(st.researcher?.openalexId).toBe("https://openalex.org/A5012345678");
+    }
+
+    const ws = await svc.setupStarterWorkspace({
+      folderName: "Router Lab",
+      template: "research-lab",
+      groupName: "Benchmarking Lab",
+    });
+    expect(ws.ok).toBe(true);
+    if (ws.ok) {
+      expect(ws.createdFiles).toEqual(
+        expect.arrayContaining([
+          "CLAUDE.md",
+          "README.md",
+          "anchors/brief.md",
+          "data/COVERAGE.md",
+          "data/identities.json",
+          "roster.json",
+          "map/connections.md",
+          "cohort/README.md",
+          "private/.gitignore",
+        ]),
+      );
+
+      const brief = await readFile(path.join(ws.workspacePath, "anchors", "brief.md"), "utf8");
+      expect(brief).toContain("Andrew Miller");
+      expect(brief).toContain("https://openalex.org/A5012345678");
+      expect(brief).toContain("Benchmarking Lab");
+
+      const identities = JSON.parse(await readFile(path.join(ws.workspacePath, "data", "identities.json"), "utf8"));
+      expect(identities.owner.openalex_id).toBe("https://openalex.org/A5012345678");
+      expect(identities.owner.verified).toBe(true);
+
+      const coverage = await readFile(path.join(ws.workspacePath, "data", "COVERAGE.md"), "utf8");
+      expect(coverage).toContain("Gaps and limits");
+
+      const connections = await readFile(path.join(ws.workspacePath, "map", "connections.md"), "utf8");
+      expect(connections).toContain("**Hypothesis:**");
+
+      // Re-running setupStarterWorkspace must not overwrite user edits.
+      await writeFile(path.join(ws.workspacePath, "anchors", "brief.md"), "# Custom Brief\n", "utf8");
+      const ws2 = await svc.setupStarterWorkspace({
+        folderName: "Router Lab",
+        template: "research-lab",
+        groupName: "Benchmarking Lab",
+      });
+      expect(ws2.ok).toBe(true);
+      if (ws2.ok) {
+        expect(ws2.createdFiles).toEqual([]);
+        const kept = await readFile(path.join(ws2.workspacePath, "anchors", "brief.md"), "utf8");
+        expect(kept).toBe("# Custom Brief\n");
+      }
+    }
+
+    const cleared = await svc.saveResearcherProfile({ researcher: null });
+    expect(cleared.ok).toBe(true);
+    const stAfter = await svc.status();
+    expect(stAfter.ok).toBe(true);
+    if (stAfter.ok) {
+      expect(stAfter.researcher).toBeUndefined();
+    }
+  });
+});

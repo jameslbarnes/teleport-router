@@ -21,6 +21,8 @@ import {
   onboardingStatus,
   savePostingRulesRpc,
   savePrivacySettingsRpc,
+  saveResearcherProfileRpc,
+  searchResearchersRpc,
   setupStarterWorkspace,
   signInExisting,
 } from "./shared/onboarding-contracts.js";
@@ -83,6 +85,8 @@ export default function contribute(server: PluginServerContext) {
   server.handle(completeOnboardingRpc, () => onboarding.completeOnboarding());
   server.handle(exportRecoveryBackup, (input) => onboarding.exportRecovery(input));
   server.handle(createGroupInviteRpc, (input) => onboarding.createGroupInvite(input));
+  server.handle(searchResearchersRpc, (input) => onboarding.searchResearchers(input));
+  server.handle(saveResearcherProfileRpc, (input) => onboarding.saveResearcherProfile(input));
 
   return () => {
     try {

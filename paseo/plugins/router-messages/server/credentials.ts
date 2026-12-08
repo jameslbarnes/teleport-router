@@ -32,6 +32,24 @@ export interface LocalPrivacySettings {
   sensitive_data_acknowledged?: boolean;
 }
 
+export interface StoredResearcherProfile {
+  openalex_id: string;
+  display_name: string;
+  affiliation?: string;
+  orcid?: string;
+  works_count?: number;
+  cited_by_count?: number;
+}
+
+export interface PublicResearcherProfile {
+  openalexId: string;
+  displayName: string;
+  affiliation?: string;
+  orcid?: string;
+  worksCount?: number;
+  citedByCount?: number;
+}
+
 export interface StoredRouterProfile {
   handle?: string;
   display_name?: string;
@@ -45,6 +63,7 @@ export interface StoredRouterProfile {
   onboarding_completed?: boolean;
   starter_workspace_path?: string;
   starter_template?: "research-lab" | "general";
+  researcher?: StoredResearcherProfile;
   updated_at?: string;
 }
 
@@ -58,6 +77,7 @@ export interface PublicRouterProfile {
   onboardingCompleted: boolean;
   starterWorkspacePath?: string;
   starterTemplate?: "research-lab" | "general";
+  researcher?: PublicResearcherProfile;
 }
 
 export function routerHomeDir(home = os.homedir()): string {
@@ -230,6 +250,7 @@ export async function saveStoredProfile(
     onboardingCompleted: boolean;
     starterWorkspacePath: string;
     starterTemplate: "research-lab" | "general";
+    researcher: PublicResearcherProfile | null;
   }>,
   home = os.homedir(),
 ): Promise<PublicRouterProfile> {
@@ -243,6 +264,20 @@ export async function saveStoredProfile(
   if (patch.onboardingCompleted !== undefined) next.onboarding_completed = patch.onboardingCompleted;
   if (patch.starterWorkspacePath !== undefined) next.starter_workspace_path = patch.starterWorkspacePath;
   if (patch.starterTemplate !== undefined) next.starter_template = patch.starterTemplate;
+  if (patch.researcher !== undefined) {
+    if (patch.researcher === null) {
+      delete next.researcher;
+    } else {
+      next.researcher = {
+        openalex_id: patch.researcher.openalexId,
+        display_name: patch.researcher.displayName,
+        ...(patch.researcher.affiliation ? { affiliation: patch.researcher.affiliation } : {}),
+        ...(patch.researcher.orcid ? { orcid: patch.researcher.orcid } : {}),
+        ...(patch.researcher.worksCount !== undefined ? { works_count: patch.researcher.worksCount } : {}),
+        ...(patch.researcher.citedByCount !== undefined ? { cited_by_count: patch.researcher.citedByCount } : {}),
+      };
+    }
+  }
 
   if (patch.routerKey !== undefined) {
     if (!KEY_PATTERN.test(patch.routerKey)) {
@@ -285,6 +320,22 @@ export function toPublicProfile(profile: StoredRouterProfile, home = os.homedir(
     onboardingCompleted: Boolean(profile.onboarding_completed),
     starterWorkspacePath: profile.starter_workspace_path,
     starterTemplate: profile.starter_template,
+    ...(profile.researcher?.openalex_id && profile.researcher?.display_name
+      ? {
+          researcher: {
+            openalexId: profile.researcher.openalex_id,
+            displayName: profile.researcher.display_name,
+            ...(profile.researcher.affiliation ? { affiliation: profile.researcher.affiliation } : {}),
+            ...(profile.researcher.orcid ? { orcid: profile.researcher.orcid } : {}),
+            ...(typeof profile.researcher.works_count === "number"
+              ? { worksCount: profile.researcher.works_count }
+              : {}),
+            ...(typeof profile.researcher.cited_by_count === "number"
+              ? { citedByCount: profile.researcher.cited_by_count }
+              : {}),
+          },
+        }
+      : {}),
   };
 }
 
