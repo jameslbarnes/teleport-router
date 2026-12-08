@@ -399,6 +399,22 @@ describe('solo self-checked quests and quest data requests', () => {
     expect(q3.people.find(p => p.handle === 'kofi')?.points).toBe(QUEST_POINTS.reproduction);
   });
 
+  it('allows adopting a candidate whose how_to_score exceeds 160 chars (up to MAX_LONG_LINE)', () => {
+    const longHow = 'Every message in the fixed 30-speaker transcript set that points one agent at another; count first-try finds using exact canonical handle match after normalizing punctuation, excluding self-references and system banners across all folds.';
+    expect(longHow.length).toBeGreaterThan(160);
+    expect(longHow.length).toBeLessThanOrEqual(300);
+    const entries = [note('james', QUEST)];
+    const candidate = note('james', { ...CANDIDATE, how_to_score: longHow });
+    entries.push(candidate);
+    const soloAdopt = normalizeBenchmarkNote({ ...adopt(candidate.id, { how_to_score: longHow }), self_checked: true })!;
+    expect(soloAdopt.kind === 'scenario' && soloAdopt.howToScore).toBe(longHow);
+    expect(questWriteProblem(soloAdopt, 'james', entries, ADMINS)).toBeUndefined();
+    entries.push(note('james', { ...adopt(candidate.id, { how_to_score: longHow }), self_checked: true }));
+    const [q] = computeQuests(entries, ADMINS);
+    expect(q.stage).toBe('climbing');
+    expect(q.benchmark?.howToScore).toBe(longHow);
+  });
+
   it('still blocks self_checked adoption when stands_in_for_judgment lacks agreement', () => {
     const entries = [note('james', QUEST)];
     const judge = note('james', { ...CANDIDATE, stands_in_for_judgment: true });
