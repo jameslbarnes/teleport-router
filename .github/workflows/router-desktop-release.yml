@@ -102,6 +102,24 @@ jobs:
           name: router-desktop-renderer-dist
           path: paseo/packages/app/dist
 
+      # assets/icon.icon is an Icon Composer document; electron-builder needs
+      # actool from Xcode 26 or later. macos-15 images ship Xcode 26 but
+      # default to 16.x, so select the newest installed Xcode 26.
+      - name: Select Xcode 26
+        run: |
+          set -euo pipefail
+          version="$(ls -d /Applications/Xcode_26*.app 2>/dev/null \
+            | sed -E 's#^/Applications/Xcode_(.*)\.app$#\1#' \
+            | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)"
+          if [ -z "$version" ]; then
+            echo "::error::No /Applications/Xcode_26*.app on this runner."
+            ls -d /Applications/Xcode*.app || true
+            exit 1
+          fi
+          sudo xcode-select -s "/Applications/Xcode_${version}.app"
+          xcodebuild -version
+          xcrun actool --version
+
       - name: Package macOS installer
         env:
           CSC_LINK: ${{ secrets.APPLE_CERTIFICATE }}
