@@ -186,6 +186,10 @@ services:
     # Stale hermes.teleport.computer certbot state in this volume makes every
     # `certbot renew` exit nonzero (hermes CAA pins the other ingress's ACME
     # account), which blocks nginx from starting/reloading. Purge it first.
+    # This image's nginx keeps its default 1 MB request limit, which refused
+    # PDF attachments (up to 10 MB) and long traces (up to 12 MiB) before
+    # Router saw them. Router limits each route itself, so the front door
+    # allows 13 MiB; the file sits in conf.d, which nginx reads at http level.
     entrypoint:
       - /bin/sh
       - -c
@@ -193,6 +197,7 @@ services:
         rm -rf /etc/letsencrypt/renewal/hermes.teleport.computer.conf
         /etc/letsencrypt/live/hermes.teleport.computer
         /etc/letsencrypt/archive/hermes.teleport.computer
+        && echo 'client_max_body_size 13m;' > /etc/nginx/conf.d/request-size.conf
         && exec /scripts/entrypoint.sh "$$@"
       - --
     command: ["nginx", "-g", "daemon off;"]
