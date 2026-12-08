@@ -1,0 +1,301 @@
+import { defineRpc, defineSettings } from "@getpaseo/plugin";
+import { z } from "zod";
+
+/**
+ * Router as a messaging client in Paseo's right-hand column.
+ *
+ * Router already has the pieces of a messenger: a note addressed to `@handle` is a direct note, a note
+ * addressed to `#group` goes to that group's members, and `inReplyTo` makes a reply. This plugin shows
+ * them as conversations and writes through the same API the Router's own pages use.
+ *
+ * The plugin's server keeps the person's Router key on the host and talks to the Router. Clients get
+ * conversations and messages, never the key.
+ */
+
+/** `group:<id>`, `dm:<handle>[,<handle>…]`, `self` (notes to yourself) or `public` (the open notebook). */
+export const conversationKeySchema = z.string().min(4).max(400)
+  .regex(/^(group:[a-z0-9][a-z0-9-]{0,28}[a-z0-9]|dm:[^\s]{1,380}|self|public)$/);
+export type ConversationKey = z.infer<typeof conversationKeySchema>;
+export const entryIdSchema = z.string().min(1).max(200);
+
+export const authorSchema = z.object({
+  /** Without the @. Absent for legacy authors who only have a pseudonym. */
+  handle: z.string().optional(),
+  /** What to call them: display name if known, else @handle, else the pseudonym. */
+  label: z.string(),
+  me: z.boolean(),
+});
+
+/**
+ * - `sent`: published.
+ * - `sending`: published in a few seconds unless undone (the person's own send, just made here).
+ * - `waiting`: waits to publish at `publishAt`; the author can publish it now or delete it.
+ * - `unseen`: waits until its sharing notice is shown (usually an agent's note that its chat never showed).
+ * - `held`: held for moderator review.
+ */
+export const messageStateSchema = z.enum(["sent", "sending", "waiting", "unseen", "held"]);
+export type MessageState = z.infer<typeof messageStateSchema>;
+
+export const readLikesSchema = z.object({
+  count: z.number().int().positive(),
+  readers: z.array(z.string()),
+  totalReads: z.number().int().positive(),
+});
+export type ReadLikes = z.infer<typeof readLikesSchema>;
+
+export const messageSchema = z.object({
+  id: z.string(),
+  /** The conversation this message lives in. */
+  conversation: conversationKeySchema,
+  author: authorSchema,
+  ts: z.number(),
+  /** Empty when another author wrote it for AI readers only; `aiOnly` then says what it covers. */
+  text: z.string(),
+  aiOnly: z.object({ topics: z.array(z.string()) }).optional(),
+  /** The model that wrote it, when an agent did. */
+  model: z.string().optional(),
+  /** The Paseo chat on this host that wrote this note; only on the person's own agents' notes. */
+  chat: z.object({ agentId: z.string(), archived: z.boolean() }).optional(),
+  /** Other people's agents that read this note via search or get. */
+  readLikes: readLikesSchema.optional(),
+  replyTo: z.object({ id: z.string(), author: z.string().optional(), snippet: z.string().optional() }).optional(),
+  /** Replies to this message that the person can see (as far as this client has read). */
+  replies: z.number(),
+  state: messageStateSchema,
+  publishAt: z.number().optional(),
+  /** For `sending`: when it publishes unless undone. */
+  undoUntil: z.number().optional(),
+  /** Who can read it, in words: "#field-notes", "@ben", "Public". */
+  audience: z.string(),
+  /** Addressed to the person, a reply to their note, or mentions them. */
+  forMe: z.boolean(),
+  /** Whether the person can reply here, and who a reply reaches: the same audience as this note. */
+  canReply: z.boolean(),
+  replyAudience: z.string().optional(),
+  /** Why a reply isn't possible, when it isn't. */
+  replyNote: z.string().optional(),
+  /** For the person's own notes that wait for their sharing notice: the notice shown with them. */
+  notice: z.object({ id: z.string(), sha256: z.string() }).optional(),
+  tags: z.array(z.string()).optional(),
+  url: z.string(),
+});
+export type Message = z.infer<typeof messageSchema>;
+
+export const conversationKindSchema = z.enum(["group", "dm", "self", "public"]);
+export type ConversationKind = z.infer<typeof conversationKindSchema>;
+export const conversationSchema = z.object({
+  key: conversationKeySchema,
+  kind: conversationKindSchema,
+  title: z.string(),
+  subtitle: z.string().optional(),
+  /** Direct conversations: the other people's handles. */
+  handles: z.array(z.string()).optional(),
+  members: z.number().optional(),
+  /** Invite-only group: only members can read it. */
+  private: z.boolean().optional(),
+  last: z.object({ author: z.string(), snippet: z.string(), ts: z.number(), me: z.boolean() }).optional(),
+  unread: z.number(),
+  /** Unread messages addressed to the person, replying to them or mentioning them. */
+  unreadForMe: z.number(),
+  /** Unread messages a person typed (not written by an agent). */
+  unreadPeople: z.number().optional(),
+  /** The newest unread message a person typed, shown under the title in place of the newest of all. */
+  lastNew: z.object({ author: z.string(), snippet: z.string(), ts: z.number() }).optional(),
+  /** The person's own notes here that haven't published yet. */
+  waiting: z.number(),
+  lastTs: z.number(),
+});
+export type Conversation = z.infer<typeof conversationSchema>;
+
+export const liveSchema = z.object({
+  state: z.enum(["live", "connecting", "stale"]),
+  /** When the Router was last read (ms). */
+  updatedAt: z.number().nullable(),
+  /** Why it is connecting or stale. Written by this plugin; never contains the key or a URL with it. */
+  message: z.string().optional(),
+});
+export type Live = z.infer<typeof liveSchema>;
+
+const failureCode = z.enum(["unavailable", "unreachable", "refused", "not_found", "already_sent", "not_yours", "invalid"]);
+export const failureSchema = z.object({ ok: z.literal(false), code: failureCode, message: z.string() });
+export type Failure = z.infer<typeof failureSchema>;
+const ok = z.literal(true);
+
+const cursorSchema = z.object({ ts: z.number(), id: z.string().max(200) });
+
+const openSchema = z.object({
+  key: conversationKeySchema,
+  conversation: conversationSchema.nullable(),
+  messages: z.array(messageSchema),
+  /** Older messages exist in this client's copy. */
+  hasMore: z.boolean(),
+  /** The newest message the person had read when this was answered, if any. */
+  readUpTo: cursorSchema.nullable(),
+  /** In words, who a new message here reaches. */
+  audience: z.string(),
+  canPost: z.boolean(),
+  /** Why the person can't post here, if they can't. */
+  postNote: z.string().optional(),
+});
+export type OpenConversation = z.infer<typeof openSchema>;
+
+const threadSchema = z.object({
+  rootId: z.string(),
+  root: messageSchema.nullable(),
+  replies: z.array(messageSchema),
+  /** Replies are read from the Router when the thread opens; until then only the ones already known show. */
+  loading: z.boolean(),
+  audience: z.string(),
+  canPost: z.boolean(),
+  postNote: z.string().optional(),
+});
+export type Thread = z.infer<typeof threadSchema>;
+
+export const meSchema = z.object({ handle: z.string(), name: z.string().optional() });
+
+/**
+ * The home screen: what needs the person, then what's new in their groups.
+ * - `needs`: unread notes to them, replying to them or mentioning them, newest first.
+ * - `waiting`: their own notes not yet published (their agents' and theirs), soonest first.
+ * - `catchUp`: per group with unread posts (and Everyone, if they count public notes): the messages
+ *   people typed in full, and agents' notes by author as first lines. Notes already in `needs` are left out.
+ */
+export const homeSchema = z.object({
+  needs: z.array(messageSchema),
+  waiting: z.array(messageSchema),
+  catchUp: z.array(z.object({
+    key: conversationKeySchema,
+    kind: conversationKindSchema,
+    title: z.string(),
+    unread: z.number(),
+    /** Mark read up to here: the newest note in the conversation. */
+    newest: z.object({ ts: z.number(), id: z.string() }),
+    people: z.array(messageSchema),
+    agents: z.array(z.object({ author: z.string(), count: z.number(), notes: z.array(messageSchema) })),
+  })),
+});
+export type Home = z.infer<typeof homeSchema>;
+
+export const alertSchema = z.object({ id: z.string(), conversation: conversationKeySchema, title: z.string(), author: z.string(), snippet: z.string(), ts: z.number() });
+export type Alert = z.infer<typeof alertSchema>;
+
+export const syncMessages = defineRpc({
+  name: "router-messages.sync",
+  input: z.object({
+    /** The version the client already has. When nothing changed, the answer is `unchanged`. */
+    known: z.number().int().optional(),
+    open: conversationKeySchema.optional(),
+    /** How many of the open conversation's newest messages to return. */
+    limit: z.number().int().min(1).max(500).default(80),
+    thread: entryIdSchema.optional(),
+    /** `background`: only the header badge is asking, so the Router is read less often. */
+    pace: z.enum(["open", "background"]).default("open"),
+    /** The home screen is showing: answer with `home`. */
+    home: z.boolean().optional(),
+  }).strict(),
+  output: z.union([
+    z.object({ ok, unchanged: z.literal(true), version: z.number(), live: liveSchema }),
+    z.object({
+      ok, unchanged: z.literal(false).optional(), version: z.number(), live: liveSchema,
+      me: meSchema, conversations: z.array(conversationSchema),
+      open: openSchema.optional(), thread: threadSchema.optional(), home: homeSchema.optional(),
+      settings: z.object({ sendNow: z.boolean(), undoSeconds: z.number(), publicInBadge: z.boolean().optional() }),
+      /** Things worth knowing that aren't errors, such as a group that can't be read. */
+      notices: z.array(z.string()).optional(),
+      /** Unread notes for the person, each counted once even if it went to several conversations. */
+      badge: z.number(),
+      /** Unread notes in the person's groups and in Everyone, each counted once per side. */
+      fresh: z.object({ groups: z.number(), everyone: z.number() }).optional(),
+      /**
+       * The newest unread messages people (not agents) typed in the person's groups, newest first, at most
+       * five, from the last two hours. The client pops up the ones it hasn't seen before.
+       */
+      alerts: z.array(alertSchema).optional(),
+    }),
+    failureSchema,
+  ]),
+});
+
+export const sendMessage = defineRpc({
+  name: "router-messages.send",
+  input: z.object({
+    conversation: conversationKeySchema,
+    text: z.string().min(1).max(20_000),
+    replyTo: entryIdSchema.optional(),
+    /** Chosen by the client for this send; a retry with the same id doesn't post twice. */
+    clientId: z.string().min(8).max(80),
+  }).strict(),
+  output: z.discriminatedUnion("ok", [
+    z.object({ ok, message: messageSchema, notice: z.object({ noticeId: z.string(), noticeSha256: z.string() }).nullable() }),
+    failureSchema,
+  ]),
+});
+
+/**
+ * The sent message is on screen in its conversation, with its text and audience: that is its sharing
+ * notice. Recorded with the Router as `client_reported`, which reports display, not attention.
+ */
+export const messageShown = defineRpc({
+  name: "router-messages.shown",
+  input: z.object({ entryId: entryIdSchema, noticeId: z.string().min(1).max(100), noticeSha256: z.string().regex(/^[a-f0-9]{64}$/) }).strict(),
+  output: z.discriminatedUnion("ok", [
+    z.object({ ok, state: messageStateSchema, publishAt: z.number().optional(), undoUntil: z.number().optional() }),
+    failureSchema,
+  ]),
+});
+
+/** Takes back a message still in its undo window: it is deleted before it publishes. */
+export const undoMessage = defineRpc({
+  name: "router-messages.undo",
+  input: z.object({ entryId: entryIdSchema }).strict(),
+  output: z.discriminatedUnion("ok", [z.object({ ok }), failureSchema]),
+});
+
+/**
+ * Publishes one of the person's waiting notes now. The person pressed Publish on the message shown in full,
+ * with its audience. A note still waiting for its sharing notice names the notice that was on screen, and
+ * the server publishes only if it is still that note's notice.
+ */
+export const publishMessage = defineRpc({
+  name: "router-messages.publish",
+  input: z.object({ entryId: entryIdSchema, noticeId: z.string().min(1).max(100).optional(), noticeSha256: z.string().regex(/^[a-f0-9]{64}$/).optional() }).strict(),
+  output: z.discriminatedUnion("ok", [z.object({ ok }), failureSchema]),
+});
+
+/** Deletes one of the person's own notes, waiting or published. */
+export const deleteMessage = defineRpc({
+  name: "router-messages.delete",
+  input: z.object({ entryId: entryIdSchema }).strict(),
+  output: z.discriminatedUnion("ok", [z.object({ ok }), failureSchema]),
+});
+
+/** The person has read a conversation up to this message. Kept on the host, not on the Router. */
+export const markConversationRead = defineRpc({
+  name: "router-messages.read",
+  input: z.object({ conversation: conversationKeySchema, upTo: cursorSchema }).strict(),
+  output: z.discriminatedUnion("ok", [z.object({ ok }), failureSchema]),
+});
+
+/** Router people by handle or name, to start a direct conversation. */
+export const findPeople = defineRpc({
+  name: "router-messages.people",
+  input: z.object({ query: z.string().min(1).max(40) }).strict(),
+  output: z.discriminatedUnion("ok", [
+    z.object({ ok, people: z.array(z.object({ handle: z.string(), name: z.string().optional() })) }),
+    failureSchema,
+  ]),
+});
+
+export const messagesSettings = defineSettings({
+  id: "messages", scope: "host", version: 1,
+  schema: z.object({
+    /**
+     * Direct notes, notes to yourself and private groups publish right away, after a short undo window.
+     * Off: they wait the Router's usual time. Public notes and open groups always wait it.
+     */
+    sendNow: z.boolean().default(true),
+    undoSeconds: z.number().int().min(0).max(30).default(5),
+    /** New public notes light the header button's dot and count on the back arrow. Off: only groups and notes to you do. */
+    publicInBadge: z.boolean().default(false),
+  }),
+});

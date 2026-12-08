@@ -1,0 +1,5 @@
+{
+  "id": "router-messages",
+  "description": "Router in Paseo's right-hand column: your groups, direct notes and replies as a live messaging client.",
+  "requirements": { "paseo": ">=0.13.0-beta.1" }
+}

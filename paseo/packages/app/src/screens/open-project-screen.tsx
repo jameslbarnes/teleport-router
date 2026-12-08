@@ -1,10 +1,11 @@
+// Modified for Teleport Router: add a primary Router guided setup tile for first-time users.
 import { useHosts, useHostRuntimeLastError } from "@/runtime/host-runtime";
 import { useCallback, useEffect, useState, type ComponentType } from "react";
 import { useTranslation } from "react-i18next";
 import { View, Text, Pressable, ScrollView } from "react-native";
 import { StyleSheet, useUnistyles } from "react-native-unistyles";
 import { useRouter } from "expo-router";
-import { FolderOpen, Inbox, Plug, Smartphone } from "lucide-react-native";
+import { FolderOpen, Inbox, Plug, Smartphone, Sparkles } from "lucide-react-native";
 import { PaseoLogo } from "@/components/icons/paseo-logo";
 import { CommunityLinks } from "@/components/community-links";
 import { MenuHeader } from "@/components/headers/menu-header";
@@ -49,6 +50,12 @@ export function OpenProjectScreen() {
   const handleOpenPairDevice = useCallback(() => setIsPairDeviceOpen(true), []);
   const handleClosePairDevice = useCallback(() => setIsPairDeviceOpen(false), []);
 
+  const handleOpenRouterSetup = useCallback(() => {
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("router:open-onboarding"));
+    }
+  }, []);
+
   const handleOpenProviders = useCallback(() => {
     chooseHost({
       title: "Choose host",
@@ -75,12 +82,19 @@ export function OpenProjectScreen() {
           ))}
           <View style={styles.tiles}>
             <HomeTile
+              icon={Sparkles}
+              title="Set up Router & your first agent"
+              description="Join your private group, connect Claude in one click, and create your Router Lab folder."
+              onPress={handleOpenRouterSetup}
+              testID="open-project-router-setup"
+              accent
+            />
+            <HomeTile
               icon={FolderOpen}
               title={t("openProject.tiles.addProject.title")}
               description={t("openProject.tiles.addProject.description")}
               onPress={handleOpenPicker}
               testID="open-project-submit"
-              accent
             />
             <HomeTile
               icon={Inbox}

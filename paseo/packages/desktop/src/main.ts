@@ -1,3 +1,4 @@
+// Modified for Teleport Router: handle router://invite/<token> deep links.
 import { protectConsoleStreams } from "./diagnostics/console-streams.js";
 protectConsoleStreams();
 
@@ -129,6 +130,7 @@ import {
   type AgentDeepLinkTarget,
 } from "@getpaseo/protocol/agent-deep-link";
 import { AgentNavigationInbox, parseAgentDeepLinkFromArgv } from "./agent-navigation.js";
+import { parseRouterInviteLink, parseRouterInviteLinkFromArgv } from "./router-invite-link.js";
 
 const DEV_SERVER_URL = process.env.EXPO_DEV_URL ?? "http://localhost:8081";
 const APP_SCHEME = "paseo";
@@ -396,6 +398,27 @@ if (PASEO_DEBUG) {
 
 // The renderer pulls the pending path on mount via IPC — this avoids
 // a race where the push event arrives before React registers its listener.
+let pendingRouterInviteToken: string | null = parseRouterInviteLinkFromArgv(process.argv)?.token ?? null;
+
+function receiveRouterInviteLink(input: string): boolean {
+  const invite = parseRouterInviteLink(input);
+  if (!invite) return false;
+  pendingRouterInviteToken = invite.token;
+  const targetWindow = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
+  if (targetWindow && !targetWindow.isDestroyed()) {
+    if (targetWindow.isMinimized()) targetWindow.restore();
+    targetWindow.focus();
+    targetWindow.webContents.send("paseo:event:router-invite", invite);
+  }
+  return true;
+}
+
+ipcMain.handle("paseo:get-pending-router-invite", () => {
+  const token = pendingRouterInviteToken;
+  pendingRouterInviteToken = null;
+  return token;
+});
+
 ipcMain.handle("paseo:get-pending-open-project", (event) => {
   const webContentsId = event.sender.id;
   const result = desktopWindowOwner.takePendingProject(webContentsId);
@@ -1011,6 +1034,7 @@ function receiveAgentDeepLink(input: string): void {
 
 app.on("open-url", (event, url) => {
   event.preventDefault();
+  if (receiveRouterInviteLink(url)) return;
   receiveAgentDeepLink(url);
 });
 
@@ -1027,6 +1051,12 @@ function setupSingleInstanceLock(): boolean {
   }
 
   app.on("second-instance", (_event, commandLine) => {
+    const routerInvite = parseRouterInviteLinkFromArgv(commandLine);
+    if (routerInvite) {
+      receiveRouterInviteLink(routerInvite.url);
+      return;
+    }
+
     const agentTarget = parseAgentDeepLinkFromArgv(commandLine);
     if (agentTarget) {
       void bootstrapComplete
