@@ -290,7 +290,7 @@ export function normalizeBenchmarkNote(input: unknown): BenchmarkNote | undefine
         note.publishedDate = date.trim();
       }
     }
-    const how = line(pick('how_to_score', 'howToScore'), 'how_to_score', false);
+    const how = line(pick('how_to_score', 'howToScore'), 'how_to_score', false, MAX_LONG_LINE);
     if (how) note.howToScore = how;
     const minGain = num(pick('min_gain', 'minGain'), 'min_gain', false, n => n >= 0, 'zero or more');
     if (minGain !== undefined) note.minGain = minGain;
