@@ -77,9 +77,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          - runner: macos-26
             arch: arm64
-          - runner: macos-15-intel
+          - runner: macos-26-intel
             arch: x64
     defaults:
       run:
@@ -103,8 +103,8 @@ jobs:
           path: paseo/packages/app/dist
 
       # assets/icon.icon is an Icon Composer document; electron-builder needs
-      # actool from Xcode 26 or later. macos-15 images ship Xcode 26 but
-      # default to 16.x, so select the newest installed Xcode 26.
+      # actool from Xcode 26 or later, running on macOS 26 (Xcode 26's actool
+      # crashes on macOS 15). Select the newest installed Xcode 26 and log it.
       - name: Select Xcode 26
         run: |
           set -euo pipefail
