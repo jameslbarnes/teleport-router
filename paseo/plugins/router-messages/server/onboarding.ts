@@ -722,8 +722,16 @@ export class RouterOnboardingService {
       const groupDest = input.groupId ? `#${input.groupId.replace(/^#/, "")}` : undefined;
       let rules: Record<string, unknown>;
 
+      const baseFields = {
+        purpose: "",
+        share: "",
+        avoid: "Never include patient data (PHI), credentials, or confidential information.",
+        style: "",
+      };
+
       if (input.preset === "ask-group" && groupDest) {
         rules = {
+          ...baseFields,
           mode: "review",
           audience: "selected",
           destinations: [groupDest],
@@ -733,6 +741,7 @@ export class RouterOnboardingService {
         };
       } else if (input.preset === "auto-group" && groupDest) {
         rules = {
+          ...baseFields,
           mode: "automatic",
           audience: "selected",
           destinations: [groupDest],
@@ -742,18 +751,20 @@ export class RouterOnboardingService {
         };
       } else if (input.preset === "manual") {
         rules = {
+          ...baseFields,
           mode: "manual",
-          audience: groupDest ? "selected" : "private",
-          ...(groupDest ? { destinations: [groupDest] } : {}),
+          audience: groupDest ? "selected" : "ask",
+          destinations: groupDest ? [groupDest] : [],
           instructions:
             input.customInstructions?.trim() ||
             "Only write a Router note when I explicitly ask you to post one. Never include patient or confidential information.",
         };
       } else {
         rules = {
+          ...baseFields,
           mode: "review",
-          audience: groupDest ? "selected" : "private",
-          ...(groupDest ? { destinations: [groupDest] } : {}),
+          audience: groupDest ? "selected" : "ask",
+          destinations: groupDest ? [groupDest] : [],
           instructions:
             input.customInstructions?.trim() ||
             "Ask me before posting any note. Never include patient or confidential information.",

@@ -386,3 +386,38 @@ describe("plugin RPC contract names", () => {
     }
   });
 });
+
+describe("savePostingRules server schema compliance", () => {
+  it("sends valid mode, audience, destinations array, and all 5 required text fields without a group", async () => {
+    const savedBodies: Record<string, unknown>[] = [];
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = new URL(String(input));
+      const json = (data: unknown) =>
+        new Response(JSON.stringify(data), { status: 200, headers: { "content-type": "application/json" } });
+      if (url.pathname === "/api/posting-rules" && (!init?.method || init.method === "GET")) {
+        return json({ revision: savedBodies.length, rules: savedBodies.at(-1) ?? null });
+      }
+      if (url.pathname === "/api/posting-rules" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body ?? "{}")) as { rules: Record<string, unknown> };
+        savedBodies.push(body.rules);
+        return json({ ok: true, revision: savedBodies.length });
+      }
+      return json({});
+    };
+
+    await saveStoredProfile({ routerKey: VALID_KEY, handle: "solo", baseUrl: "https://router.teleport.computer" }, tempHome);
+    const svc = new RouterOnboardingService({ home: tempHome, fetch: fakeFetch });
+
+    for (const preset of ["ask-group", "manual"] as const) {
+      const res = await svc.savePostingRules({ preset });
+      expect(res.ok).toBe(true);
+      const sent = savedBodies.at(-1)!;
+      expect(["public", "ask", "selected"]).toContain(sent.audience);
+      expect(sent.audience).toBe("ask");
+      expect(sent.destinations).toEqual([]);
+      for (const field of ["purpose", "share", "avoid", "style", "instructions"]) {
+        expect(typeof sent[field]).toBe("string");
+      }
+    }
+  });
+});
