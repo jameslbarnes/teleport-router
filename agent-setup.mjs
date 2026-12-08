@@ -15,7 +15,9 @@
 //   node agent-setup.mjs status --handle <name>
 //       What is set up: group membership, storage, posting rules, Discord. Also what this machine still lacks for
 //       Router to work as the person chose (the plugin's version, auto-update, whether Claude Code may post, an
-//       unverified email), with what to do about each. It reads three local settings files and changes nothing.
+//       unverified email), with what to do about each. It also lists the person's notes that have not published
+//       yet, and says when one is stuck because its sharing notice was never recorded. It reads three local
+//       settings files and changes nothing.
 //   node agent-setup.mjs discord --handle <name> --link "<private link from /router-link>" [--confirm]
 //       Shows which Discord account asked to connect. With --confirm, connects it.
 //   node agent-setup.mjs connect --handle <name>
@@ -267,6 +269,29 @@ async function machineChecks(key, postingMode) {
   return { this_machine: out, still_to_do: todo };
 }
 
+// ── The person's notes that have not published yet, for `status`. A new note stays private to its author until its
+// sharing notice has been shown to the person and recorded, and only then does its waiting time start. Nothing else
+// reports a note stuck at that step, so a first note posted through this script can sit unpublished while setup
+// looks finished. The state of each note is the one Router gives in its sharing receipt.
+async function waitingNotes(key, handle) {
+  const inbox = await api('/api/inbox?limit=1', { key }).catch(() => null);
+  if (!Array.isArray(inbox?.pending)) return { notes: 'unknown', todo: [] };
+  const notes = [], todo = [];
+  for (const { id } of inbox.pending.slice(0, 20)) {
+    const receipt = (await api('/api/entry/' + encodeURIComponent(id), { key }).catch(() => null))?.sharingReceipt;
+    if (!receipt || !['awaiting_notice', 'pending', 'held'].includes(receipt.state)) continue;
+    const text = String(receipt.content || '').replace(/\s+/g, ' ').trim();
+    const note = { id, for: receipt.audience, starts: text.length > 80 ? text.slice(0, 80) + '…' : text };
+    if (receipt.state === 'awaiting_notice') {
+      note.state = 'private to the person: its sharing notice is not recorded, so its waiting time has not started';
+      todo.push(`Note ${id} will not publish, because its sharing notice was never recorded. Get its receipt (node ${self} call --handle ${handle} router_get_entry --args-file get.json, with {"entry_id":"${id}"}), show the person the text, who can read it and the review link, then record that with router_record_sharing_notice. Delete the note instead if it should not go out.`);
+    } else if (receipt.state === 'held') note.state = 'held for review by Router; it will not publish by itself';
+    else Object.assign(note, { state: 'waiting; the person can still delete it', publishes: receipt.publish_at ? new Date(receipt.publish_at).toISOString() : 'unknown' });
+    notes.push({ ...note, review_or_delete: receipt.review_url });
+  }
+  return { notes, todo };
+}
+
 async function run() {
   if (command === 'suggest-rules') {
     const invite = (value('--invite') || '').replace(/^.*(?:[?&]channelinvite=|\/agent-invite\/)([^&#/]+).*$/, (_, t) => decodeURIComponent(t));
@@ -359,8 +384,10 @@ async function run() {
     const handle = handleArg(), { key, info } = await account(handle);
     const state = await overview(handle, key, value('--group') || info.group);
     const checks = await machineChecks(key, state.posting_rules.mode);
+    const waiting = await waitingNotes(key, handle);
+    checks.still_to_do.unshift(...waiting.todo);
     if (state.storage !== 'connected') checks.still_to_do.unshift('Storage is not connected, so notes would be kept unencrypted in Router\'s older database. Run the join command again before posting.');
-    console.log(JSON.stringify({ ...state, ...checks }, null, 1));
+    console.log(JSON.stringify({ ...state, waiting_notes: waiting.notes, ...checks }, null, 1));
     return;
   }
 
