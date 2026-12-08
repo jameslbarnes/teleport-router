@@ -34,6 +34,8 @@ try {
   const groupId = 'browser-private';
   await api('/api/channels', { secret_key: ownerKey, id: groupId, name: 'Browser test group', join_rule: 'invite' });
   const actor = { guildId: '100000000000000001', channelId: '100000000000000002', discordUserId: '100000000000000003' };
+  const botInvite = await api(`/api/channels/${groupId}/invite`, { secret_key: ownerKey, max_uses: 1 });
+  await api(`/api/channels/${groupId}/join`, { secret_key: botKey, invite_token: botInvite.token });
   await api('/api/discord/bind', { groupId, botHandle: 'browser_bot', scope: 'guild', guildId: actor.guildId }, ownerKey);
   const invite = await api(`/api/channels/${groupId}/invite`, { secret_key: ownerKey, max_uses: 1 });
   browser = await chromium.launch({ headless: true, args: ['--disable-gpu'], ...(process.env.BROWSER_CHANNEL ? { channel: process.env.BROWSER_CHANNEL } : {}) });

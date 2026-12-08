@@ -588,6 +588,9 @@ export function discordGroups(storage: Storage, published: Storage, authorStatus
           return fail(400, 'Provide a Discord server, Router bot identity, and either channel scope with a channel ID or guild scope without one.');
         const bot = await storage.getUser(body.botHandle);
         if (!bot) return fail(400, 'Register the separate private-command bot identity first.');
+        if (!member(group, bot.handle)) {
+          return fail(403, 'The private-command bot identity must join this group with an invitation before binding.');
+        }
         const prior = group.discord;
         const destination: Omit<DiscordGroupBinding, 'version'> = {guildId: body.guildId, scope: scope as 'channel' | 'guild',
           ...(scope === 'channel' ? {channelId: body.channelId as string} : {}), botHandle: bot.handle};
@@ -597,8 +600,6 @@ export function discordGroups(storage: Storage, published: Storage, authorStatus
           ...(prior && sameDestination(prior, destination) && prior.conversationChannelIds
             ? {conversationChannelIds: prior.conversationChannelIds} : {}),
           ...(prior && sameDestination(prior, destination) && prior.feed ? {feed: prior.feed} : {})};
-        // The admin explicitly grants this service identity membership, without a cross-platform invitation.
-        if (!member(group, bot.handle)) await storage.addSubscriber(group.id, bot.handle, 'member');
         await storage.updateChannel(group.id, {discord: binding});
         return {groupId: group.id, ...binding};
       });

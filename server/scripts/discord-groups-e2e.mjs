@@ -49,7 +49,7 @@ try {
   const [alice,bob,carol,privateBot,publicBot]=accounts,group='discord-'+suffix;
   const ctx={guildId:'100000000000000001',channelId:'100000000000000002'};
   await request(base,'/api/channels',{secret_key:alice.key,id:group,name:'Synthetic Discord group',join_rule:'invite',visibility:'private'});
-  for(const member of [bob,carol]){
+  for(const member of [bob,carol,privateBot]){
     const invite=await request(base,`/api/channels/${group}/invite`,{secret_key:alice.key});
     await request(base,`/api/channels/${group}/join`,{secret_key:member.key,invite_token:invite.token});
   }

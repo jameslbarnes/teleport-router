@@ -34,6 +34,7 @@ async function post(path,key,body,allowConflict=false){
 const groupUrl=new URL('/api/channels/'+encodeURIComponent(v.group),base);
 groupUrl.searchParams.set('secret_key',ownerKey);
 let existing;
+let botAlreadyMember=false;
 try {existing=await fetch(groupUrl,{redirect:'error',signal:AbortSignal.timeout(45000)});}
 catch {throw new Error('Could not verify the private group. Nothing was changed.');}
 if(existing.status===404){
@@ -45,6 +46,7 @@ if(existing.status===404){
   const group=await existing.json();
   if(group.id!==v.group||(group.joinRule||(group.visibility==='private'?'invite':'open'))!=='invite')
     throw new Error('The existing group must match the requested ID and be invite-only.');
+  botAlreadyMember=Array.isArray(group.subscribers)&&group.subscribers.some(s=>s.handle===v['bot-handle']);
 }
 let botKey;
 try{botKey=(await readFile(v['bot-key-file'],'utf8')).trim();}
@@ -52,6 +54,10 @@ catch(error){if(error.code!=='ENOENT')throw error;botKey=randomBytes(32).toStrin
 if(!/^[A-Za-z0-9_-]{32,64}$/.test(botKey)||botKey===ownerKey)throw new Error('Use a separate private service key.');
 const identity=await post('/api/identity/register',botKey,{secret_key:botKey,handle:v['bot-handle']},true);
 if(identity.result.handle!==v['bot-handle'])throw new Error('The private service handle belongs to a different identity.');
+if(!botAlreadyMember){
+  const invite=await post(`/api/channels/${encodeURIComponent(v.group)}/invite`,ownerKey,{secret_key:ownerKey,max_uses:1});
+  await post(`/api/channels/${encodeURIComponent(v.group)}/join`,botKey,{secret_key:botKey,invite_token:invite.result.token});
+}
 const binding={groupId:v.group,guildId:v.guild,scope,...(scope==='channel'?{channelId:v.channel}:{}),botHandle:v['bot-handle']};
 const bound=await post('/api/discord/bind',ownerKey,binding);
 if((bound.result.scope||'channel')!==scope||bound.result.guildId!==v.guild||bound.result.channelId!==v.channel)

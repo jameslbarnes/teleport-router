@@ -680,6 +680,75 @@ describe('MemoryStorage Channels', () => {
       await expect(storage.useInvite('for-carol', { channelId: 'private-ch', handle: 'Carol' })).resolves.toMatchObject({ id: 'private-ch' });
     });
 
+    it('should persist and enforce forHandle in FirestoreStorage personal invites', async () => {
+      const collections = new Map<string, Map<string, Record<string, any>>>();
+      const getCol = (name: string) => {
+        let col = collections.get(name);
+        if (!col) { col = new Map(); collections.set(name, col); }
+        return col;
+      };
+      const fakeDb = {
+        collection: (name: string) => ({
+          doc: (id: string) => ({
+            _col: name,
+            _id: id,
+            set: async (data: Record<string, any>) => { getCol(name).set(id, { ...data }); },
+            get: async () => {
+              const data = getCol(name).get(id);
+              return { exists: !!data, id, data: () => (data ? { ...data } : undefined) };
+            },
+          }),
+        }),
+        runTransaction: async <T>(fn: (tx: any) => Promise<T>) => fn({
+          get: async (ref: any) => {
+            const data = getCol(ref._col).get(ref._id);
+            return { exists: !!data, id: ref._id, data: () => (data ? { ...data } : undefined) };
+          },
+          update: (ref: any, patch: Record<string, any>) => {
+            const existing = getCol(ref._col).get(ref._id);
+            if (existing) getCol(ref._col).set(ref._id, { ...existing, ...patch });
+          },
+        }),
+      };
+      const fs = new FirestoreStorage(fakeDb as any);
+      getCol('channels').set('private-ch', {
+        name: 'Private',
+        visibility: 'private',
+        joinRule: 'invite',
+        createdBy: 'alice',
+        createdAt: 1,
+        skills: [],
+        subscribers: [{ handle: 'alice', role: 'admin', joinedAt: 1 }],
+      });
+
+      await fs.createInvite({
+        token: 'fs-personal',
+        channelId: 'private-ch',
+        createdBy: 'alice',
+        createdAt: Date.now(),
+        expiresAt: Date.now() + 60_000,
+        maxUses: 1,
+        uses: 0,
+        forHandle: 'Carol',
+      });
+      await fs.createInvite({
+        token: 'fs-open',
+        channelId: 'private-ch',
+        createdBy: 'alice',
+        createdAt: Date.now(),
+        expiresAt: Date.now() + 60_000,
+        maxUses: 5,
+        uses: 0,
+      });
+
+      expect((await fs.getInvite('fs-personal'))?.forHandle).toBe('carol');
+      expect((await fs.getInvite('fs-open'))?.forHandle).toBeUndefined();
+      await expect(fs.useInvite('fs-personal', { channelId: 'private-ch', handle: 'bob' })).rejects.toThrow('not valid for this account');
+      expect((await fs.getInvite('fs-personal'))?.uses).toBe(0);
+      await expect(fs.useInvite('fs-personal', { channelId: 'private-ch', handle: 'carol' })).resolves.toMatchObject({ id: 'private-ch' });
+      expect((await fs.getInvite('fs-personal'))?.uses).toBe(1);
+    });
+
     it('should return null for non-existent invite', async () => {
       const result = await storage.getInvite('nonexistent');
       expect(result).toBeNull();

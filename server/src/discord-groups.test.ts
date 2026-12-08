@@ -324,6 +324,21 @@ describe('Scoped private Discord group access',()=>{
     await f.base.updateChannel('test-group',{joinRule:'open'});
     await expect(f.link()).rejects.toMatchObject({status:403});
   });
+  it('refuses to bind or auto-add a handle that has not already joined the group',async()=>{
+    const f=await fixture();
+    const prior=(await f.base.getChannel('test-group'))!.discord;
+    await expect(f.call('alice','bind',{groupId:'test-group',...f.context,botHandle:'outsider'})).rejects.toMatchObject({status:403});
+    const after=(await f.base.getChannel('test-group'))!;
+    expect(after.subscribers.some(s=>s.handle==='outsider')).toBe(false);
+    expect(after.discord).toEqual(prior);
+    await f.base.createChannel({id:'fresh-group',name:'Fresh private',visibility:'private',joinRule:'invite',createdBy:'alice',createdAt:1,
+      skills:[],subscribers:[{handle:'alice',role:'admin',joinedAt:1}]});
+    await expect(f.call('alice','bind',{groupId:'fresh-group',...f.context,botHandle:'router_bot'})).rejects.toMatchObject({status:403});
+    expect((await f.base.getChannel('fresh-group'))!.subscribers.map(s=>s.handle)).toEqual(['alice']);
+    expect((await f.base.getChannel('fresh-group'))!.discord).toBeUndefined();
+    await f.base.addSubscriber('fresh-group','router_bot','member');
+    await expect(f.call('alice','bind',{groupId:'fresh-group',...f.context,botHandle:'router_bot'})).resolves.toMatchObject({groupId:'fresh-group',botHandle:'router_bot'});
+  });
   it('binds one-time linking to the authenticated bot, Discord user and channel',async()=>{
     const f=await fixture();
     const challenge=await f.call('alice','link/start',{groupId:'test-group',discordUserId:f.context.discordUserId});

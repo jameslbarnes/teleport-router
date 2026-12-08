@@ -954,7 +954,11 @@ export class FirestoreStorage implements Storage {
   private db: Firestore;
   private collection = 'entries';
 
-  constructor() {
+  constructor(db?: Firestore) {
+    if (db) {
+      this.db = db;
+      return;
+    }
     // Initialize Firebase if not already initialized
     if (getApps().length === 0) {
       const serviceAccountJson = process.env.FIREBASE_SERVICE_ACCOUNT;
@@ -1804,6 +1808,7 @@ export class FirestoreStorage implements Storage {
       expiresAt: invite.expiresAt || null,
       maxUses: invite.maxUses || null,
       uses: invite.uses,
+      ...(invite.forHandle ? { forHandle: invite.forHandle.toLowerCase() } : {}),
     });
     return invite;
   }
