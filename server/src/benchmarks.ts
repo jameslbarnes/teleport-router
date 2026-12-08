@@ -90,6 +90,8 @@ export interface QuestFields {
   guards?: string[];
   /** What members may spend on it, and the cap. */
   budget?: string;
+  /** Summary of prior art and existing findings checked before starting the quest (Router notes and external sources). */
+  priorArt?: string;
   status?: QuestStatus;
 }
 
@@ -318,6 +320,8 @@ export function normalizeBenchmarkNote(input: unknown): BenchmarkNote | undefine
     if (guards.length) note.guards = guards;
     const budget = line(raw.budget, 'budget', false, MAX_LONG_LINE);
     if (budget) note.budget = budget;
+    const priorArt = line(pick('prior_art', 'priorArt'), 'prior_art', false, MAX_LONG_LINE);
+    if (priorArt) note.priorArt = priorArt;
     if (raw.status !== undefined && raw.status !== null && raw.status !== '') {
       if (!QUEST_STATUSES.includes(raw.status as QuestStatus)) throw new Error('benchmark.status must be open, done or stopped.');
       note.status = raw.status as QuestStatus;
