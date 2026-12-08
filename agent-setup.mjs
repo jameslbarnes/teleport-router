@@ -10,7 +10,8 @@
 //       and saves their posting rules: with --rules-file, the rules the person approved, from that file;
 //       with --approve-rules, the ones the group suggests ("group-only" posts to this group and never
 //       publicly; "group" posts to this group and asks before anything public). Running the same
-//       command again continues where an earlier run stopped.
+//       command again continues where an earlier run stopped. It exits with status 1 when storage could
+//       not be connected (and --no-storage was not given), after printing the same summary.
 //   node agent-setup.mjs status --handle <name>
 //       What is set up: group membership, storage, posting rules, Discord. Also what this machine still lacks for
 //       Router to work as the person chose (the plugin's version, auto-update, whether Claude Code may post, an
@@ -348,6 +349,9 @@ async function run() {
       keys: { folder: dir, files: ['router-key', ...(state.storage === 'connected' ? ['storage-key', 'storage-grant.json'] : [])],
         note: 'These files are the account. Router cannot recover them. Tell the person to back this folder up somewhere private. Never print or post their contents.' },
       rules_in_words: (await api('/api/posting-rules', { key })).rules?.instructions || 'none saved', next }, null, 1));
+    // A run that leaves storage unconnected has not finished. Say so in the exit status too, so that a caller which
+    // checks only that does not go on to post notes that would be kept unencrypted. --no-storage is a choice.
+    if (!flag('--no-storage') && state.storage !== 'connected') process.exitCode = 1;
     return;
   }
 
