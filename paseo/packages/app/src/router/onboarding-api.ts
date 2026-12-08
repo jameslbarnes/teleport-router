@@ -81,7 +81,7 @@ export const routerOnboardingApi = {
   inspectInvite: (client: PluginRpcClient, invite: string) =>
     callRouterRpc<{ ok: true; preview: InvitePreviewData }>(
       client,
-      "router-messages.onboarding.inspectInvite",
+      "router-messages.onboarding.inspect-invite",
       { invite },
     ),
 
@@ -96,7 +96,7 @@ export const routerOnboardingApi = {
       joinedGroup?: { id: string; name: string; private: boolean };
       storageState: "connected" | "pending" | "skipped";
       storageNote?: string;
-    }>(client, "router-messages.onboarding.createAccountAndJoin", {
+    }>(client, "router-messages.onboarding.create-account-and-join", {
       setupStorage: true,
       ...input,
     }),
@@ -110,7 +110,7 @@ export const routerOnboardingApi = {
       handle: string;
       displayName?: string;
       joinedGroup?: { id: string; name: string; private: boolean };
-    }>(client, "router-messages.onboarding.signInExisting", input),
+    }>(client, "router-messages.onboarding.sign-in-existing", input),
 
   savePostingRules: (
     client: PluginRpcClient,
@@ -118,7 +118,7 @@ export const routerOnboardingApi = {
   ) =>
     callRouterRpc<{ ok: true; postingRules: OnboardingStatusData["postingRules"] }>(
       client,
-      "router-messages.onboarding.savePostingRules",
+      "router-messages.onboarding.save-posting-rules",
       input,
     ),
 
@@ -133,21 +133,21 @@ export const routerOnboardingApi = {
   ) =>
     callRouterRpc<{ ok: true; privacy: OnboardingStatusData["privacy"] }>(
       client,
-      "router-messages.onboarding.savePrivacy",
+      "router-messages.onboarding.save-privacy",
       input,
     ),
 
   installClaude: (client: PluginRpcClient) =>
     callRouterRpc<{ ok: true; provider: ProviderReadiness; summary: string }>(
       client,
-      "router-messages.onboarding.installProvider",
+      "router-messages.onboarding.install-provider",
       { provider: "claude" },
     ),
 
   loginClaude: (client: PluginRpcClient) =>
     callRouterRpc<{ ok: true; provider: ProviderReadiness; summary: string }>(
       client,
-      "router-messages.onboarding.loginProvider",
+      "router-messages.onboarding.login-provider",
       { provider: "claude" },
     ),
 
@@ -157,7 +157,7 @@ export const routerOnboardingApi = {
   ) =>
     callRouterRpc<{ ok: true; workspacePath: string; createdFiles: string[] }>(
       client,
-      "router-messages.onboarding.setupStarterWorkspace",
+      "router-messages.onboarding.setup-starter-workspace",
       { folderName: "Router Lab", template: "research-lab", ...input },
     ),
 

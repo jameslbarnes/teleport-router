@@ -1,6 +1,7 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { applyRouterAgentConfiguration } from "../server/agent-bridge.js";
@@ -16,6 +17,8 @@ import {
 import { extractInviteToken, RouterOnboardingService } from "../server/onboarding.js";
 import { RouterMessages } from "../server/service.js";
 import { ReadState } from "../server/read-state.js";
+import * as messageContracts from "../shared/contracts.js";
+import * as onboardingContracts from "../shared/onboarding-contracts.js";
 
 const VALID_KEY = "abcdefghijklmnopqrstuvwxyzABCDEF0123456789";
 
@@ -351,6 +354,35 @@ describe("desktop notifications for Needs you", () => {
       expect(sent.some((n) => n.key === "router-needs-new-2" && n.body.includes("Quick question"))).toBe(true);
     } finally {
       service.close();
+    }
+  });
+});
+
+describe("plugin RPC contract names", () => {
+  const PASEO_RPC_NAME = /^[a-z][a-z0-9._-]*$/;
+
+  it("uses valid Paseo RPC names and matches every method called by onboarding-api.ts", async () => {
+    const definedNames = new Set<string>();
+    for (const mod of [messageContracts, onboardingContracts]) {
+      for (const value of Object.values(mod)) {
+        if (value && typeof value === "object" && "name" in value && "input" in value && "output" in value) {
+          const name = String((value as { name: unknown }).name);
+          expect(name).toMatch(PASEO_RPC_NAME);
+          definedNames.add(name);
+        }
+      }
+    }
+    expect(definedNames.size).toBeGreaterThanOrEqual(20);
+
+    const apiPath = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../../../packages/app/src/router/onboarding-api.ts",
+    );
+    const apiSource = await readFile(apiPath, "utf8");
+    const invoked = [...apiSource.matchAll(/"(router-messages\.[^"]+)"/g)].map((m) => m[1]);
+    expect(invoked.length).toBeGreaterThanOrEqual(10);
+    for (const method of invoked) {
+      expect(definedNames.has(method), `onboarding-api.ts calls undefined RPC ${method}`).toBe(true);
     }
   });
 });
