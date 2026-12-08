@@ -469,7 +469,12 @@ jobs:
 
       - name: Cleanup
         if: always()
-        run: rm -f docker-compose.deploy.yml /tmp/router-kms-recovery.yml /tmp/phala.env
+        # docker-compose.deploy.yml is a tracked file that "Generate compose
+        # file" overwrites. Put the committed copy back rather than deleting it,
+        # so the tree is clean if the evidence commit below has to rebase.
+        run: |
+          rm -f /tmp/router-kms-recovery.yml /tmp/phala.env
+          git checkout -- docker-compose.deploy.yml || echo "::warning::Could not restore docker-compose.deploy.yml"
 
       - name: Verify Phala deployment
         id: phala_verify
@@ -553,13 +558,14 @@ jobs:
           # then rejected. Rebase onto it and push again. Deploys run one at a
           # time, so where an earlier deploy changed the same day's files, this
           # deploy is the newer one and its files win (in a rebase, -X theirs
-          # keeps the commit being replayed).
+          # keeps the commit being replayed). --autostash sets aside any file an
+          # earlier step left changed, which would otherwise stop the rebase.
           for attempt in 1 2 3; do
             if git push; then
               exit 0
             fi
             echo "Push rejected; rebasing onto the latest ${GITHUB_REF_NAME} (attempt ${attempt}/3)"
-            git pull --rebase -X theirs origin "${GITHUB_REF_NAME}"
+            git pull --rebase --autostash -X theirs origin "${GITHUB_REF_NAME}"
           done
           echo "Could not push the evidence commit after 3 attempts"
           exit 1
