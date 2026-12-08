@@ -44,6 +44,17 @@ export const providerReadinessSchema = z.object({
 });
 export type ProviderReadiness = z.infer<typeof providerReadinessSchema>;
 
+export const researcherProfileSchema = z.object({
+  openalexId: z.string().min(1).max(120),
+  displayName: z.string().min(1).max(120),
+  affiliation: z.string().max(240).optional(),
+  orcid: z.string().max(120).optional(),
+  worksCount: z.number().int().nonnegative().optional(),
+  citedByCount: z.number().int().nonnegative().optional(),
+  hint: z.string().max(240).optional(),
+});
+export type ResearcherProfile = z.infer<typeof researcherProfileSchema>;
+
 export const onboardingStatus = defineRpc({
   name: "router-messages.onboarding.status",
   input: z.object({}).strict(),
@@ -59,6 +70,7 @@ export const onboardingStatus = defineRpc({
       onboardingCompleted: z.boolean(),
       starterWorkspacePath: z.string().optional(),
       starterTemplate: z.enum(["research-lab", "general"]).optional(),
+      researcher: researcherProfileSchema.optional(),
       postingRules: postingRulesSummarySchema,
       privacy: privacySettingsSchema,
       providers: z.array(providerReadinessSchema),
@@ -223,6 +235,39 @@ export const createGroupInviteRpc = defineRpc({
       appLink: z.string(),
       token: z.string(),
       message: z.string(),
+    }),
+    failureSchema,
+  ]),
+});
+
+export const searchResearchersRpc = defineRpc({
+  name: "router-messages.onboarding.search-researchers",
+  input: z
+    .object({
+      query: z.string().min(2).max(200),
+      mode: z.enum(["author", "work"]).default("author"),
+    })
+    .strict(),
+  output: z.discriminatedUnion("ok", [
+    z.object({
+      ok,
+      candidates: z.array(researcherProfileSchema),
+    }),
+    failureSchema,
+  ]),
+});
+
+export const saveResearcherProfileRpc = defineRpc({
+  name: "router-messages.onboarding.save-researcher-profile",
+  input: z
+    .object({
+      researcher: researcherProfileSchema.nullable(),
+    })
+    .strict(),
+  output: z.discriminatedUnion("ok", [
+    z.object({
+      ok,
+      researcher: researcherProfileSchema.nullable(),
     }),
     failureSchema,
   ]),

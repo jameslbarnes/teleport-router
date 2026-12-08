@@ -13,6 +13,16 @@ export interface ProviderReadiness {
   canBrowserLogin: boolean;
 }
 
+export interface ResearcherProfile {
+  openalexId: string;
+  displayName: string;
+  affiliation?: string;
+  orcid?: string;
+  worksCount?: number;
+  citedByCount?: number;
+  hint?: string;
+}
+
 export interface OnboardingStatusData {
   ok: true;
   hasKey: boolean;
@@ -24,6 +34,7 @@ export interface OnboardingStatusData {
   onboardingCompleted: boolean;
   starterWorkspacePath?: string;
   starterTemplate?: "research-lab" | "general";
+  researcher?: ResearcherProfile;
   postingRules: {
     saved: boolean;
     mode?: "automatic" | "review" | "manual";
@@ -159,6 +170,26 @@ export const routerOnboardingApi = {
       client,
       "router-messages.onboarding.setup-starter-workspace",
       { folderName: "Router Lab", template: "research-lab", ...input },
+    ),
+
+  searchResearchers: (
+    client: PluginRpcClient,
+    input: { query: string; mode?: "author" | "work" },
+  ) =>
+    callRouterRpc<{ ok: true; candidates: ResearcherProfile[] }>(
+      client,
+      "router-messages.onboarding.search-researchers",
+      input,
+    ),
+
+  saveResearcherProfile: (
+    client: PluginRpcClient,
+    researcher: ResearcherProfile | null,
+  ) =>
+    callRouterRpc<{ ok: true; researcher: ResearcherProfile | null }>(
+      client,
+      "router-messages.onboarding.save-researcher-profile",
+      { researcher },
     ),
 
   complete: (client: PluginRpcClient) =>
