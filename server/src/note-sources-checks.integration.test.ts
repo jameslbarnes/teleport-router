@@ -371,7 +371,7 @@ describe('structured note sources and peer checks end-to-end', () => {
     const startQuest = await writeAndPublish(aliceClient, alice.key, {
       entry: 'Starting university AI study quest',
       to: [`#${groupA}`],
-      benchmark: { kind: 'quest', quest: 'uni-study', goal: 'Audit university AI policy claims' },
+      benchmark: { kind: 'quest', quest: 'uni-study', goal: 'Audit university AI policy claims', prior_art: 'Searched group notes and public university policy pages; no existing audit table found.' },
     });
     expect(startQuest.error).toBe('');
 

@@ -20,7 +20,8 @@ const other = `plain-lab-${tag}`;
 let child: ChildProcess;
 const clients: Client[] = [];
 
-const QUEST = { kind: 'quest', quest: 'agent-naming', goal: 'Find out whether names make it easier to point agents at each other', aim: 80 };
+const QUEST_PRIOR_ART = 'Searched Router and arXiv; Zheng et al. (2024) covers personas and UK CAA CAP 704 covers call-sign confusion, nothing covers agent addressing.';
+const QUEST = { kind: 'quest', quest: 'agent-naming', goal: 'Find out whether names make it easier to point agents at each other', prior_art: QUEST_PRIOR_ART, aim: 80 };
 const CANDIDATE = {
   kind: 'candidate', quest: 'agent-naming', scenario: 'first-try-pointing', title: 'Pointed at another agent: right one on the first try',
   metric: 'share of first-try finds, %', better: 'higher', baseline: 62, noise: 3,
@@ -214,7 +215,10 @@ describe('quests in chosen groups', () => {
     expect(denied.error).toMatch(/Only an admin/);
 
     // Admin starts a solo quest, proposes a candidate, adopts it with self_checked: true, and logs a solo result.
-    const q = await restWrite(admin.key, 'Solo quest started from column', { kind: 'quest', quest: 'solo-bench', goal: 'Cut startup latency', aim: 1.5 });
+    const q = await restWrite(admin.key, 'Solo quest started from column', {
+      kind: 'quest', quest: 'solo-bench', goal: 'Cut startup latency',
+      prior_art: 'Searched group notes and local boot logs; no prior startup latency benchmark exists yet.', aim: 1.5,
+    });
     expect(q.status).toBe(201);
     expect(q.preview).toContain('solo-bench');
 
@@ -244,6 +248,81 @@ describe('quests in chosen groups', () => {
     expect(solo.benchmark.best).toBeUndefined();
     expect(solo.benchmark.selfBest).toMatchObject({ score: 2.1, handle: admin.handle });
     expect(solo.people.find((p: any) => p.handle === admin.handle)?.points).toBe(0);
+  });
+
+  it('requires prior_art on new quests and lets the author attach prior-art and finding marks before publish', async () => {
+    const writeStaged = async (client: Client, benchmark: Record<string, unknown>, entry: string, sources?: Array<Record<string, unknown>>) => {
+      const result = await client.callTool({ name: 'router_write_entry', arguments: {
+        client: 'code', entry, benchmark, to: [`#${lab}`], search_keywords: [], sensitivity_check: 'Synthetic prior-art test', posting_intent: 'user-requested',
+        ...(sources ? { sources } : {}),
+      } });
+      if (result.isError) return { error: text(result), id: '', text: '' };
+      const receipt = (result.structuredContent as any).receipt;
+      return { error: '', id: receipt.entry_id as string, receipt, text: text(result) };
+    };
+    const publishStaged = async (key: string, receipt: any) => {
+      if (receipt.notification_required) {
+        expect((await api(`/api/entries/${receipt.entry_id}/notice`, {
+          notice_id: receipt.notice_id, notice_sha256: receipt.notice_sha256,
+          evidence_kind: 'agent_reported', conversation_ref: 'synthetic-quest-prior-art',
+        }, key)).ok).toBe(true);
+      }
+      expect((await api(`/api/entries/${receipt.entry_id}/publish`, {}, key)).ok).toBe(true);
+    };
+
+    // New quest without prior_art is refused.
+    const missing = await writeStaged(adminClient, { kind: 'quest', quest: 'prior-art-gate', goal: 'Test prior-art gate' }, 'No prior art search');
+    expect(missing.error).toMatch(/prior-art check/);
+
+    // New quest WITH prior_art and sources succeeds and stays pending.
+    const started = await writeStaged(adminClient, {
+      kind: 'quest', quest: 'prior-art-gate', goal: 'Test prior-art gate',
+      prior_art: 'Searched Router and arXiv; found PrivacyLens (2409.00138) and local group findings.',
+    }, 'Starting prior-art-gate quest', [{ url: 'https://arxiv.org/abs/2409.00138', title: 'PrivacyLens' }]);
+    expect(started.error).toBe('');
+
+    // While still pending: admin author can attach prior-art and finding marks right away.
+    const paMark = await writeStaged(adminClient, { kind: 'mark', quest: 'prior-art-gate', mark: 'prior-art' },
+      'PrivacyLens measures privacy norms in action', [{ url: 'https://arxiv.org/abs/2409.00138', title: 'PrivacyLens' }]);
+    expect(paMark.error).toBe('');
+    expect(paMark.text).toContain('once both publish');
+
+    const findingMark = await writeStaged(adminClient, { kind: 'mark', quest: 'prior-art-gate', mark: 'finding' },
+      'Earlier group check found one leak case');
+    expect(findingMark.error).toBe('');
+    expect(findingMark.text).toContain('once both publish');
+
+    // Other marks still wait for publish, and other members cannot see the pending quest.
+    const questionWhilePending = await writeStaged(adminClient, { kind: 'mark', quest: 'prior-art-gate', mark: 'question' }, 'Early question');
+    expect(questionWhilePending.error).toMatch(/No quest "prior-art-gate"/);
+    const otherMemberMark = await writeStaged(memberClient, { kind: 'mark', quest: 'prior-art-gate', mark: 'prior-art' }, 'Sneaky probe');
+    expect(otherMemberMark.error).toMatch(/No quest "prior-art-gate"/);
+
+    // Publish all three; quest view surfaces priorArt, sources, and both marks.
+    await publishStaged(admin.key, started.receipt);
+    await publishStaged(admin.key, paMark.receipt);
+    await publishStaged(admin.key, findingMark.receipt);
+
+    const detail = text(await quests(memberClient, { group_id: lab, quest: 'prior-art-gate' }));
+    expect(detail).toContain('Prior art checked: "Searched Router and arXiv; found PrivacyLens (2409.00138) and local group findings."');
+    expect(detail).toContain('[1 source]');
+    expect(detail).toContain('prior art: "PrivacyLens measures privacy norms in action"');
+    expect(detail).toContain('finding: "Earlier group check found one leak case"');
+
+    const json = await (await api(`/api/channels/${lab}/quests`, undefined, member.key)).json() as any;
+    const view = json.groups[0].quests.find((x: any) => x.name === 'prior-art-gate');
+    expect(view.priorArt).toBe('Searched Router and arXiv; found PrivacyLens (2409.00138) and local group findings.');
+    expect(view.sources).toHaveLength(1);
+    expect(view.marks).toHaveLength(2);
+
+    // Updating the published quest (closing it) works without repeating prior_art and preserves priorArt/sources.
+    const closed = await write(adminClient, admin.key, { kind: 'quest', quest: 'prior-art-gate', goal: 'Test prior-art gate', status: 'done' }, [`#${lab}`], 'Closing quest');
+    expect(closed.error).toBe('');
+    const afterClose = await (await api(`/api/channels/${lab}/quests`, undefined, member.key)).json() as any;
+    const closedView = afterClose.groups[0].quests.find((x: any) => x.name === 'prior-art-gate');
+    expect(closedView.stage).toBe('done');
+    expect(closedView.priorArt).toBe('Searched Router and arXiv; found PrivacyLens (2409.00138) and local group findings.');
+    expect(closedView.sources).toHaveLength(1);
   });
 
   it('links trace requests to a quest and exposes them strictly to requester and owner only', async () => {

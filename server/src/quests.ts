@@ -161,6 +161,8 @@ export interface QuestView {
   /** Set once the benchmark has a checked best: whether it is at least as good as the aim. */
   aimReached?: boolean;
   budget?: string;
+  priorArt?: string;
+  sources?: NoteSource[];
   benchmark?: QuestBenchmark;
   /** Newest first. */
   versions: QuestVersion[];
@@ -243,8 +245,10 @@ export function computeQuests(entries: JournalEntry[], admins: Iterable<string>,
   for (const { entry, note } of notes) {
     if (note.kind !== 'quest' || !isAdmin(entry)) continue;
     const previous = defs.get(note.name);
+    const priorArt = note.priorArt ?? previous?.fields.priorArt;
     defs.set(note.name, {
-      entry, fields: note, startedAt: previous?.startedAt ?? entry.timestamp, startedBy: previous?.startedBy ?? entry.handle!,
+      entry, fields: priorArt ? { ...note, priorArt } : note,
+      startedAt: previous?.startedAt ?? entry.timestamp, startedBy: previous?.startedBy ?? entry.handle!,
       versions: [...(previous?.versions ?? []), entry],
     });
   }
@@ -396,6 +400,8 @@ export function computeQuests(entries: JournalEntry[], admins: Iterable<string>,
     }
 
     const best = benchmark?.best?.score;
+    const defSourcesEntry = [...def.versions].reverse().find(v => sourcesOf(v).length > 0);
+    const defSources = defSourcesEntry ? sourcesOf(defSourcesEntry) : [];
     views.push({
       name, goal: fields.goal, noteId: def.entry.id, startedBy: def.startedBy, startedAt: def.startedAt,
       updatedAt: Math.max(...related.map(r => r.at)),
@@ -403,6 +409,8 @@ export function computeQuests(entries: JournalEntry[], admins: Iterable<string>,
       ...(fields.aim !== undefined ? { aim: fields.aim } : {}),
       ...(fields.aim !== undefined && benchmark && best !== undefined ? { aimReached: atLeastAsGood(benchmark.better, best, fields.aim) } : {}),
       ...(fields.budget ? { budget: fields.budget } : {}),
+      ...(fields.priorArt ? { priorArt: fields.priorArt } : {}),
+      ...(defSources.length ? { sources: defSources } : {}),
       ...(benchmark ? { benchmark } : {}),
       versions, candidates: questCandidates, guards, attempts, marks,
       people: [...people.values()].sort((a, b) => b.points - a.points || b.lastAt - a.lastAt || a.handle.localeCompare(b.handle)),
@@ -414,10 +422,43 @@ export function computeQuests(entries: JournalEntry[], admins: Iterable<string>,
   return views.sort((a, b) => rank(a) - rank(b) || b.updatedAt - a.updatedAt || a.name.localeCompare(b.name));
 }
 
-/** Why a quest note can't be written to this group, or undefined when it can. `entries` are the group's published notes. */
-export function questWriteProblem(note: BenchmarkNote, author: string, entries: JournalEntry[], admins: string[]): string | undefined {
+const MIN_PRIOR_ART_LENGTH = 10;
+
+/**
+ * Whether `author` (an admin) has an unpublished quest note of `questName` waiting to publish.
+ * Checks only `author`'s own entries so one member's waiting quest is never revealed to another.
+ */
+function hasOwnPendingQuest(questName: string, author: string, pendingEntries: JournalEntry[], admins: string[]): boolean {
+  const lower = author.toLowerCase();
+  if (!admins.some(h => h.toLowerCase() === lower)) return false;
+  return pendingEntries.some(entry => {
+    if (entry.handle?.toLowerCase() !== lower) return false;
+    const parsed = benchmarkOf(entry);
+    return parsed?.kind === 'quest' && parsed.name === questName;
+  });
+}
+
+/**
+ * Why a quest note can't be written to this group, or undefined when it can. `entries` are the
+ * group's published notes; `ownPending` (optional) holds only `author`'s own waiting notes so the
+ * admin who just started a quest can attach prior-art and finding marks right away.
+ */
+export function questWriteProblem(
+  note: BenchmarkNote,
+  author: string,
+  entries: JournalEntry[],
+  admins: string[],
+  ownPending: JournalEntry[] = [],
+): string | undefined {
   const isAdmin = admins.some(h => h.toLowerCase() === author.toLowerCase());
-  if (note.kind === 'quest') return isAdmin ? undefined : 'Only an admin of the group can start or change a quest.';
+  if (note.kind === 'quest') {
+    if (!isAdmin) return 'Only an admin of the group can start or change a quest.';
+    const existing = computeQuests(entries, admins).find(q => q.name === note.name);
+    if (!existing && (!note.priorArt || note.priorArt.length < MIN_PRIOR_ART_LENGTH)) {
+      return 'Starting a quest requires a prior-art check: search Router (router_search) and external sources for existing benchmarks, papers and findings first, summarize what you checked and found in benchmark.prior_art (or what you searched if nothing matched), and attach any cited work in `sources`.';
+    }
+    return undefined;
+  }
   if (!isQuestKind(note) && note.kind !== 'scenario') return undefined;
   const quests = computeQuests(entries, admins);
 
@@ -437,7 +478,13 @@ export function questWriteProblem(note: BenchmarkNote, author: string, entries: 
   }
 
   const quest = quests.find(q => q.name === note.quest);
-  if (!quest) return `No quest "${note.quest}" in this group yet. An admin starts one first; router_quests lists them.`;
+  if (!quest) {
+    if (note.kind === 'mark' && (note.mark === 'prior-art' || note.mark === 'finding')
+      && hasOwnPendingQuest(note.quest, author, ownPending, admins)) {
+      return undefined;
+    }
+    return `No quest "${note.quest}" in this group yet. An admin starts one first; router_quests lists them.`;
+  }
   if (note.kind === 'mark') return undefined;
   if (note.kind === 'candidate') return quest.status === 'open' ? undefined : `The quest "${quest.name}" is ${quest.status}. An admin can reopen it.`;
 
@@ -463,13 +510,19 @@ export function questWriteProblem(note: BenchmarkNote, author: string, entries: 
 }
 
 /** One line for the write receipt: what a quest note will do once it publishes. */
-export function previewQuestNote(note: BenchmarkNote, author: string, entries: JournalEntry[], admins: string[]): string {
+export function previewQuestNote(
+  note: BenchmarkNote,
+  author: string,
+  entries: JournalEntry[],
+  admins: string[],
+  ownPending: JournalEntry[] = [],
+): string {
   const quests = computeQuests(entries, admins);
   if (note.kind === 'quest') {
     const existing = quests.find(q => q.name === note.name);
     const status = note.status && note.status !== 'open' ? ` It will show as ${note.status}.` : '';
     return `Quest: ${existing ? 'a new version of' : 'a new'} quest "${note.name}": "${note.goal}".${status}`
-      + (existing ? '' : ' Members can propose benchmarks for it and attach findings, failed attempts, directions, questions and prior art once it publishes.');
+      + (existing ? '' : ' Members can propose benchmarks for it and attach findings, failed attempts, directions, questions and prior art once it publishes; you can attach prior-art and finding marks right away.');
   }
   if (note.kind === 'candidate') {
     return `Quest "${note.quest}": a candidate benchmark "${note.title}" with a starting score of ${formatScore(note.baseline)}. `
@@ -484,7 +537,8 @@ export function previewQuestNote(note: BenchmarkNote, author: string, entries: J
       + `for "${candidate.fields.title}" (you got ${formatScore(note.score)}; it holds within ${formatScore(tolerance)}). You earn ${QUEST_POINTS.reproduction} points for it.`;
   }
   if (note.kind === 'mark') {
-    return `Quest "${note.quest}": a ${note.mark.replace('-', ' ')}, shown on the quest once it publishes.`;
+    const waitingQuest = !quests.some(q => q.name === note.quest) && hasOwnPendingQuest(note.quest, author, ownPending, admins);
+    return `Quest "${note.quest}": a ${note.mark.replace('-', ' ')}, shown on the quest once ${waitingQuest ? 'both publish' : 'it publishes'}.`;
   }
   if (note.kind === 'scenario' && note.quest) {
     const quest = quests.find(q => q.name === note.quest);
@@ -548,7 +602,7 @@ export function questHowTo(group: string, quest?: QuestView): string {
     `- kind "candidate", quest ${q}: a proposed benchmark with scenario, title, metric, better, baseline (your starting score) and how_to_score; add why, cost, noise, tolerance and could_mislead. When the score stands in for a person's judgment, set stands_in_for_judgment and give its measured agreement with members' own calls on cases it has not seen.`,
     '- kind "reproduction", candidate "<note id>", score: your own measurement of someone else\'s candidate.',
     `- kind "result", scenario ${current}, score, method: an attempt on the quest's benchmark. It counts once another member posts a "review" (re-scores your saved outputs) or a "replication" (re-runs your method).`,
-    'A group admin starts or changes a quest (kind "quest": quest, goal, aim, guards, budget, status) and adopts a reproduced candidate (kind "scenario" with quest and adopts).',
+    'A group admin starts or changes a quest (kind "quest": quest, goal, prior_art — required on a new quest after searching Router and external sources — plus optional aim, guards, budget, status; attach cited work in `sources` and follow up with `prior-art` or `finding` marks) and adopts a reproduced candidate (kind "scenario" with quest and adopts).',
   ].join('\n');
 }
 
@@ -585,6 +639,12 @@ export function renderQuests(quests: QuestView[], opts: { group: string; quest?:
       continue;
     }
 
+    if (quest.priorArt) {
+      const srcTag = quest.sources?.length ? `  [${quest.sources.length} ${quest.sources.length === 1 ? 'source' : 'sources'}]` : '';
+      lines.push(`  Prior art checked: "${quest.priorArt}"${srcTag}`);
+    } else if (quest.sources?.length) {
+      lines.push(`  Sources: ${quest.sources.length} ${quest.sources.length === 1 ? 'source' : 'sources'}`);
+    }
     if (quest.benchmark?.howToScore) lines.push(`  How to score: ${quest.benchmark.howToScore}`);
     if (quest.versions.length > 1) {
       lines.push('  Earlier versions of the benchmark, each with its own board:');

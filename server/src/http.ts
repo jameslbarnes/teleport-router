@@ -388,6 +388,7 @@ export const SYSTEM_SKILLS: Skill[] = [
             kind: { type: 'string', enum: ['scenario', 'result', 'review', 'replication', 'quest', 'candidate', 'reproduction', 'mark'] },
             quest: { type: 'string', description: 'For a quest: its stable name, lowercase with hyphens, e.g. "agent-naming". For a candidate or mark: which quest. For a scenario that adopts a candidate: the quest it becomes the benchmark of.' },
             goal: { type: 'string', description: 'For a quest: the goal in words, one line.' },
+            prior_art: { type: 'string', description: 'Required when starting a new quest: one line summarizing what you searched (Router notes and external sources) and what prior art or findings turned up (or what you checked if nothing matched). Attach cited work in `sources`.' },
             aim: { type: 'number', description: 'For a quest: the score it is trying to reach, in its benchmark’s units.' },
             guards: { type: 'array', items: { type: 'string' }, description: 'For a quest: names of scenarios whose numbers must not get worse.' },
             budget: { type: 'string', description: 'For a quest: what members may spend on it, and the cap, one line.' },
@@ -676,6 +677,7 @@ export const SYSTEM_SKILLS: Skill[] = [
     name: 'router_quests',
     description: 'Quests in the person’s private groups: goals a group works toward, each with a benchmark once it has one, worked out from the group’s notes each time. '
       + 'A quest is searching until a group admin adopts a candidate benchmark whose starting score someone other than its proposer has reproduced; then it climbs, and an attempt counts once another member re-scores or re-runs it. '
+      + 'Before starting a new quest, search Router and external sources for prior art and findings, summarize what you checked in benchmark.prior_art, attach cited work in `sources`, and follow up with `prior-art` or `finding` marks. '
       + 'Look before working on a quest, to see its goal, its benchmark, the attempts that failed and what is still open, and show the person what it returns. '
       + 'Reading one quest also says how to take part.',
     instructions: '',
@@ -3457,7 +3459,7 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
 
       // Benchmark notes, maps and notes placed on a map go to one private group, where boards and maps
       // are worked out from members' notes.
-      let benchmarkGroup: { admins: string[]; entries: JournalEntry[] } | undefined;
+      let benchmarkGroup: { admins: string[]; entries: JournalEntry[]; ownPending: JournalEntry[] } | undefined;
       if (benchmarkNote || territoryNote || placeRef) {
         const fail = (text: string) => ({ content: [{ type: 'text' as const, text }], isError: true });
         const what = territoryNote ? 'A map' : benchmarkNote ? 'A benchmark note' : 'A note placed on a map';
@@ -3475,12 +3477,14 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
         const admins = group.subscribers.filter(s => s.role === 'admin').map(s => s.handle);
         if (territoryNote && !admins.includes(currentHandle)) return fail('Only an admin of the group can post its map.');
         // In a quest group, check against the whole history, as router_quests reads it.
-        const entries = (await storage.getChannelEntries(groupId, questsOnIn(groupId) ? QUEST_HISTORY_LIMIT : 500)).filter(e => !storage.isPending(e.id));
+        const allEntries = await storage.getChannelEntries(groupId, questsOnIn(groupId) ? QUEST_HISTORY_LIMIT : 500);
+        const entries = allEntries.filter(e => !storage.isPending(e.id));
+        const ownPending = allEntries.filter(e => storage.isPending(e.id) && e.handle?.toLowerCase() === currentHandle.toLowerCase());
         const problem = (benchmarkNote && benchmarkWriteProblem(benchmarkNote, currentHandle, entries, admins))
-          || (benchmarkNote && questWriteProblem(benchmarkNote, currentHandle, entries, admins))
+          || (benchmarkNote && questWriteProblem(benchmarkNote, currentHandle, entries, admins, ownPending))
           || (placeRef && placeWriteProblem(placeRef, entries, admins));
         if (problem) return fail(problem);
-        benchmarkGroup = { admins, entries };
+        benchmarkGroup = { admins, entries, ownPending };
       }
 
       // Determine aiOnly: explicit ai_only > legacy human_visible > legacy visibility > user default
@@ -3640,7 +3644,7 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
       if (benchmarkNote && benchmarkGroup && currentHandle) {
         benchmarkLine = [
           isQuestKind(benchmarkNote) ? '' : previewBenchmarkNote(benchmarkNote, currentHandle, benchmarkGroup.entries, benchmarkGroup.admins),
-          touchesQuest(benchmarkNote) ? previewQuestNote(benchmarkNote, currentHandle, benchmarkGroup.entries, benchmarkGroup.admins) : '',
+          touchesQuest(benchmarkNote) ? previewQuestNote(benchmarkNote, currentHandle, benchmarkGroup.entries, benchmarkGroup.admins, benchmarkGroup.ownPending) : '',
         ].filter(Boolean).join(' ');
         if (benchmarkLine) responseText += `\n\n${benchmarkLine}`;
         else benchmarkLine = undefined;
@@ -7698,7 +7702,7 @@ const server = createServer(async (req, res) => {
         }
       }
 
-      let benchmarkGroup: { admins: string[]; entries: JournalEntry[] } | undefined;
+      let benchmarkGroup: { admins: string[]; entries: JournalEntry[]; ownPending: JournalEntry[] } | undefined;
       if (benchmarkNote) {
         const refuse = (status: number, error: string) => { res.writeHead(status); res.end(JSON.stringify({ error })); };
         if (!handle) { refuse(400, `A benchmark note is shared under a handle. Choose one at ${BASE_URL}/join.`); return; }
@@ -7714,11 +7718,13 @@ const server = createServer(async (req, res) => {
           if (!benchmarksOn()) { refuse(403, switchedOffFieldMessage('Benchmarks', 'benchmark')); return; }
         }
         const admins = group.subscribers.filter(s => s.role === 'admin').map(s => s.handle);
-        const entries = (await storage.getChannelEntries(groupId, questsOnIn(groupId) ? QUEST_HISTORY_LIMIT : 500)).filter(e => !storage.isPending(e.id));
+        const allEntries = await storage.getChannelEntries(groupId, questsOnIn(groupId) ? QUEST_HISTORY_LIMIT : 500);
+        const entries = allEntries.filter(e => !storage.isPending(e.id));
+        const ownPending = allEntries.filter(e => storage.isPending(e.id) && e.handle?.toLowerCase() === handle.toLowerCase());
         const problem = benchmarkWriteProblem(benchmarkNote, handle, entries, admins)
-          || questWriteProblem(benchmarkNote, handle, entries, admins);
+          || questWriteProblem(benchmarkNote, handle, entries, admins, ownPending);
         if (problem) { refuse(400, problem); return; }
-        benchmarkGroup = { admins, entries };
+        benchmarkGroup = { admins, entries, ownPending };
       }
 
       // Auto-detect reflections by content length (500+ chars = essay/reflection)
@@ -7769,7 +7775,7 @@ const server = createServer(async (req, res) => {
       const benchmarkPreview = benchmarkNote && benchmarkGroup && handle
         ? [
           isQuestKind(benchmarkNote) ? '' : previewBenchmarkNote(benchmarkNote, handle, benchmarkGroup.entries, benchmarkGroup.admins),
-          touchesQuest(benchmarkNote) ? previewQuestNote(benchmarkNote, handle, benchmarkGroup.entries, benchmarkGroup.admins) : '',
+          touchesQuest(benchmarkNote) ? previewQuestNote(benchmarkNote, handle, benchmarkGroup.entries, benchmarkGroup.admins, benchmarkGroup.ownPending) : '',
         ].filter(Boolean).join(' ') || undefined
         : undefined;
 
