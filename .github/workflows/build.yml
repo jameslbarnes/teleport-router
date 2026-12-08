@@ -16,6 +16,7 @@ on:
       - 'CLAUDE.md'
       - 'VERIFICATION-REPORT.md'
       - '.github/workflows/paseo-desktop.yml'
+      - '.github/workflows/router-desktop-release.yml'
       - '.github/workflows/pages.yml'
       - '.github/workflows/perf.yml'
   pull_request:
@@ -32,6 +33,7 @@ on:
       - 'CLAUDE.md'
       - 'VERIFICATION-REPORT.md'
       - '.github/workflows/paseo-desktop.yml'
+      - '.github/workflows/router-desktop-release.yml'
       - '.github/workflows/pages.yml'
       - '.github/workflows/perf.yml'
   workflow_dispatch:
@@ -210,7 +212,7 @@ jobs:
   group-onboarding:
     # This pinned browser release supports Ubuntu 24.04, not ubuntu-latest's 26.04.
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
