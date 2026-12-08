@@ -1,7 +1,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { skillNotesOn, benchmarksOn, researchMapsOn, switchedOffTool, writeSchemaFor } from './feature-switches.js';
+import { skillNotesOn, benchmarksOn, researchMapsOn, questsOnAnywhere, questsOnIn, switchedOffTool, writeSchemaFor } from './feature-switches.js';
 
-const VARS = ['ROUTER_SKILL_NOTES', 'ROUTER_BENCHMARKS', 'ROUTER_RESEARCH_MAPS'] as const;
+const VARS = ['ROUTER_SKILL_NOTES', 'ROUTER_BENCHMARKS', 'ROUTER_RESEARCH_MAPS', 'ROUTER_QUEST_GROUPS'] as const;
 const saved = Object.fromEntries(VARS.map(v => [v, process.env[v]]));
 const set = (values: Partial<Record<typeof VARS[number], string | undefined>>) => {
   for (const v of VARS) { if (values[v] === undefined) delete process.env[v]; else process.env[v] = values[v]; }
@@ -47,5 +47,22 @@ describe('feature switches', () => {
     expect(Object.keys(writeSchemaFor(schema).properties)).not.toContain('skill');
     set({ ROUTER_SKILL_NOTES: '1', ROUTER_BENCHMARKS: '1', ROUTER_RESEARCH_MAPS: '1' });
     expect(writeSchemaFor(schema)).toBe(schema);
+  });
+
+  it('supports wildcard "*" and "all" in ROUTER_QUEST_GROUPS for every private group', () => {
+    set({});
+    expect(questsOnAnywhere()).toBe(false);
+    expect(questsOnIn('any-group')).toBe(false);
+    set({ ROUTER_QUEST_GROUPS: 'lab-a, #Lab-B' });
+    expect(questsOnAnywhere()).toBe(true);
+    expect(questsOnIn('lab-a')).toBe(true);
+    expect(questsOnIn('lab-b')).toBe(true);
+    expect(questsOnIn('other-group')).toBe(false);
+    for (const wild of ['*', 'all', ' * ']) {
+      set({ ROUTER_QUEST_GROUPS: wild });
+      expect(questsOnAnywhere()).toBe(true);
+      expect(questsOnIn('any-group')).toBe(true);
+      expect(questsOnIn('#another-group')).toBe(true);
+    }
   });
 });
