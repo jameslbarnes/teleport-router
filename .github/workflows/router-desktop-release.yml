@@ -26,8 +26,51 @@ env:
   LEFTHOOK: '0'
 
 jobs:
+  build-renderer:
+    # The Expo web export needs more memory than the macOS runners have,
+    # so build the Electron renderer once on Linux and share it.
+    name: Build Router desktop renderer
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: paseo
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: paseo/package-lock.json
+
+      - name: Install Paseo workspace dependencies
+        run: node scripts/npm-retry.mjs ci
+
+      - name: Build app dependencies
+        run: npm run build:app-deps:clean
+
+      - name: Export Electron web renderer
+        working-directory: paseo/packages/app
+        env:
+          PASEO_WEB_PLATFORM: electron
+        run: npx expo export --platform web
+
+      - name: Precompress renderer assets
+        run: node scripts/precompress-assets.mjs packages/app/dist
+
+      - name: Upload renderer
+        uses: actions/upload-artifact@v4
+        with:
+          name: router-desktop-renderer-dist
+          path: paseo/packages/app/dist
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
   build-macos:
     name: Build Router macOS (${{ matrix.arch }})
+    needs: [build-renderer]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     strategy:
@@ -53,11 +96,11 @@ jobs:
       - name: Install Paseo workspace dependencies
         run: node scripts/npm-retry.mjs ci
 
-      - name: Build Router desktop renderer
-        run: |
-          npm run build:app-deps:clean
-          (cd packages/app && PASEO_WEB_PLATFORM=electron npx expo export --platform web)
-          node scripts/precompress-assets.mjs packages/app/dist
+      - name: Download Router desktop renderer
+        uses: actions/download-artifact@v4
+        with:
+          name: router-desktop-renderer-dist
+          path: paseo/packages/app/dist
 
       - name: Package macOS installer
         env:
@@ -87,6 +130,7 @@ jobs:
 
   build-windows:
     name: Build Router Windows (x64 & arm64)
+    needs: [build-renderer]
     runs-on: windows-latest
     timeout-minutes: 45
     defaults:
@@ -104,15 +148,11 @@ jobs:
       - name: Install Paseo workspace dependencies
         run: node scripts/npm-retry.mjs ci
 
-      - name: Build Router desktop renderer
-        shell: pwsh
-        run: |
-          npm run build:app-deps:clean
-          Push-Location packages/app
-          $env:PASEO_WEB_PLATFORM = 'electron'
-          npx expo export --platform web
-          Pop-Location
-          node scripts/precompress-assets.mjs packages/app/dist
+      - name: Download Router desktop renderer
+        uses: actions/download-artifact@v4
+        with:
+          name: router-desktop-renderer-dist
+          path: paseo/packages/app/dist
 
       - name: Package Windows installers
         shell: pwsh
@@ -142,6 +182,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: release-artifacts
+          # Installers only; the shared renderer artifact must not be released.
+          pattern: router-desktop-{macos,windows}*
           merge-multiple: true
 
       - name: Create or update release
