@@ -4,6 +4,9 @@ import { readValidatedJson, type ValidatedStorage } from "@/storage/validated-st
 export const PLUGIN_EXECUTION_APPROVALS_STORAGE_KEY = "@paseo:plugin-execution-approvals";
 export const PLUGIN_EXECUTION_BYPASS_STORAGE_KEY = "@paseo:plugin-execution-approval-bypass";
 
+/** First-party client plugins bundled inside the Router desktop app that execute without a first-launch prompt. */
+export const BUNDLED_TRUSTED_CLIENT_PLUGINS: ReadonlySet<string> = new Set(["router-messages"]);
+
 export const PluginExecutionDecisionSchema = z.enum(["approved", "declined"]);
 export type PluginExecutionDecision = z.infer<typeof PluginExecutionDecisionSchema>;
 

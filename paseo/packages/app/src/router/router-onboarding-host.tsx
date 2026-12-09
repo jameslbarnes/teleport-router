@@ -4,6 +4,7 @@ import { isNative } from "@/constants/platform";
 import { listenToDesktopEvent } from "@/desktop/electron/events";
 import { getDesktopHost } from "@/desktop/host";
 import { useLocalDaemonServerId } from "@/hooks/use-is-local-daemon";
+import { getOnboardingModel } from "@/onboarding/internal/onboarding-instance";
 import { useHostRuntimeClient, useHostRuntimeIsConnected } from "@/runtime/host-runtime";
 import { buildHostWorkspaceRoute, buildHostAgentDetailRoute } from "@/utils/host-routes";
 import { routerOnboardingApi, type OnboardingStatusData } from "./onboarding-api";
@@ -60,6 +61,12 @@ function RouterOnboardingGate() {
     },
     [client, dismissed, isConnected],
   );
+
+  // Router owns the first-run experience in this build; mark Paseo's generic welcome done
+  // immediately so the two setup dialogs never stack on top of each other.
+  useEffect(() => {
+    void getOnboardingModel().complete();
+  }, []);
 
   useEffect(() => {
     if (!isConnected || !client) return;
@@ -122,7 +129,7 @@ function RouterOnboardingGate() {
     async (result: {
       workspacePath: string;
       starterPrompt?: { title: string; prompt: string };
-      preferredProvider?: "claude" | "codex";
+      preferredProvider?: "antigravity" | "claude" | "codex";
     }) => {
       setOpen(false);
       setDismissed(true);

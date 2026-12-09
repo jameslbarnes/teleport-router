@@ -3,7 +3,7 @@ export interface PluginRpcClient {
 }
 
 export interface ProviderReadiness {
-  id: "claude" | "codex";
+  id: "antigravity" | "claude" | "codex";
   name: string;
   status: "ready" | "needs_login" | "not_installed" | "error";
   version?: string;
@@ -146,6 +146,20 @@ export const routerOnboardingApi = {
       client,
       "router-messages.onboarding.save-privacy",
       input,
+    ),
+
+  installAntigravity: (client: PluginRpcClient) =>
+    callRouterRpc<{ ok: true; provider: ProviderReadiness; summary: string }>(
+      client,
+      "router-messages.onboarding.install-provider",
+      { provider: "antigravity" },
+    ),
+
+  loginAntigravity: (client: PluginRpcClient) =>
+    callRouterRpc<{ ok: true; provider: ProviderReadiness; summary: string }>(
+      client,
+      "router-messages.onboarding.login-provider",
+      { provider: "antigravity" },
     ),
 
   installClaude: (client: PluginRpcClient) =>

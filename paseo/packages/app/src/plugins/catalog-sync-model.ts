@@ -2,6 +2,7 @@ import { CancelledError } from "@tanstack/react-query";
 import type { AudioEngine } from "@/audio";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { fetchProvidersSnapshot } from "@/data/providers-snapshot";
+import { BUNDLED_TRUSTED_CLIENT_PLUGINS } from "./execution-approval/storage";
 import type { PluginExecutionApprovals } from "./execution-approval/store";
 import type { PluginRegistry } from "./registry";
 import { pluginSettingsKey, pluginSettingsPrefix } from "./settings/query";
@@ -92,7 +93,10 @@ export function syncPluginCatalog({
       if (approvals) {
         const promptableIds = latestCatalog
           .filter(
-            (entry) => Boolean(entry.clientBundle) && (registry.isCompatible?.(entry) ?? true),
+            (entry) =>
+              Boolean(entry.clientBundle) &&
+              !BUNDLED_TRUSTED_CLIENT_PLUGINS.has(entry.id) &&
+              (registry.isCompatible?.(entry) ?? true),
           )
           .map((entry) => entry.id);
         approvals.reconcileHostPlugins(serverId, promptableIds);

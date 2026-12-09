@@ -566,6 +566,7 @@ describe("OpenAlex researcher lookup and ARIA research harness scaffold", () => 
     if (ws.ok) {
       expect(ws.createdFiles).toEqual(
         expect.arrayContaining([
+          "AGENTS.md",
           "CLAUDE.md",
           "README.md",
           "anchors/brief.md",
@@ -577,6 +578,12 @@ describe("OpenAlex researcher lookup and ARIA research harness scaffold", () => 
           "private/.gitignore",
         ]),
       );
+
+      const agentsMd = await readFile(path.join(ws.workspacePath, "AGENTS.md"), "utf8");
+      const claudeMd = await readFile(path.join(ws.workspacePath, "CLAUDE.md"), "utf8");
+      expect(agentsMd).toBe(claudeMd);
+      expect(agentsMd).toContain("Andrew Miller");
+      expect(agentsMd).toContain("https://openalex.org/A5012345678");
 
       const brief = await readFile(path.join(ws.workspacePath, "anchors", "brief.md"), "utf8");
       expect(brief).toContain("Andrew Miller");
@@ -614,6 +621,57 @@ describe("OpenAlex researcher lookup and ARIA research harness scaffold", () => 
     expect(stAfter.ok).toBe(true);
     if (stAfter.ok) {
       expect(stAfter.researcher).toBeUndefined();
+    }
+  });
+
+  it("supports Antigravity 1-click install and terminal-guided sign-in", async () => {
+    let agyInstalled = false;
+    let agyLoggedIn = false;
+
+    const svc = new RouterOnboardingService({
+      home: tempHome,
+      platform: "darwin",
+      fetch: async () => new Response("{}", { status: 200 }),
+      probeProviders: async () => [
+        {
+          id: "antigravity",
+          name: "Antigravity",
+          status: agyLoggedIn ? "ready" : agyInstalled ? "needs_login" : "not_installed",
+          version: agyInstalled ? "1.5.26" : undefined,
+          canAutoInstall: true,
+          canBrowserLogin: true,
+        },
+      ],
+      runAntigravityInstall: async () => {
+        agyInstalled = true;
+        return { ok: true, output: "installed" };
+      },
+      runAntigravityLogin: async () => ({
+        ok: true,
+        output: "Opened Terminal running Antigravity. Complete sign-in in your browser, then click Re-check.",
+      }),
+    });
+
+    const inst = await svc.installProvider({ provider: "antigravity" });
+    expect(inst.ok).toBe(true);
+    if (inst.ok) {
+      expect(inst.provider.id).toBe("antigravity");
+      expect(inst.provider.status).toBe("needs_login");
+    }
+
+    // Launching interactive terminal sign-in returns ok=true with instructions even before OAuth completes.
+    const pendingLogin = await svc.loginProvider({ provider: "antigravity" });
+    expect(pendingLogin.ok).toBe(true);
+    if (pendingLogin.ok) {
+      expect(pendingLogin.summary).toContain("Re-check");
+    }
+
+    // Once signed in, loginProvider reports ready.
+    agyLoggedIn = true;
+    const readyLogin = await svc.loginProvider({ provider: "antigravity" });
+    expect(readyLogin.ok).toBe(true);
+    if (readyLogin.ok) {
+      expect(readyLogin.provider.status).toBe("ready");
     }
   });
 });

@@ -33,7 +33,7 @@ export const postingRulesSummarySchema = z.object({
 export type PostingRulesSummary = z.infer<typeof postingRulesSummarySchema>;
 
 export const providerReadinessSchema = z.object({
-  id: z.enum(["claude", "codex"]),
+  id: z.enum(["antigravity", "claude", "codex"]),
   name: z.string(),
   status: z.enum(["ready", "needs_login", "not_installed", "error"]),
   version: z.string().optional(),
@@ -169,7 +169,7 @@ export const savePrivacySettingsRpc = defineRpc({
 
 export const installAgentProvider = defineRpc({
   name: "router-messages.onboarding.install-provider",
-  input: z.object({ provider: z.enum(["claude"]) }).strict(),
+  input: z.object({ provider: z.enum(["antigravity", "claude"]) }).strict(),
   output: z.discriminatedUnion("ok", [
     z.object({ ok, provider: providerReadinessSchema, summary: z.string() }),
     failureSchema,
@@ -178,7 +178,7 @@ export const installAgentProvider = defineRpc({
 
 export const loginAgentProvider = defineRpc({
   name: "router-messages.onboarding.login-provider",
-  input: z.object({ provider: z.enum(["claude"]) }).strict(),
+  input: z.object({ provider: z.enum(["antigravity", "claude"]) }).strict(),
   output: z.discriminatedUnion("ok", [
     z.object({ ok, provider: providerReadinessSchema, summary: z.string() }),
     failureSchema,
