@@ -52,6 +52,8 @@ export interface OnboardingServiceOptions {
   baseUrl?: string;
   onCredentialsChanged?: () => void;
   probeProviders?: () => Promise<ProviderReadiness[]>;
+  runAntigravityInstall?: () => Promise<{ ok: boolean; output: string }>;
+  runAntigravityLogin?: () => Promise<{ ok: boolean; output: string }>;
   runClaudeInstall?: () => Promise<{ ok: boolean; output: string }>;
   runClaudeLogin?: () => Promise<{ ok: boolean; output: string }>;
 }
@@ -126,7 +128,27 @@ function execCapture(
   });
 }
 
-function resolveBinaryCandidates(name: "claude" | "codex", home: string, platform: NodeJS.Platform): string[] {
+function resolveBinaryCandidates(
+  name: "antigravity" | "claude" | "codex",
+  home: string,
+  platform: NodeJS.Platform,
+): string[] {
+  if (name === "antigravity") {
+    if (platform === "win32") {
+      return [
+        "agy.exe",
+        "agy.cmd",
+        path.join(home, "AppData", "Local", "agy", "bin", "agy.exe"),
+        path.join(home, ".local", "bin", "agy.exe"),
+      ];
+    }
+    return [
+      "agy",
+      path.join(home, ".local", "bin", "agy"),
+      "/opt/homebrew/bin/agy",
+      "/usr/local/bin/agy",
+    ];
+  }
   if (platform === "win32") {
     return [
       `${name}.exe`,
@@ -146,7 +168,7 @@ function resolveBinaryCandidates(name: "claude" | "codex", home: string, platfor
 }
 
 async function findExecutable(
-  name: "claude" | "codex",
+  name: "antigravity" | "claude" | "codex",
   home: string,
   platform: NodeJS.Platform,
 ): Promise<{ binary: string; version?: string } | null> {
@@ -166,6 +188,41 @@ export async function defaultProbeProviders(
   platform: NodeJS.Platform = process.platform,
 ): Promise<ProviderReadiness[]> {
   const results: ProviderReadiness[] = [];
+
+  // Antigravity CLI (primary recommended provider)
+  const agy = await findExecutable("antigravity", home, platform);
+  if (!agy) {
+    results.push({
+      id: "antigravity",
+      name: "Antigravity",
+      status: "not_installed",
+      detail: "Not installed yet. Router can install Antigravity CLI (agy) for you in one click.",
+      canAutoInstall: true,
+      canBrowserLogin: true,
+    });
+  } else {
+    const usage = await execCapture(agy.binary, ["usage", "--output-format", "json"], 8_000);
+    let loggedIn = false;
+    if (usage.ok && usage.stdout) {
+      try {
+        const parsed = JSON.parse(usage.stdout) as { status?: string };
+        loggedIn = parsed.status === "SUCCESS";
+      } catch {
+        loggedIn = false;
+      }
+    }
+    results.push({
+      id: "antigravity",
+      name: "Antigravity",
+      status: loggedIn ? "ready" : "needs_login",
+      version: agy.version,
+      detail: loggedIn
+        ? "Antigravity is installed and signed in."
+        : "Installed. Click Sign in to connect your Google account, then click Re-check.",
+      canAutoInstall: true,
+      canBrowserLogin: true,
+    });
+  }
 
   // Claude Code
   const claude = await findExecutable("claude", home, platform);
@@ -228,6 +285,100 @@ export async function defaultProbeProviders(
   }
 
   return results;
+}
+
+async function defaultInstallAntigravity(platform: NodeJS.Platform): Promise<{ ok: boolean; output: string }> {
+  return new Promise((resolve) => {
+    // Fixed official Google Antigravity CLI installer commands; zero user-controlled arguments.
+    const child =
+      platform === "win32"
+        ? spawn(
+            "powershell.exe",
+            [
+              "-NoLogo",
+              "-NoProfile",
+              "-NonInteractive",
+              "-ExecutionPolicy",
+              "Bypass",
+              "-Command",
+              "irm https://antigravity.google/cli/install.ps1 | iex",
+            ],
+            { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
+          )
+        : spawn("/bin/bash", ["-lc", "curl -fsSL https://antigravity.google/cli/install.sh | bash"], {
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+
+    let output = "";
+    const append = (chunk: Buffer | string) => {
+      output = (output + chunk.toString()).slice(-4000);
+    };
+    child.stdout?.on("data", append);
+    child.stderr?.on("data", append);
+    const timer = setTimeout(() => {
+      child.kill();
+      resolve({ ok: false, output: "Installation timed out after 3 minutes." });
+    }, INSTALL_TIMEOUT_MS);
+
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      resolve({ ok: false, output: err.message });
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve({ ok: code === 0, output: output.trim() });
+    });
+  });
+}
+
+async function defaultLoginAntigravity(
+  home: string,
+  platform: NodeJS.Platform,
+): Promise<{ ok: boolean; output: string }> {
+  const agy = await findExecutable("antigravity", home, platform);
+  if (!agy) return { ok: false, output: "Antigravity is not installed yet." };
+  if (platform === "darwin") {
+    const escaped = agy.binary.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    const res = await execCapture(
+      "osascript",
+      [
+        "-e",
+        `tell application "Terminal" to do script "${escaped}"`,
+        "-e",
+        'tell application "Terminal" to activate',
+      ],
+      10_000,
+    );
+    return {
+      ok: res.ok,
+      output: res.ok
+        ? "Opened Terminal running Antigravity. Complete sign-in in your browser, then click Re-check."
+        : res.stderr || "Could not open Terminal. Run `agy` in Terminal to sign in.",
+    };
+  }
+  if (platform === "win32") {
+    try {
+      const child = spawn(
+        process.env.ComSpec || "cmd.exe",
+        ["/d", "/c", "start", "Antigravity Sign-In", "cmd.exe", "/k", agy.binary],
+        { windowsHide: false, detached: true, stdio: "ignore" },
+      );
+      child.unref();
+      return {
+        ok: true,
+        output: "Opened a terminal running Antigravity. Complete sign-in in your browser, then click Re-check.",
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        output: err instanceof Error ? err.message : "Could not open terminal. Run `agy` to sign in.",
+      };
+    }
+  }
+  return {
+    ok: false,
+    output: "Open a terminal and run `agy` to complete Google sign-in, then click Re-check.",
+  };
 }
 
 async function defaultInstallClaude(platform: NodeJS.Platform): Promise<{ ok: boolean; output: string }> {
@@ -504,6 +655,8 @@ export class RouterOnboardingService {
   private readonly overrideBaseUrl?: string;
   private readonly onCredentialsChanged?: () => void;
   private readonly probeProvidersFn: () => Promise<ProviderReadiness[]>;
+  private readonly installAntigravityFn: () => Promise<{ ok: boolean; output: string }>;
+  private readonly loginAntigravityFn: () => Promise<{ ok: boolean; output: string }>;
   private readonly installClaudeFn: () => Promise<{ ok: boolean; output: string }>;
   private readonly loginClaudeFn: () => Promise<{ ok: boolean; output: string }>;
 
@@ -514,6 +667,10 @@ export class RouterOnboardingService {
     this.overrideBaseUrl = options.baseUrl ? normalizeBaseUrl(options.baseUrl) : undefined;
     this.onCredentialsChanged = options.onCredentialsChanged;
     this.probeProvidersFn = options.probeProviders ?? (() => defaultProbeProviders(this.home, this.platform));
+    this.installAntigravityFn =
+      options.runAntigravityInstall ?? (() => defaultInstallAntigravity(this.platform));
+    this.loginAntigravityFn =
+      options.runAntigravityLogin ?? (() => defaultLoginAntigravity(this.home, this.platform));
     this.installClaudeFn = options.runClaudeInstall ?? (() => defaultInstallClaude(this.platform));
     this.loginClaudeFn = options.runClaudeLogin ?? (() => defaultLoginClaude(this.home, this.platform));
   }
@@ -947,8 +1104,36 @@ export class RouterOnboardingService {
   async installProvider(
     input: RpcInput<typeof installAgentProvider>,
   ): Promise<RpcOutput<typeof installAgentProvider>> {
+    if (input.provider === "antigravity") {
+      const result = await this.installAntigravityFn();
+      const providers = await this.probeProvidersFn();
+      const agy = providers.find((p) => p.id === "antigravity");
+      if (!result.ok && (!agy || agy.status === "not_installed")) {
+        return {
+          ok: false,
+          message:
+            result.output ||
+            "Could not install Antigravity automatically. You can install it from antigravity.google/download.",
+        };
+      }
+      return {
+        ok: true,
+        provider: agy ?? {
+          id: "antigravity",
+          name: "Antigravity",
+          status: "needs_login",
+          canAutoInstall: true,
+          canBrowserLogin: true,
+        },
+        summary:
+          agy?.status === "ready"
+            ? "Antigravity is installed and signed in."
+            : "Antigravity is installed! Next, click Sign in to connect your Google account.",
+      };
+    }
+
     if (input.provider !== "claude") {
-      return { ok: false, message: "Automatic installation is currently supported for Claude." };
+      return { ok: false, message: "Automatic installation is currently supported for Antigravity and Claude." };
     }
     const result = await this.installClaudeFn();
     const providers = await this.probeProvidersFn();
@@ -980,8 +1165,38 @@ export class RouterOnboardingService {
   async loginProvider(
     input: RpcInput<typeof loginAgentProvider>,
   ): Promise<RpcOutput<typeof loginAgentProvider>> {
+    if (input.provider === "antigravity") {
+      const result = await this.loginAntigravityFn();
+      const providers = await this.probeProvidersFn();
+      const agy = providers.find((p) => p.id === "antigravity");
+      if (agy?.status === "ready") {
+        return { ok: true, provider: agy, summary: "Signed in to Antigravity!" };
+      }
+      if (result.ok) {
+        return {
+          ok: true,
+          provider: agy ?? {
+            id: "antigravity",
+            name: "Antigravity",
+            status: "needs_login",
+            canAutoInstall: true,
+            canBrowserLogin: true,
+          },
+          summary:
+            result.output ||
+            "Opened a terminal running Antigravity. Complete sign-in in your browser, then click Re-check.",
+        };
+      }
+      return {
+        ok: false,
+        message:
+          result.output ||
+          "Could not launch Antigravity sign-in. Run `agy` in a terminal to sign in, then click Re-check.",
+      };
+    }
+
     if (input.provider !== "claude") {
-      return { ok: false, message: "Browser sign-in is currently supported for Claude." };
+      return { ok: false, message: "Browser sign-in is currently supported for Antigravity and Claude." };
     }
     const result = await this.loginClaudeFn();
     const providers = await this.probeProvidersFn();
@@ -1024,10 +1239,14 @@ export class RouterOnboardingService {
         }
       };
 
-      await writeIfMissing(
-        "CLAUDE.md",
-        starterClaudeMd(input.template, input.groupName, profile.researcher, profile.displayName),
+      const instructionsMd = starterClaudeMd(
+        input.template,
+        input.groupName,
+        profile.researcher,
+        profile.displayName,
       );
+      await writeIfMissing("AGENTS.md", instructionsMd);
+      await writeIfMissing("CLAUDE.md", instructionsMd);
       await writeIfMissing("README.md", starterReadme(input.template, safeFolder));
 
       if (input.template === "research-lab") {

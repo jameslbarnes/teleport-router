@@ -27,7 +27,7 @@ export interface RouterOnboardingWizardProps {
   onFinish: (result: {
     workspacePath: string;
     starterPrompt?: { title: string; prompt: string };
-    preferredProvider?: "claude" | "codex";
+    preferredProvider?: "antigravity" | "claude" | "codex";
   }) => Promise<void> | void;
   onDismiss: () => void;
 }
@@ -68,6 +68,7 @@ export function RouterOnboardingWizard({
 
   // Step 2: Agent provider
   const [providers, setProviders] = useState<ProviderReadiness[]>(initialStatus.providers);
+  const antigravity = providers.find((p) => p.id === "antigravity");
   const claude = providers.find((p) => p.id === "claude");
   const codex = providers.find((p) => p.id === "codex");
 
@@ -223,6 +224,38 @@ export function RouterOnboardingWizard({
     setStep("agent");
   };
 
+  const handleInstallAntigravity = async () => {
+    setError(null);
+    setInfo(null);
+    setBusy(true);
+    setBusyLabel("Installing Antigravity CLI (usually takes under a minute)…");
+    const res = await routerOnboardingApi.installAntigravity(client);
+    setBusy(false);
+    setBusyLabel(null);
+    if (!res.ok) {
+      setError(res.message);
+      return;
+    }
+    setInfo(res.summary);
+    await refreshProviders();
+  };
+
+  const handleLoginAntigravity = async () => {
+    setError(null);
+    setInfo(null);
+    setBusy(true);
+    setBusyLabel("Opening Antigravity sign-in…");
+    const res = await routerOnboardingApi.loginAntigravity(client);
+    setBusy(false);
+    setBusyLabel(null);
+    if (!res.ok) {
+      setError(res.message);
+      return;
+    }
+    setInfo(res.summary);
+    await refreshProviders();
+  };
+
   const handleInstallClaude = async () => {
     setError(null);
     setInfo(null);
@@ -309,7 +342,13 @@ export function RouterOnboardingWizard({
     setBusyLabel("Opening your workspace…");
     await routerOnboardingApi.complete(client);
     const preferredProvider =
-      claude?.status === "ready" ? "claude" : codex?.status === "ready" ? "codex" : undefined;
+      antigravity?.status === "ready"
+        ? "antigravity"
+        : claude?.status === "ready"
+          ? "claude"
+          : codex?.status === "ready"
+            ? "codex"
+            : undefined;
     const groupId = joinedGroup?.id ?? invitePreview?.groupId;
     const groupName = joinedGroup?.name ?? invitePreview?.groupName;
     try {
@@ -689,9 +728,78 @@ export function RouterOnboardingWizard({
                 An agent works directly with your papers, drafts, and notes—and shares takeaways with your group under your rules. Router connects it automatically once you sign in.
               </Text>
 
-              <View testID="router-claude-card" style={styles.highlightBox}>
+              <View testID="router-antigravity-card" style={styles.highlightBox}>
                 <View style={styles.rowBetween}>
-                  <Text style={styles.highlightTitle}>Claude (Recommended)</Text>
+                  <Text style={styles.highlightTitle}>Antigravity (Recommended)</Text>
+                  <View
+                    style={[
+                      styles.badge,
+                      antigravity?.status === "ready" && styles.badgeSuccess,
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.badgeText,
+                        antigravity?.status === "ready" && styles.badgeTextSuccess,
+                      ]}
+                    >
+                      {antigravity?.status === "ready"
+                        ? "Ready"
+                        : antigravity?.status === "needs_login"
+                          ? "Sign-in needed"
+                          : "Not installed"}
+                    </Text>
+                  </View>
+                </View>
+                <Text style={styles.mutedSmall}>
+                  {antigravity?.detail ||
+                    "Fast, deeply capable research agent (Gemini & Claude models) for building your literature harness, critiquing drafts, and collaborating on Router."}
+                </Text>
+
+                <View style={styles.inlineRow}>
+                  {!antigravity || antigravity.status === "not_installed" ? (
+                    <Pressable
+                      testID="router-install-antigravity-btn"
+                      accessibilityRole="button"
+                      disabled={busy}
+                      onPress={() => void handleInstallAntigravity()}
+                      style={[styles.primaryBtn, busy && styles.disabled]}
+                    >
+                      <Text style={styles.primaryBtnText}>Install Antigravity (1 click)</Text>
+                    </Pressable>
+                  ) : null}
+
+                  {antigravity?.status === "needs_login" ? (
+                    <Pressable
+                      testID="router-login-antigravity-btn"
+                      accessibilityRole="button"
+                      disabled={busy}
+                      onPress={() => void handleLoginAntigravity()}
+                      style={[styles.primaryBtn, busy && styles.disabled]}
+                    >
+                      <Text style={styles.primaryBtnText}>Sign in to Antigravity</Text>
+                    </Pressable>
+                  ) : null}
+
+                  <Pressable
+                    testID="router-recheck-providers-btn"
+                    accessibilityRole="button"
+                    disabled={busy}
+                    onPress={() => void refreshProviders()}
+                    style={styles.secondaryBtn}
+                  >
+                    <Text style={styles.secondaryBtnText}>Re-check</Text>
+                  </Pressable>
+                </View>
+
+                <Text style={styles.tipText}>
+                  Tip: Sign in with a personal Google account to start right away. If you already use Antigravity App or IDE, your sign-in carries over automatically.
+                </Text>
+              </View>
+
+              <View testID="router-claude-card" style={styles.choiceCard}>
+                <View style={styles.rowBetween}>
+                  <Text style={styles.choiceTitle}>Claude Code (Alternative)</Text>
                   <View
                     style={[
                       styles.badge,
@@ -708,13 +816,13 @@ export function RouterOnboardingWizard({
                         ? "Ready"
                         : claude?.status === "needs_login"
                           ? "Sign-in needed"
-                          : "Not installed"}
+                          : "Optional"}
                     </Text>
                   </View>
                 </View>
                 <Text style={styles.mutedSmall}>
                   {claude?.detail ||
-                    "Great for reading literature, critiquing grants, organizing meeting notes, and collaborating on Router."}
+                    "Prefer Anthropic's Claude Code? Router connects it automatically too."}
                 </Text>
 
                 <View style={styles.inlineRow}>
@@ -724,9 +832,9 @@ export function RouterOnboardingWizard({
                       accessibilityRole="button"
                       disabled={busy}
                       onPress={() => void handleInstallClaude()}
-                      style={[styles.primaryBtn, busy && styles.disabled]}
+                      style={[styles.secondaryBtn, busy && styles.disabled]}
                     >
-                      <Text style={styles.primaryBtnText}>Install Claude (1 click)</Text>
+                      <Text style={styles.secondaryBtnText}>Install Claude</Text>
                     </Pressable>
                   ) : null}
 
@@ -736,25 +844,12 @@ export function RouterOnboardingWizard({
                       accessibilityRole="button"
                       disabled={busy}
                       onPress={() => void handleLoginClaude()}
-                      style={[styles.primaryBtn, busy && styles.disabled]}
+                      style={[styles.secondaryBtn, busy && styles.disabled]}
                     >
-                      <Text style={styles.primaryBtnText}>Sign in to Claude</Text>
+                      <Text style={styles.secondaryBtnText}>Sign in to Claude</Text>
                     </Pressable>
                   ) : null}
-
-                  <Pressable
-                    accessibilityRole="button"
-                    disabled={busy}
-                    onPress={() => void refreshProviders()}
-                    style={styles.secondaryBtn}
-                  >
-                    <Text style={styles.secondaryBtnText}>Re-check</Text>
-                  </Pressable>
                 </View>
-
-                <Text style={styles.tipText}>
-                  Tip: A free claude.ai account is enough to start. Pro ($20/mo) unlocks longer agent tasks, and university PIs can apply for Anthropic's Team plan for scientists (1–25 standard seats free for 12 months).
-                </Text>
               </View>
 
               {codex && codex.status === "ready" ? (
@@ -779,7 +874,7 @@ export function RouterOnboardingWizard({
                   style={[styles.primaryBtn, busy && styles.disabled]}
                 >
                   <Text style={styles.primaryBtnText}>
-                    {claude?.status === "ready" || codex?.status === "ready"
+                    {antigravity?.status === "ready" || claude?.status === "ready" || codex?.status === "ready"
                       ? "Continue"
                       : "Skip agent for now — I'll just read my group"}
                   </Text>

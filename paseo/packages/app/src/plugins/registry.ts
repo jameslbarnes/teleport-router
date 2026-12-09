@@ -10,6 +10,7 @@ import { resolveAppVersion } from "@/utils/app-version";
 import { createPluginClientRuntime } from "./client-runtime";
 import { createPluginSubscribe } from "./subscriptions";
 import { runPluginClientBundle } from "./evaluate";
+import { BUNDLED_TRUSTED_CLIENT_PLUGINS } from "./execution-approval/storage";
 import { pluginExecutionApprovals } from "./execution-approval";
 import type { InstalledPlugin } from "./types";
 
@@ -327,6 +328,7 @@ export const pluginRegistry = new PluginRegistry({
   version: resolveAppVersion(),
   createRuntime: createPluginClientRuntime,
   isExecutionApproved: (serverId, pluginId) =>
+    BUNDLED_TRUSTED_CLIENT_PLUGINS.has(pluginId) ||
     pluginExecutionApprovals.isApproved(serverId, pluginId),
 });
 
