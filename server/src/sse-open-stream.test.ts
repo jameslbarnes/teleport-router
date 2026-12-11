@@ -51,4 +51,26 @@ describe('keepEventStreamOpen', () => {
       expect(res.writes).toEqual([]);
     }
   });
+
+  it('stops cleanly if the response is destroyed or write throws', () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    const res = {
+      headersSent: true,
+      writableEnded: false,
+      destroyed: false,
+      statusCode: 200,
+      write() {
+        calls += 1;
+        if (calls >= 2) throw new Error('socket closed');
+        return true;
+      },
+      once() { return this; },
+    };
+    expect(keepEventStreamOpen(res, 1000)).toBe(true);
+    expect(calls).toBe(1);
+    vi.advanceTimersByTime(3500);
+    // Second write throws and clears the interval; no further writes occur
+    expect(calls).toBe(2);
+  });
 });

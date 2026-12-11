@@ -92,6 +92,13 @@ import { ROOM_TOOLS, roomCanRead, roomLabel, type Room } from './room.js';
 import { generateDailyDigest, sendPersonalizedDigests, startCronJobs, stopCronJobs } from './hooks/cron.js';
 import { postDailyDigestToMatrix } from './daily-digest-post.js';
 import { keepEventStreamOpen } from './sse-open-stream.js';
+import {
+  DEFAULT_MCP_MAX_SESSIONS,
+  DEFAULT_MCP_SESSION_IDLE_TTL_MS,
+  DEFAULT_MCP_SWEEP_INTERVAL_MS,
+  McpSessionStore,
+  parsePositiveIntEnv,
+} from './mcp-sessions.js';
 
 // Security: Check if a URL points to internal/private IP ranges
 function isInternalUrl(urlString: string): boolean {
@@ -131,15 +138,39 @@ type McpSession =
       kind: 'sse';
       transport: SSEServerTransport;
       secretKey: string;
+      close: () => Promise<void>;
     }
   | {
       kind: 'streamable-http';
       transport: StreamableHTTPServerTransport;
       secretKey: string;
+      close: () => Promise<void>;
     };
 
-// Store active MCP sessions
-const mcpSessions = new Map<string, McpSession>();
+const MCP_SESSION_IDLE_TTL_MS = parsePositiveIntEnv(
+  process.env.MCP_SESSION_IDLE_TTL_MS,
+  DEFAULT_MCP_SESSION_IDLE_TTL_MS,
+);
+const MCP_MAX_SESSIONS = parsePositiveIntEnv(
+  process.env.MCP_MAX_SESSIONS,
+  DEFAULT_MCP_MAX_SESSIONS,
+);
+const MCP_SWEEP_INTERVAL_MS = parsePositiveIntEnv(
+  process.env.MCP_SWEEP_INTERVAL_MS,
+  Math.min(DEFAULT_MCP_SWEEP_INTERVAL_MS, Math.max(100, Math.floor(MCP_SESSION_IDLE_TTL_MS / 2))),
+);
+
+// Store active MCP sessions with idle eviction and a hard LRU cap so
+// abandoned clients that never send HTTP DELETE cannot leak memory.
+const mcpSessions = new McpSessionStore<McpSession>({
+  idleTtlMs: MCP_SESSION_IDLE_TTL_MS,
+  maxSessions: MCP_MAX_SESSIONS,
+  sweepIntervalMs: MCP_SWEEP_INTERVAL_MS,
+  onEvict: (sid, reason) => {
+    console.log(`[MCP] Evicted session ${sid} (${reason}; active=${mcpSessions.size})`);
+  },
+});
+mcpSessions.startSweeping();
 const entryMarkdown = new MarkdownIt({ html: false, linkify: false });
 function entryHtml(content: string): string {
   return sanitizeHtml(entryMarkdown.render(content));
@@ -10501,8 +10532,12 @@ const server = createServer(async (req, res) => {
       const sessionId = Array.isArray(sessionIdHeader) ? sessionIdHeader[0] : sessionIdHeader;
 
       let transport: StreamableHTTPServerTransport;
+      let activeSessionId: string | undefined = sessionId;
+      let pendingNewServer: Server | null = null;
+      let endRequest: (() => void) | null = null;
+
       if (sessionId) {
-        const session = mcpSessions.get(sessionId);
+        const session = mcpSessions.get(sessionId, { touch: false });
         if (!session || session.kind !== 'streamable-http') {
           res.writeHead(404);
           res.end(JSON.stringify({ error: 'Session not found' }));
@@ -10515,6 +10550,14 @@ const server = createServer(async (req, res) => {
           return;
         }
 
+        if (req.method === 'POST') {
+          endRequest = mcpSessions.beginRequest(sessionId);
+          res.once('finish', endRequest);
+          res.once('close', endRequest);
+        } else if (req.method !== 'DELETE') {
+          mcpSessions.touch(sessionId);
+        }
+
         transport = session.transport;
       } else {
         const mcpServer = await createMCPServer(secretKey);
@@ -10522,14 +10565,26 @@ const server = createServer(async (req, res) => {
           sessionIdGenerator: () => `http_${hashSecretKey(secretKey)}_${randomUUID()}`,
           onsessioninitialized: (sid) => {
             console.log(`[MCP/HTTP] Session initialized: ${sid}`);
-            mcpSessions.set(sid, { kind: 'streamable-http', transport, secretKey });
+            activeSessionId = sid;
+            mcpSessions.add(sid, {
+              kind: 'streamable-http',
+              transport,
+              secretKey,
+              close: () => mcpServer.close(),
+            });
           },
           onsessionclosed: (sid) => {
             console.log(`[MCP/HTTP] Session closed: ${sid}`);
-            mcpSessions.delete(sid);
+            mcpSessions.delete(sid, { close: false });
           },
         });
-        await mcpServer.connect(transport);
+        pendingNewServer = mcpServer;
+        try {
+          await mcpServer.connect(transport);
+        } catch (error) {
+          void mcpServer.close().catch(() => {});
+          throw error;
+        }
       }
       try {
         if (req.method === 'GET') res.setHeader('X-Accel-Buffering', 'no');
@@ -10540,6 +10595,17 @@ const server = createServer(async (req, res) => {
         if (!res.headersSent) {
           res.writeHead(500);
           res.end(JSON.stringify({ error: 'Internal server error' }));
+        }
+      } finally {
+        if (pendingNewServer && !activeSessionId) {
+          void pendingNewServer.close().catch(() => {});
+        } else if (pendingNewServer && activeSessionId && req.method === 'POST' && !res.writableEnded && !res.destroyed) {
+          const finishNew = mcpSessions.beginRequest(activeSessionId);
+          res.once('finish', finishNew);
+          res.once('close', finishNew);
+        }
+        if (endRequest && (res.writableEnded || res.destroyed)) {
+          endRequest();
         }
       }
       return;
@@ -10564,15 +10630,28 @@ const server = createServer(async (req, res) => {
 
       // Store session by transport's generated sessionId
       const sessionId = transport.sessionId;
-      mcpSessions.set(sessionId, { kind: 'sse', transport, secretKey });
+      const cleanupSse = () => {
+        mcpSessions.delete(sessionId, { close: true });
+      };
+      mcpSessions.add(sessionId, {
+        kind: 'sse',
+        transport,
+        secretKey,
+        close: () => mcpServer.close(),
+      });
+      res.once('close', cleanupSse);
 
       // Connect server to transport (this calls transport.start() which sends headers)
-      await mcpServer.connect(transport);
+      try {
+        await mcpServer.connect(transport);
+      } catch (error) {
+        cleanupSse();
+        throw error;
+      }
 
-      // Cleanup on disconnect
-      req.on('close', () => {
-        mcpSessions.delete(sessionId);
-      });
+      if (res.destroyed || res.writableEnded) {
+        cleanupSse();
+      }
 
       return;
     }
@@ -10597,11 +10676,14 @@ const server = createServer(async (req, res) => {
       }
 
       // Let transport handle the full request/response
+      const endSsePost = mcpSessions.beginRequest(sessionId);
       try {
         await session.transport.handlePostMessage(req as any, res as any);
       } catch (error) {
         console.error('MCP message error:', error);
         // Transport already sent response on error
+      } finally {
+        endSsePost();
       }
       return;
     }
@@ -11634,6 +11716,7 @@ process.on('SIGTERM', () => {
   }
 
   stopCronJobs();
+  mcpSessions.closeAll();
   stopAllPlatforms().finally(() => {
     server.close(() => {
       console.log('[Shutdown] Server closed');
