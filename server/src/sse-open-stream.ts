@@ -14,6 +14,7 @@ export const SSE_KEEPALIVE_MS = 25_000;
 export interface StreamResponse {
   headersSent: boolean;
   writableEnded: boolean;
+  destroyed?: boolean;
   statusCode: number;
   write(chunk: string): unknown;
   once(event: 'close', listener: () => void): unknown;
@@ -25,16 +26,24 @@ export interface StreamResponse {
  * Returns true when the stream is now being kept alive.
  */
 export function keepEventStreamOpen(res: StreamResponse, intervalMs = SSE_KEEPALIVE_MS): boolean {
-  if (!res.headersSent || res.writableEnded || res.statusCode !== 200) {
+  if (!res.headersSent || res.writableEnded || res.destroyed || res.statusCode !== 200) {
     return false;
   }
-  res.write(': stream open\n\n');
+  try {
+    res.write(': stream open\n\n');
+  } catch {
+    return false;
+  }
   const timer = setInterval(() => {
-    if (res.writableEnded) {
+    if (res.writableEnded || res.destroyed) {
       clearInterval(timer);
       return;
     }
-    res.write(': keepalive\n\n');
+    try {
+      res.write(': keepalive\n\n');
+    } catch {
+      clearInterval(timer);
+    }
   }, intervalMs);
   timer.unref?.();
   res.once('close', () => clearInterval(timer));
