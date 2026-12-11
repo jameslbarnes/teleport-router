@@ -80,6 +80,7 @@ import { skillNotesOn, benchmarksOn, researchMapsOn, switchedOffTool, switchedOf
   questsOnAnywhere, questsOnIn, QUEST_KINDS_DESCRIPTION, RESEARCH_MAPS_OFF_MESSAGE, QUESTS_OFF_MESSAGE } from './feature-switches.js';
 import { scrapeConversation, detectPlatform, isValidShareUrl, ScrapeError } from './scraper.js';
 import { createNotificationService, createSendGridClient, verifyUnsubscribeToken, verifyEmailToken, type NotificationService } from './notifications.js';
+import { settingsEmailNote } from './settings-email.js';
 import { deliverEntry, getDefaultVisibility, canViewEntry, canView, normalizeEntry, isDefaultAiOnly, isEntryAiOnly, type DeliveryConfig } from './delivery.js';
 import { startTelegramBot, postToTelegram } from './telegram.js';
 import { pushEvent, getEventsSince, getLatestCursor, setDispatcher, type EventType } from './events.js';
@@ -824,7 +825,7 @@ export const SYSTEM_SKILLS: Skill[] = [
         },
         email: {
           type: 'string',
-          description: 'For update action: the user\'s email address. A verification email will be sent.',
+          description: 'For update action: the user\'s email address. A verification email is sent to an address that is new or still unverified; the reply says whether it went out.',
         },
         emailPrefs: {
           type: 'object',
@@ -4438,13 +4439,17 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
 
       await storage.updateUser(settingsUser.handle, updates);
 
+      // An address that still needs proof gets its verification email here, as this tool's description says.
+      const emailNote = await settingsEmailNote(newEmail, settingsUser,
+        email => notificationService.sendVerificationEmail(settingsUser.handle, email));
+
       const changedParts = [];
       if (newAiOnly !== undefined) changedParts.push(`defaultAiOnly → ${newAiOnly}`);
       else if (newHumanVisible !== undefined) changedParts.push(`defaultAiOnly → ${!newHumanVisible}`);
       if (newStagingDelay !== undefined) changedParts.push(`stagingDelayMs → ${newStagingDelay}`);
       if (newDisplayName !== undefined) changedParts.push(`displayName → "${newDisplayName}"`);
       if (newBio !== undefined) changedParts.push(`bio → "${newBio.slice(0, 50)}${newBio.length > 50 ? '...' : ''}"`);
-      if (newEmail !== undefined) changedParts.push(`email → ${newEmail || '(cleared)'} (verification email will be sent if new)`);
+      if (newEmail !== undefined) changedParts.push(`email → ${newEmail || '(cleared)'}${emailNote}`);
       if (newEmailPrefs !== undefined) changedParts.push(`emailPrefs → comments=${updates.emailPrefs?.comments}, digest=${updates.emailPrefs?.digest}`);
 
       return {

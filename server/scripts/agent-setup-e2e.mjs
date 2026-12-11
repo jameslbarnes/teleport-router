@@ -101,6 +101,31 @@ try {
   assert(!wrote.out.includes(routerKey));
   console.log('PASS a first note to the group goes through the script and returns its receipt');
 
+  // That note's sharing notice has not been recorded, so it will not publish. `status` is where an agent finds that out.
+  const stuck=await cli('status','--handle',handle);
+  assert.equal(stuck.code,0,stuck.err.slice(-800));
+  const before=JSON.parse(stuck.out);
+  assert.equal(before.waiting_notes.length,1);
+  const waitingNote=before.waiting_notes[0];
+  assert.match(waitingNote.state,/sharing notice is not recorded/); assert.equal(waitingNote.for,`Only: #${group}`); assert.match(waitingNote.starts,/^Synthetic first note/);
+  assert.equal(waitingNote.publishes,undefined); assert.match(waitingNote.review_or_delete,/#manage$/);
+  assert(before.still_to_do.some(t=>t.includes(`Note ${waitingNote.id} will not publish`)&&t.includes('router_record_sharing_notice')),'status says what to do about the stuck note');
+  assert(!stuck.out.includes(routerKey));
+  // The receipt the to-do points to carries the notice. Recording it starts the waiting time, and the to-do goes.
+  const get=join(work,'get.json'); await writeFile(get,JSON.stringify({entry_id:waitingNote.id}));
+  const got=await cli('call','--handle',handle,'router_get_entry','--args-file',get);
+  const {receipt}=JSON.parse(got.out.split('Fields returned with this result:')[1]);
+  assert.equal(receipt.state,'awaiting_notice');
+  const notice=join(work,'notice.json');
+  await writeFile(notice,JSON.stringify({entry_id:waitingNote.id,notice_id:receipt.notice_id,notice_sha256:receipt.notice_sha256,conversation_ref:'synthetic conversation, first message'}));
+  const recorded=await cli('call','--handle',handle,'router_record_sharing_notice','--args-file',notice);
+  assert.equal(recorded.code,0,recorded.out.slice(-600)+recorded.err.slice(-400));
+  const after=JSON.parse((await cli('status','--handle',handle)).out);
+  assert.equal(after.waiting_notes.length,1); assert.match(after.waiting_notes[0].state,/^waiting/);
+  assert(Date.parse(after.waiting_notes[0].publishes)>Date.now(),'a recorded note has a publication time');
+  assert(!after.still_to_do.some(t=>t.includes(waitingNote.id)));
+  console.log('PASS status lists a note that has not published, and says when its sharing notice was never recorded');
+
   // Without approval nothing is saved as rules, and a taken handle is reported plainly.
   const other=`wren${suffix}`;
   const plain=await cli('join','--invite',invite.token,'--handle',other,'--no-storage');
