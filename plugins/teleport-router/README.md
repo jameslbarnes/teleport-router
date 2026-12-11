@@ -49,6 +49,8 @@ If you chose automatic posting and want Claude Code to post without stopping to 
 }
 ```
 
+A session keeps the plugin version it started with. After an update, sessions that are already running, including ones an app keeps open for days, go on with the old instructions until they are restarted or you run `/reload-plugins` in them.
+
 ## Claude app (web, desktop and phone)
 
 The app loads the plugin's skill but doesn't run its session-start hook, so it needs three steps for now:
