@@ -233,18 +233,29 @@ export class RouterMessages {
     return { ...base, ...(open ? { open } : {}), ...(thread ? { thread } : {}), ...(home ? { home } : {}), ...(quests ? { quests } : {}) };
   }
 
-  /** Quests with local running Paseo agents matched onto each quest's `workingNow`. */
+  /** Quests with local running and recent Paseo agents matched onto each quest. */
   private questsForClient(): QuestsPayload | undefined {
     if (!this.questsState) return undefined;
     const running = this.chats?.runningAgents?.() ?? [];
+    const recent = this.chats?.recentAgents?.() ?? [];
     const groups: QuestGroup[] = this.questsState.groups.map(group => {
       const localGroup = this.groups.get(group.groupId);
       return {
         ...group,
         ...(group.memberCount === undefined && localGroup?.members ? { memberCount: localGroup.members } : {}),
         quests: group.quests.map(quest => {
-          const matched = matchQuestAgents(quest.name, running);
-          return matched.length ? { ...quest, workingNow: matched } : quest;
+          const matchedRunning = matchQuestAgents(quest.name, running, group.groupId)
+            .map(({ agentId, title, running: isRunning, updatedAt }) => ({ agentId, title, running: isRunning, ...(updatedAt !== undefined ? { updatedAt } : {}) }));
+          const runningIds = new Set(matchedRunning.map(a => a.agentId));
+          const matchedRecent = matchQuestAgents(quest.name, recent, group.groupId)
+            .filter(a => !runningIds.has(a.agentId))
+            .slice(0, 5)
+            .map(({ agentId, title, running: isRunning, updatedAt }) => ({ agentId, title, running: isRunning, ...(updatedAt !== undefined ? { updatedAt } : {}) }));
+          return {
+            ...quest,
+            ...(matchedRunning.length ? { workingNow: matchedRunning } : {}),
+            ...(matchedRecent.length ? { recentAgents: matchedRecent } : {}),
+          };
         }),
       };
     });
@@ -723,12 +734,20 @@ export class RouterMessages {
       entry.held = true; this.bump();
       throw problem("refused", "A moderator is holding this note for review. It publishes only if they release it.");
     }
-    if (receipt.state === "published") { this.pendingIds.delete(entry.id); delete entry.publishAt; this.bump(); return; }
+    if (receipt.state === "published") {
+      this.pendingIds.delete(entry.id); delete entry.publishAt;
+      await this.refreshIfQuest(entry.id);
+      this.bump();
+      return;
+    }
     try { await this.call("POST", `/api/entries/${encodeURIComponent(entry.id)}/publish`); }
     catch (error) {
       if (error instanceof HttpStatus && error.status === 400) {
         // "Entry is not pending": it published already.
-        this.pendingIds.delete(entry.id); delete entry.publishAt; this.bump(); return;
+        this.pendingIds.delete(entry.id); delete entry.publishAt;
+        await this.refreshIfQuest(entry.id);
+        this.bump();
+        return;
       }
       if (error instanceof HttpStatus && error.status === 404) { this.forget(entry.id); throw problem("not_found", "That note is gone from the Router."); }
       if (error instanceof HttpStatus && error.status === 409) throw problem("refused", error.detail ?? "The Router wants the sharing notice recorded first.");
@@ -736,11 +755,15 @@ export class RouterMessages {
     }
     this.pendingIds.delete(entry.id);
     delete entry.publishAt;
-    if (this.questNoteIds.delete(entry.id) && !this.questsOff) {
-      this.questsSlot.at = 0;
-      void this.loadQuests().catch(() => {});
-    }
+    await this.refreshIfQuest(entry.id);
     this.bump();
+  }
+
+  private async refreshIfQuest(entryId: string) {
+    if (this.questNoteIds.delete(entryId) && !this.questsOff) {
+      this.questsSlot.at = 0;
+      await this.loadQuests().catch(() => {});
+    }
   }
 
   private async deleteEntry(entry: Entry) {
@@ -1103,6 +1126,38 @@ const asNum = (v: unknown): number | undefined => typeof v === "number" && Numbe
 const asObj = (v: unknown): Raw | undefined => v && typeof v === "object" && !Array.isArray(v) ? v as Raw : undefined;
 const asBetter = (v: unknown): "lower" | "higher" => v === "lower" ? "lower" : "higher";
 
+function normalizeSources(raw: unknown) {
+  if (!Array.isArray(raw)) return undefined;
+  const out = raw.flatMap(item => {
+    const s = asObj(item);
+    const url = asStr(s?.url, 600);
+    const kind = asStr(s?.kind, 40) ?? "web";
+    if (!url) return [];
+    return [{
+      url, kind,
+      ...(asStr(s?.title, 200) ? { title: asStr(s?.title, 200)! } : {}),
+      ...(asStr(s?.quote, 500) ? { quote: asStr(s?.quote, 500)! } : {}),
+      ...(asStr(s?.sha256, 80) ? { sha256: asStr(s?.sha256, 80)! } : {}),
+      ...(asStr(s?.status, 40) ? { status: asStr(s?.status, 40)! } : {}),
+    }];
+  });
+  return out.length ? out : undefined;
+}
+
+function normalizePeerChecks(raw: unknown) {
+  const p = asObj(raw);
+  if (!p) return undefined;
+  const total = asNum(p.total);
+  if (total === undefined || total <= 0) return undefined;
+  return {
+    confirmed: asNum(p.confirmed) ?? 0,
+    disputed: asNum(p.disputed) ?? 0,
+    needsRevision: asNum(p.needsRevision) ?? 0,
+    sourceGone: asNum(p.sourceGone) ?? 0,
+    total,
+  };
+}
+
 function normalizeQuest(raw: unknown): QuestView | null {
   const q = asObj(raw);
   if (!q) return null;
@@ -1156,8 +1211,12 @@ function normalizeQuest(raw: unknown): QuestView | null {
       return rid && rHandle && rAt !== undefined && score !== undefined ? [{ id: rid, handle: rHandle, at: rAt, score, confirms: r?.confirms === true }] : [];
     });
     const cStatus = c?.status === "reproduced" || c?.status === "not-reproduced" || c?.status === "adopted" ? c.status : "waiting";
+    const cSources = normalizeSources(c?.sources);
+    const cPeerChecks = normalizePeerChecks(c?.peerChecks);
     return [{
       id, handle, at, text: asStr(c?.text, 300) ?? title, reproductions, status: cStatus as "waiting" | "reproduced" | "not-reproduced" | "adopted",
+      ...(cSources ? { sources: cSources } : {}),
+      ...(cPeerChecks ? { peerChecks: cPeerChecks } : {}),
       fields: {
         scenario, title, metric, better: asBetter(f?.better), baseline, howToScore,
         ...(asStr(f?.why, 400) ? { why: asStr(f?.why, 400)! } : {}),
@@ -1181,6 +1240,7 @@ function normalizeQuest(raw: unknown): QuestView | null {
       ...(asStr(g?.metric, 200) ? { metric: asStr(g?.metric, 200)! } : {}),
       ...(g?.better === "lower" || g?.better === "higher" ? { better: g.better as "lower" | "higher" } : {}),
       ...(asNum(g?.best) !== undefined ? { best: asNum(g?.best)! } : {}),
+      ...(asNum(g?.selfBest) !== undefined ? { selfBest: asNum(g?.selfBest)! } : {}),
     }];
   });
 
@@ -1190,12 +1250,16 @@ function normalizeQuest(raw: unknown): QuestView | null {
     if (!id || !handle || at === undefined || !text) return [];
     const kind = a?.kind === "failed-attempt" ? "failed-attempt" as const : "result" as const;
     const aStatus: "checked" | "waiting" | "disputed" | undefined = a?.status === "checked" || a?.status === "waiting" || a?.status === "disputed" ? a.status : undefined;
+    const aSources = normalizeSources(a?.sources);
+    const aPeerChecks = normalizePeerChecks(a?.peerChecks);
     return [{
       id, handle, at, kind, text,
       ...(asStr(a?.scenario, 80) ? { scenario: asStr(a?.scenario, 80)! } : {}),
       ...(asNum(a?.score) !== undefined ? { score: asNum(a?.score)! } : {}),
       ...(aStatus ? { status: aStatus } : {}),
       ...(a?.movedBest === true ? { movedBest: true } : {}),
+      ...(aSources ? { sources: aSources } : {}),
+      ...(aPeerChecks ? { peerChecks: aPeerChecks } : {}),
     }];
   });
 
@@ -1203,7 +1267,14 @@ function normalizeQuest(raw: unknown): QuestView | null {
     const m = asObj(item);
     const id = asStr(m?.id, 120), handle = asStr(m?.handle, 40), at = asNum(m?.at), text = asStr(m?.text, 300);
     const mark: "finding" | "failed-attempt" | "direction" | "question" | "prior-art" | undefined = m?.mark === "finding" || m?.mark === "failed-attempt" || m?.mark === "direction" || m?.mark === "question" || m?.mark === "prior-art" ? m.mark : undefined;
-    return id && handle && at !== undefined && text && mark ? [{ id, handle, at, mark, text }] : [];
+    if (!id || !handle || at === undefined || !text || !mark) return [];
+    const mSources = normalizeSources(m?.sources);
+    const mPeerChecks = normalizePeerChecks(m?.peerChecks);
+    return [{
+      id, handle, at, mark, text,
+      ...(mSources ? { sources: mSources } : {}),
+      ...(mPeerChecks ? { peerChecks: mPeerChecks } : {}),
+    }];
   });
 
   const people = (Array.isArray(q.people) ? q.people : []).flatMap(item => {
@@ -1231,11 +1302,16 @@ function normalizeQuest(raw: unknown): QuestView | null {
     }];
   });
 
+  const qSources = normalizeSources(q.sources);
   return {
     name, goal, noteId, startedBy, startedAt, updatedAt, status, stage,
     ...(asNum(q.aim) !== undefined ? { aim: asNum(q.aim)! } : {}),
     ...(typeof q.aimReached === "boolean" ? { aimReached: q.aimReached } : {}),
+    ...(q.aimChecksPending === true ? { aimChecksPending: true } : {}),
+    ...(q.selfAimReached === true ? { selfAimReached: true } : {}),
     ...(asStr(q.budget, 300) ? { budget: asStr(q.budget, 300)! } : {}),
+    ...(asStr(q.priorArt, 1000) ? { priorArt: asStr(q.priorArt, 1000)! } : {}),
+    ...(qSources ? { sources: qSources } : {}),
     ...(benchmark ? { benchmark } : {}),
     versions, candidates, guards, attempts, marks, people, events,
     ...(dataRequests.length ? { dataRequests } : {}),
@@ -1266,12 +1342,26 @@ export function normalizeQuestsPayload(body: Raw): QuestsPayload {
   };
 }
 
-/** Matches local running Paseo agents to a quest by slug or spaced words in the agent's title. */
-export function matchQuestAgents(questName: string, running: Array<{ agentId: string; title: string; running: boolean }>) {
+/** Matches local Paseo agents to a quest by structured quest labels first, then slug or spaced words in title. */
+export function matchQuestAgents<T extends { agentId: string; title: string; running: boolean; updatedAt?: number; questGroup?: string; questName?: string }>(
+  questName: string,
+  agents: T[],
+  groupId?: string,
+): T[] {
   const slug = questName.toLowerCase();
+  const group = groupId?.toLowerCase().replace(/^#/, "");
   const words = slug.replace(/-/g, " ");
-  return running.filter(a => {
+  const byLabel: T[] = [];
+  const byTitle: T[] = [];
+  for (const a of agents) {
+    if (a.questName) {
+      if (a.questName.toLowerCase() === slug && (!group || !a.questGroup || a.questGroup.toLowerCase() === group)) {
+        byLabel.push(a);
+      }
+      continue;
+    }
     const t = a.title.toLowerCase();
-    return t.includes(slug) || (words.length >= 6 && t.includes(words));
-  }).slice(0, 6);
+    if (t.includes(slug) || (words.length >= 6 && t.includes(words))) byTitle.push(a);
+  }
+  return [...byLabel, ...byTitle].slice(0, 6);
 }

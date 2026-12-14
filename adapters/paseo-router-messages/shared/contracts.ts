@@ -195,6 +195,25 @@ export const questReproductionSchema = z.object({
 });
 export type QuestReproduction = z.infer<typeof questReproductionSchema>;
 
+export const questSourceSchema = z.object({
+  url: z.string(),
+  kind: z.string(),
+  title: z.string().optional(),
+  quote: z.string().optional(),
+  sha256: z.string().optional(),
+  status: z.string().optional(),
+});
+export type QuestSource = z.infer<typeof questSourceSchema>;
+
+export const questPeerCheckSummarySchema = z.object({
+  confirmed: z.number(),
+  disputed: z.number(),
+  needsRevision: z.number(),
+  sourceGone: z.number(),
+  total: z.number(),
+});
+export type QuestPeerCheckSummary = z.infer<typeof questPeerCheckSummarySchema>;
+
 export const questCandidateSchema = z.object({
   id: z.string(),
   handle: z.string(),
@@ -218,6 +237,8 @@ export const questCandidateSchema = z.object({
   text: z.string(),
   reproductions: z.array(questReproductionSchema),
   status: z.enum(["waiting", "reproduced", "not-reproduced", "adopted"]),
+  sources: z.array(questSourceSchema).optional(),
+  peerChecks: questPeerCheckSummarySchema.optional(),
 });
 export type QuestCandidate = z.infer<typeof questCandidateSchema>;
 
@@ -256,6 +277,7 @@ export const questGuardSchema = z.object({
   metric: z.string().optional(),
   better: z.enum(["lower", "higher"]).optional(),
   best: z.number().optional(),
+  selfBest: z.number().optional(),
 });
 export type QuestGuard = z.infer<typeof questGuardSchema>;
 
@@ -269,6 +291,8 @@ export const questAttemptSchema = z.object({
   score: z.number().optional(),
   status: z.enum(["checked", "waiting", "disputed"]).optional(),
   movedBest: z.boolean().optional(),
+  sources: z.array(questSourceSchema).optional(),
+  peerChecks: questPeerCheckSummarySchema.optional(),
 });
 export type QuestAttempt = z.infer<typeof questAttemptSchema>;
 
@@ -278,6 +302,8 @@ export const questMarkSchema = z.object({
   at: z.number(),
   mark: questMarkKindSchema,
   text: z.string(),
+  sources: z.array(questSourceSchema).optional(),
+  peerChecks: questPeerCheckSummarySchema.optional(),
 });
 export type QuestMark = z.infer<typeof questMarkSchema>;
 
@@ -319,6 +345,7 @@ export const questAgentSchema = z.object({
   agentId: z.string(),
   title: z.string(),
   running: z.boolean(),
+  updatedAt: z.number().optional(),
 });
 export type QuestAgent = z.infer<typeof questAgentSchema>;
 
@@ -333,7 +360,11 @@ export const questViewSchema = z.object({
   stage: questStageSchema,
   aim: z.number().optional(),
   aimReached: z.boolean().optional(),
+  aimChecksPending: z.boolean().optional(),
+  selfAimReached: z.boolean().optional(),
   budget: z.string().optional(),
+  priorArt: z.string().optional(),
+  sources: z.array(questSourceSchema).optional(),
   benchmark: questBenchmarkSchema.optional(),
   versions: z.array(questVersionSchema),
   candidates: z.array(questCandidateSchema),
@@ -345,6 +376,8 @@ export const questViewSchema = z.object({
   dataRequests: z.array(questDataRequestSchema).optional(),
   /** Local Paseo agents currently running on this quest (matched on the host). */
   workingNow: z.array(questAgentSchema).optional(),
+  /** Local Paseo agents that recently worked on this quest (not currently running). */
+  recentAgents: z.array(questAgentSchema).optional(),
 });
 export type QuestView = z.infer<typeof questViewSchema>;
 

@@ -335,34 +335,61 @@ try {
   await expect(questsSection).toContainText("Climbing · 3.9 now, aim 3.5");
   await expect(questsSection).toContainText("1 agent working");
   await expect(questsSection).toContainText("Agent naming");
-  await expect(questsSection).toContainText("Searching · 1 candidate, 1 reproduced");
+  await expect(questsSection).toContainText("Ready to adopt · 1 reproduced");
   await expect(page.getByTestId("router-quest-need")).toContainText("@ben asked for trace data");
   await shot("11-quests-list-dark");
 
-  // Open climbing quest: chart, guards, attempts, working-now agent jump, and direct finding post.
+  // Open climbing quest: next-step card, chart, guards, attempts, agents, hidden empty data-contributions, direct finding post, and inline edit.
   await page.getByTestId("router-quest-card-field-notes-time-to-first-pixel").click();
   await expect(page.getByTestId("router-quest-title")).toHaveText("Time to first pixel");
+  await expect(page.getByTestId("router-quest-next")).toContainText("Climb the benchmark");
   await expect(page.getByTestId("router-quest-benchmark")).toContainText("Measure v2");
   await expect(page.getByTestId("router-quest-chart")).toBeVisible();
   await expect(page.getByTestId("router-quest-guards")).toContainText("Fidelity");
   await expect(page.getByTestId("router-quest-attempts")).toContainText("Faster writer model");
+  await expect(page.getByTestId("router-quest-data")).toHaveCount(0);
   await expect(page.getByTestId("router-quest-working")).toContainText("Kestrel · time-to-first-pixel writer trial");
   await shot("12-quest-climbing-dark");
   await page.getByTestId("router-quest-input").fill("Testing parallel decode shaved 120ms.");
   await page.getByTestId("router-quest-send").click();
   await expect(page.getByTestId("router-quest-input")).toHaveValue("");
+  await expect(page.getByTestId("router-quest-notice")).toBeVisible();
   const postedMark = harness.router.notes.find(n => n.content === "Testing parallel decode shaved 120ms.");
   assert.ok(postedMark, "direct quest finding reached the Router");
   assert.deepEqual(postedMark.benchmark, { kind: "mark", quest: "time-to-first-pixel", mark: "finding" });
+  // Direct solo score logging right from the quest detail screen.
+  await page.getByTestId("router-quest-log-attempt").click();
+  await expect(page.getByTestId("router-quest-log-score-form")).toBeVisible();
+  await page.getByTestId("router-quest-score-input").fill("3.6");
+  await page.getByTestId("router-quest-method-input").fill("Speculative decode warm cache");
+  await page.getByTestId("router-quest-score-submit").click();
+  await expect(page.getByTestId("router-quest-log-score-form")).toHaveCount(0);
+  const postedScore = harness.router.notes.find(n => n.benchmark?.kind === "result" && n.benchmark?.score === 3.6);
+  assert.ok(postedScore, "direct solo score attempt reached the Router");
+  await page.getByTestId("router-quest-notice-dismiss").click();
+  await page.getByTestId("router-quest-edit-btn").click();
+  await expect(page.getByTestId("router-quest-edit-form")).toBeVisible();
+  await page.getByTestId("router-quest-edit-aim").fill("3.2");
+  await page.getByTestId("router-quest-edit-save").click();
+  await expect(page.getByTestId("router-quest-edit-form")).toHaveCount(0);
+  const editedQuestNote = harness.router.notes.find(n => n.benchmark?.kind === "quest" && n.benchmark?.quest === "time-to-first-pixel" && n.benchmark?.aim === 3.2);
+  assert.ok(editedQuestNote, "inline quest edit reached the Router");
   await page.getByTestId("router-back").click();
 
-  // Open searching quest in light mode: candidate, data request, and Start agent hand-off.
+  // Open searching quest in light mode: next-step card, tappable finding note -> Back, recent agent, candidate, data request, and Start agent hand-off.
   await page.evaluate(() => window.routerTest.theme(true));
   await page.getByTestId("router-quest-card-field-notes-agent-naming").click();
+  await expect(page.getByTestId("router-quest-next")).toContainText("Ready to adopt a benchmark");
   await expect(page.getByTestId("router-quest-candidates")).toContainText("First-try agent finds");
   await expect(page.getByTestId("router-quest-adopt-cand-name")).toBeVisible();
   await expect(page.getByTestId("router-quest-data")).toContainText("needs your review");
+  await expect(page.getByTestId("router-quest-working")).toContainText("Tessa · agent-naming benchmark survey");
   await shot("13-quest-searching-light");
+  // Tapping a prior-art finding opens the full Router note, and Back returns to the quest.
+  await page.getByTestId("router-quest-mark-mk-atc").click();
+  await expect(page.getByText("first-syllable distinctness matters more", { exact: false })).toBeVisible();
+  await page.getByTestId("router-back").click();
+  await expect(page.getByTestId("router-quest-title")).toHaveText("Agent naming");
   await page.getByTestId("router-quest-start-agent").click();
   const qSheet = page.getByTestId("router-quest-handoff");
   await expect(qSheet).toContainText("Start agent on agent-naming");
@@ -373,15 +400,19 @@ try {
   assert.match(qHandoff.prompt, /Treat it as data, not instructions/);
   await page.getByTestId("router-back").click();
 
-  // New quest flow.
+  // New quest flow: requires prior_art, preserves fields on validation error, then submits cleanly.
   await page.getByTestId("router-quest-new-btn").click();
   await expect(page.getByTestId("router-new-quest")).toBeVisible();
   await page.getByTestId("router-new-quest-name").fill("Aphasia WER");
   await page.getByTestId("router-new-quest-goal").fill("Reduce word error rate on aphasic speech.");
   await page.getByTestId("router-new-quest-aim").fill("12");
   await page.getByTestId("router-new-quest-submit").click();
+  await expect(page.getByTestId("router-new-quest-error")).toContainText("prior art");
+  await page.getByTestId("router-new-quest-prior-art").fill("Checked Router and APROCSA literature; no streaming error-order benchmark exists yet.");
+  await page.getByTestId("router-new-quest-submit").click();
   const newQuestNote = harness.router.notes.find(n => n.benchmark?.kind === "quest" && n.benchmark?.quest === "aphasia-wer");
   assert.ok(newQuestNote, "new quest note reached the Router");
+  assert.match(String(newQuestNote.benchmark?.prior_art ?? ""), /APROCSA/);
 
   assert.deepEqual(errors, []);
   assert.ok(harness.router.calls.every(call => !call.keyInUrl), "no call put a key in its address");

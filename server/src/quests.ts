@@ -99,6 +99,8 @@ export interface QuestGuard {
   metric?: string;
   better?: Better;
   best?: number;
+  /** Best unverified (waiting) score on this guard scenario when it beats `best` or no checked score exists yet. */
+  selfBest?: number;
 }
 
 export interface QuestAttempt {
@@ -158,8 +160,12 @@ export interface QuestView {
   status: QuestStatus;
   stage: QuestStage;
   aim?: number;
-  /** Set once the benchmark has a checked best: whether it is at least as good as the aim. */
+  /** Set once the benchmark has a checked best: true only when it meets the aim, clears minGain above baseline, and every guard has a checked score. */
   aimReached?: boolean;
+  /** True when the checked best meets the aim score, but minGain or required guard checks are still outstanding. */
+  aimChecksPending?: boolean;
+  /** True when an unverified self-checked best meets the aim score (solo hill-climbing progress; never implies verified completion). */
+  selfAimReached?: boolean;
   budget?: string;
   priorArt?: string;
   sources?: NoteSource[];
@@ -335,9 +341,16 @@ export function computeQuests(entries: JournalEntry[], admins: Iterable<string>,
 
     const guards: QuestGuard[] = (fields.guards ?? []).map(g => {
       const s = scenarios.get(g);
-      return s
-        ? { scenario: g, defined: true, title: s.fields.title, metric: s.fields.metric, better: s.fields.better, best: s.best?.score }
-        : { scenario: g, defined: false };
+      if (!s) return { scenario: g, defined: false };
+      const topWaiting = s.results.find(r => r.status === 'waiting');
+      const guardSelfBest = topWaiting && (!s.best
+        || (s.fields.better === 'lower' ? topWaiting.score < s.best.score - EPS : topWaiting.score > s.best.score + EPS))
+        ? topWaiting.score
+        : undefined;
+      return {
+        scenario: g, defined: true, title: s.fields.title, metric: s.fields.metric, better: s.fields.better, best: s.best?.score,
+        ...(guardSelfBest !== undefined ? { selfBest: guardSelfBest } : {}),
+      };
     });
 
     const adopted = new Set(versions.map(v => v.scenario));
@@ -400,6 +413,19 @@ export function computeQuests(entries: JournalEntry[], admins: Iterable<string>,
     }
 
     const best = benchmark?.best?.score;
+    const scoreMeetsAim = fields.aim !== undefined && benchmark !== undefined && best !== undefined
+      && atLeastAsGood(benchmark.better, best, fields.aim);
+    const clearsMinGain = !(benchmark?.minGain !== undefined && benchmark.minGain > 0 && benchmark.baseline !== undefined && best !== undefined
+      && Math.abs(best - benchmark.baseline) <= benchmark.minGain + EPS);
+    const allGuardsChecked = guards.every(g => g.defined && g.best !== undefined);
+    const aimReached = fields.aim !== undefined && benchmark !== undefined && best !== undefined
+      ? scoreMeetsAim && clearsMinGain && allGuardsChecked
+      : undefined;
+    const aimChecksPending = scoreMeetsAim && !aimReached ? true : undefined;
+    const selfAimReached = fields.aim !== undefined && benchmark?.selfBest !== undefined
+      && atLeastAsGood(benchmark.better, benchmark.selfBest.score, fields.aim)
+      ? true
+      : undefined;
     const defSourcesEntry = [...def.versions].reverse().find(v => sourcesOf(v).length > 0);
     const defSources = defSourcesEntry ? sourcesOf(defSourcesEntry) : [];
     views.push({
@@ -407,7 +433,9 @@ export function computeQuests(entries: JournalEntry[], admins: Iterable<string>,
       updatedAt: Math.max(...related.map(r => r.at)),
       status, stage,
       ...(fields.aim !== undefined ? { aim: fields.aim } : {}),
-      ...(fields.aim !== undefined && benchmark && best !== undefined ? { aimReached: atLeastAsGood(benchmark.better, best, fields.aim) } : {}),
+      ...(aimReached !== undefined ? { aimReached } : {}),
+      ...(aimChecksPending ? { aimChecksPending } : {}),
+      ...(selfAimReached ? { selfAimReached } : {}),
       ...(fields.budget ? { budget: fields.budget } : {}),
       ...(fields.priorArt ? { priorArt: fields.priorArt } : {}),
       ...(defSources.length ? { sources: defSources } : {}),
@@ -567,7 +595,10 @@ function benchmarkLine(quest: QuestView): string {
       : 'Searching: no candidate benchmark yet.';
   }
   const facts = [`${b.metric}, ${b.better} is better`];
-  if (b.selfChecked) facts.push('self-checked, waiting for reproduction');
+  if (b.selfChecked) {
+    const candId = quest.versions[0]?.candidate;
+    facts.push(candId ? `self-checked, waiting for reproduction (candidate ${candId})` : 'self-checked, waiting for reproduction');
+  }
   facts.push(b.best
     ? `best ${formatScore(b.best.score)} by @${b.best.handle}${b.best.replicated ? ', replicated' : ''}`
     : b.selfBest
@@ -575,7 +606,13 @@ function benchmarkLine(quest: QuestView): string {
       : 'no checked result yet');
   if (b.best && b.selfBest) facts.push(`self-checked ${formatScore(b.selfBest.score)} by @${b.selfBest.handle} (unverified)`);
   if (b.baseline !== undefined) facts.push(`baseline ${formatScore(b.baseline)}`);
-  if (quest.aim !== undefined) facts.push(`aim ${formatScore(quest.aim)}${quest.aimReached ? ' (reached)' : ''}`);
+  if (quest.aim !== undefined) {
+    const aimTag = quest.aimReached ? ' (reached)'
+      : quest.aimChecksPending ? ' (score met · checks pending)'
+      : quest.selfAimReached ? ' (self-checked met)'
+      : '';
+    facts.push(`aim ${formatScore(quest.aim)}${aimTag}`);
+  }
   if (b.waiting) facts.push(`${b.waiting} waiting for a check`);
   return `Benchmark${quest.versions.length > 1 ? ` (version ${quest.versions.length})` : ''}: "${b.title}" (${b.scenario}): ${facts.join(' · ')}`;
 }
@@ -583,7 +620,7 @@ function benchmarkLine(quest: QuestView): string {
 function guardLine(quest: QuestView): string | undefined {
   if (!quest.guards.length) return undefined;
   return `Must not get worse: ${quest.guards.map(g => g.defined
-    ? `"${g.title}" (${g.scenario}) ${g.best !== undefined ? `best ${formatScore(g.best)}` : 'no checked result yet'}`
+    ? `"${g.title}" (${g.scenario}) ${g.best !== undefined ? `best ${formatScore(g.best)}` : g.selfBest !== undefined ? `self-checked ${formatScore(g.selfBest)} (unverified)` : 'no checked result yet'}`
     : `${g.scenario} (no such scenario yet)`).join('; ')}`;
 }
 
@@ -632,9 +669,16 @@ export function renderQuests(quests: QuestView[], opts: { group: string; quest?:
     const people = peopleLine(quest);
     if (people) lines.push(`  ${people}`);
     if (!opts.quest) {
-      const latest = [...quest.marks.map(m => ({ at: m.at, text: `@${m.handle} ${m.mark.replace('-', ' ')}: "${m.text}"` })),
-        ...quest.attempts.filter(a => a.kind === 'result').map(a => ({ at: a.at, text: `@${a.handle} result ${formatScore(a.score!)} (${a.status}): "${a.text}"` }))]
-        .sort((a, b) => b.at - a.at)[0];
+      const latest = [
+        ...quest.marks.map(m => ({ at: m.at, text: `@${m.handle} ${m.mark.replace('-', ' ')}: "${m.text}"` })),
+        ...quest.attempts.filter(a => a.kind === 'result').map(a => ({ at: a.at, text: `@${a.handle} result ${formatScore(a.score!)} (${a.status}): "${a.text}"` })),
+        ...quest.candidates.map(c => ({ at: c.at, text: `@${c.handle} proposed candidate "${c.fields.title}" (baseline ${formatScore(c.fields.baseline)})` })),
+        ...quest.candidates.flatMap(c => c.reproductions.map(r => ({
+          at: r.at,
+          text: `@${r.handle} ${r.confirms ? 'reproduced' : 'measured without reproducing'} "${c.fields.title}" (${formatScore(r.score)})`,
+        }))),
+        ...quest.versions.map(v => ({ at: v.at, text: `@${v.adoptedBy} adopted "${v.scenario}"${v.selfChecked ? ' (self-checked)' : ''}` })),
+      ].sort((a, b) => b.at - a.at)[0];
       if (latest) lines.push(`  Latest: ${day(latest.at)} ${latest.text}`);
       continue;
     }

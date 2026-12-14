@@ -34,6 +34,20 @@ export interface Outgoing {
   status: "saving" | "saved" | "failed"; error?: string; message?: Message;
   notice?: { noticeId: string; noticeSha256: string } | null; reported?: boolean;
 }
+/** Honest inline sharing notice for a quest note posted directly from the quest UI. */
+export interface QuestNotice {
+  entryId: string;
+  groupId: string;
+  text: string;
+  audience: string;
+  preview?: string;
+  notice: { noticeId: string; noticeSha256: string } | null;
+  state: "sending" | "waiting" | "sent" | "unseen" | "held";
+  undoUntil?: number;
+  publishAt?: number;
+  reported: boolean;
+  error?: string;
+}
 export interface State {
   route: Route;
   data: Full | null;
@@ -58,6 +72,8 @@ export interface State {
   handoff: Message | null;
   /** A quest action being handed to one of the person's agents. */
   questHandoff: QuestHandoff | null;
+  /** Latest quest note's inline sharing notice, rendered before `shown` is recorded. */
+  questNotice: QuestNotice | null;
 }
 
 const POLL_MS = 2500;
@@ -89,7 +105,7 @@ const clientId = () => `rm-${Date.now().toString(36)}-${(++ids).toString(36)}-${
 export class Store {
   private state: State = {
     route: { view: "list" }, data: null, dataRoute: "", live: { state: "connecting", updatedAt: null }, error: null, errorCode: null,
-    outgoing: [], drafts: {}, replyTo: {}, limit: 80, divider: null, flash: null, alert: null, handoff: null, questHandoff: null,
+    outgoing: [], drafts: {}, replyTo: {}, limit: 80, divider: null, flash: null, alert: null, handoff: null, questHandoff: null, questNotice: null,
   };
   /** Messages already popped up, or already there when the column first read them, so each pops up once at most. */
   private alerted = new Set<string>();
@@ -350,21 +366,138 @@ export class Store {
     return this.source.people({ query }).catch(() => ({ ok: false as const, code: "unreachable" as const, message: "Couldn't search right now." }));
   }
 
-  /** Posts a validated quest note directly to the Router (requires server REST benchmark support). */
+  /**
+   * Posts a validated quest note directly to the Router (requires server REST benchmark support).
+   * Does not record `shown` until the inline sharing notice has rendered on screen.
+   */
   async postQuestNote(groupId: string, text: string, benchmark: Record<string, unknown>) {
     if (!this.source?.questNote) return { ok: false as const, message: "Direct quest posting isn't available here." };
-    const result = await this.source.questNote({ groupId, text: text.trim(), benchmark, clientId: clientId() })
+    const clean = text.trim();
+    const result = await this.source.questNote({ groupId, text: clean, benchmark, clientId: clientId() })
       .catch(() => ({ ok: false as const, code: "unreachable" as const, message: "Couldn't reach this machine." }));
     if (!result.ok) {
       this.flash(result.message, "error");
       return { ok: false as const, message: result.message };
     }
-    if (result.notice) {
-      await this.source.shown({ entryId: result.message.id, ...result.notice }).catch(() => {});
-    }
-    this.flash(result.preview ?? `Posted to #${groupId}.`, "info");
+    const questNotice: QuestNotice = {
+      entryId: result.message.id,
+      groupId,
+      text: clean,
+      audience: result.message.audience || `#${groupId}`,
+      preview: result.preview,
+      notice: result.notice,
+      state: result.message.state,
+      undoUntil: result.message.undoUntil,
+      publishAt: result.message.publishAt,
+      reported: !result.notice,
+    };
+    this.set({ questNotice });
     this.schedule(150);
-    return { ok: true as const, preview: result.preview };
+    return { ok: true as const, entryId: result.message.id, preview: result.preview, state: result.message.state, undoUntil: result.message.undoUntil };
+  }
+
+  /** Called by the rendered QuestNoticeBanner after the sharing notice is on screen. */
+  async reportQuestNotice(entryId: string) {
+    const qn = this.state.questNotice;
+    if (!this.source || !qn || qn.entryId !== entryId || qn.reported || !qn.notice) return;
+    this.set({ questNotice: { ...qn, reported: true, error: undefined } });
+    const shown = await this.source.shown({ entryId, ...qn.notice }).catch(() => null);
+    const current = this.state.questNotice;
+    if (!current || current.entryId !== entryId) return;
+    if (!shown?.ok) {
+      this.set({
+        questNotice: {
+          ...current,
+          reported: false,
+          error: shown?.message ?? "Saved privately — couldn't record the sharing notice.",
+        },
+      });
+      return;
+    }
+    this.set({
+      questNotice: {
+        ...current,
+        reported: true,
+        error: undefined,
+        state: shown.state,
+        ...(shown.undoUntil ? { undoUntil: shown.undoUntil } : {}),
+        ...(shown.publishAt ? { publishAt: shown.publishAt } : {}),
+      },
+    });
+    this.schedule(150);
+    if (shown.state === "sending" && shown.undoUntil) {
+      const waitMs = Math.max(400, shown.undoUntil - Date.now() + 800);
+      setTimeout(() => {
+        if (this.disposed) return;
+        const latest = this.state.questNotice;
+        if (latest && latest.entryId === entryId && latest.state === "sending") {
+          this.set({ questNotice: { ...latest, state: "sent", undoUntil: undefined } });
+        }
+        this.schedule(0);
+      }, waitMs);
+    }
+  }
+
+  retryQuestNotice() {
+    const qn = this.state.questNotice;
+    if (!qn || !qn.notice) return;
+    this.set({ questNotice: { ...qn, reported: false, error: undefined } });
+    void this.reportQuestNotice(qn.entryId);
+  }
+
+  async undoQuestNotice() {
+    const qn = this.state.questNotice;
+    if (!this.source || !qn) return null;
+    const result = await this.source.undo({ entryId: qn.entryId }).catch(() => null);
+    if (!result?.ok) {
+      const msg = result?.message ?? "Couldn't undo. Check the note before trying again.";
+      if (this.state.questNotice?.entryId === qn.entryId) this.set({ questNotice: { ...this.state.questNotice, error: msg } });
+      this.flash(msg, "error");
+      return null;
+    }
+    this.set({ questNotice: null });
+    this.flash("Not sent. The note was deleted before publishing.", "info");
+    this.schedule(0);
+    return qn.text;
+  }
+
+  async publishQuestNotice() {
+    const qn = this.state.questNotice;
+    if (!this.source || !qn) return;
+    const result = await this.source.publish({
+      entryId: qn.entryId,
+      ...(qn.notice ? { noticeId: qn.notice.noticeId, noticeSha256: qn.notice.noticeSha256 } : {}),
+    }).catch(() => null);
+    if (!result?.ok) {
+      const msg = result?.message ?? "Couldn't publish it. Try again.";
+      if (this.state.questNotice?.entryId === qn.entryId) this.set({ questNotice: { ...this.state.questNotice, error: msg } });
+      this.flash(msg, "error");
+      return;
+    }
+    if (this.state.questNotice?.entryId === qn.entryId) {
+      this.set({ questNotice: { ...this.state.questNotice, state: "sent", error: undefined, undoUntil: undefined } });
+    }
+    this.flash("Published.", "info");
+    this.schedule(0);
+  }
+
+  async deleteQuestNotice() {
+    const qn = this.state.questNotice;
+    if (!this.source || !qn) return;
+    const result = await this.source.remove({ entryId: qn.entryId }).catch(() => null);
+    if (!result?.ok) {
+      const msg = result?.message ?? "Couldn't delete it. Try again.";
+      if (this.state.questNotice?.entryId === qn.entryId) this.set({ questNotice: { ...this.state.questNotice, error: msg } });
+      this.flash(msg, "error");
+      return;
+    }
+    this.set({ questNotice: null });
+    this.flash("Deleted.", "info");
+    this.schedule(0);
+  }
+
+  dismissQuestNotice() {
+    if (this.state.questNotice) this.set({ questNotice: null });
   }
 
   flash(text: string, tone: "info" | "error") {

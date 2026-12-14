@@ -9,11 +9,18 @@ import { FakeRouter } from "./fake-router";
 import { KEYS } from "./harness";
 import {
   adoptCandidateHandoff, benchmarkSeries, createQuestHandoff, dataRequestHandoff, logAttemptHandoff,
-  postMarkHandoff, proposeBenchmarkHandoff, questTitle, reproduceCandidateHandoff, slugifyQuest, startQuestHandoff,
+  postMarkHandoff, proposeBenchmarkHandoff, questNextStep, questTitle, reproduceCandidateHandoff,
+  reproduceGroupMessage, slugifyQuest, startQuestHandoff, updateQuestHandoff,
 } from "../client/quest-handoff";
+import { Store, type Source } from "../client/store";
 import type { QuestCandidate, QuestView } from "../shared/contracts";
 
-function makeService(router: FakeRouter, now: () => number, runningAgents: Array<{ agentId: string; title: string; running: boolean }> = []) {
+function makeService(
+  router: FakeRouter,
+  now: () => number,
+  runningAgents: Array<{ agentId: string; title: string; running: boolean; updatedAt?: number }> = [],
+  recentAgents: Array<{ agentId: string; title: string; running: boolean; updatedAt?: number }> = [],
+) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "router-quests-test-"));
   const reads = new ReadState(path.join(dir, "read.json"), now);
   const service = new RouterMessages({
@@ -24,7 +31,7 @@ function makeService(router: FakeRouter, now: () => number, runningAgents: Array
     now,
     settings: async () => ({ sendNow: true, undoSeconds: 0 }),
     hotMs: 1000, warmMs: 2000, coolMs: 60_000, questsMs: 30_000, pauseMs: 0,
-    chats: { chatOf: () => undefined, runningAgents: () => runningAgents, revision: () => 0 },
+    chats: { chatOf: () => undefined, runningAgents: () => runningAgents, recentAgents: () => recentAgents, revision: () => 0 },
   });
   return { service, cleanup: () => { service.close(); fs.rmSync(dir, { recursive: true, force: true }); } };
 }
@@ -90,10 +97,18 @@ describe("quests server polling, normalization, and direct posting", () => {
       capabilities: { questWrites: true, soloQuests: true, questTraceRequests: true },
       groups: [{ groupId: "field-notes", name: "field notes", viewerIsAdmin: true, memberCount: 2, quests: [SAMPLE_QUEST] }],
     };
-    const { service, cleanup } = makeService(router, () => t, [
-      { agentId: "ag-1", title: "Soren · agent-naming benchmark pass", running: true },
-      { agentId: "ag-2", title: "Unrelated task", running: true },
-    ]);
+    const { service, cleanup } = makeService(
+      router,
+      () => t,
+      [
+        { agentId: "ag-1", title: "Soren · agent-naming benchmark pass", running: true },
+        { agentId: "ag-2", title: "Unrelated task", running: true },
+      ],
+      [
+        { agentId: "ag-1", title: "Soren · agent-naming benchmark pass", running: false, updatedAt: t - 5000 },
+        { agentId: "ag-3", title: "Tessa · Agent-naming quest benchmark", running: false, updatedAt: t - 60_000 },
+      ],
+    );
     try {
       const r1 = await service.sync({ home: true, limit: 50, pace: "open" });
       assert.ok(r1.ok && "quests" in r1 && r1.quests);
@@ -102,6 +117,8 @@ describe("quests server polling, normalization, and direct posting", () => {
       assert.equal(q!.name, "agent-naming");
       assert.equal(q!.workingNow?.length, 1);
       assert.equal(q!.workingNow![0]!.agentId, "ag-1");
+      assert.equal(q!.recentAgents?.length, 1);
+      assert.equal(q!.recentAgents![0]!.agentId, "ag-3");
       assert.equal(router.calls.filter(c => c.path === "/api/quests").length, 1);
 
       // 10s later: should NOT poll /api/quests again yet (30s gentle interval).
@@ -121,6 +138,11 @@ describe("quests server polling, normalization, and direct posting", () => {
         assert.match(posted.preview ?? "", /Quest "agent-naming"/);
         const saved = router.notes.find(n => n.id === posted.message.id);
         assert.deepEqual(saved?.benchmark, { kind: "mark", quest: "agent-naming", mark: "finding" });
+        if (posted.notice) {
+          const shown = await service.shown({ entryId: posted.message.id, ...posted.notice });
+          assert.equal(shown.ok, true);
+        }
+        assert.equal(router.calls.filter(c => c.path === "/api/quests").length, 2, "publishing a quest note refreshes /api/quests right away");
       }
       assert.ok(router.calls.every(c => !c.keyInUrl));
     } finally { cleanup(); }
@@ -137,8 +159,32 @@ describe("quests server polling, normalization, and direct posting", () => {
     const matched = matchQuestAgents("time-to-first-pixel", [
       { agentId: "1", title: "Kestrel · time to first pixel", running: true },
       { agentId: "2", title: "Miro · cue styles", running: true },
-    ]);
-    assert.deepEqual(matched.map(m => m.agentId), ["1"]);
+      { agentId: "3", title: "Ivor · pulse trial 2", running: true, questGroup: "lab", questName: "time-to-first-pixel" },
+      { agentId: "4", title: "Other group agent", running: true, questGroup: "other", questName: "time-to-first-pixel" },
+    ], "lab");
+    assert.deepEqual(matched.map(m => m.agentId), ["3", "1"], "matches structured quest labels first, respecting group, then title fallback");
+
+    const rich = normalizeQuestsPayload({
+      viewer: "ada",
+      capabilities: { questWrites: true, soloQuests: true, questTraceRequests: false },
+      groups: [{
+        groupId: "lab", name: "lab", viewerIsAdmin: true, memberCount: 1,
+        quests: [{
+          ...SAMPLE_QUEST,
+          priorArt: "Checked Router and CAP 704 call-sign guidance.",
+          sources: [{ url: "https://example.org/paper", kind: "paper", title: "Call-sign study" }],
+          aimChecksPending: true,
+          selfAimReached: true,
+          guards: [{ scenario: "accuracy", defined: true, title: "Accuracy", selfBest: 92 }],
+        }],
+      }],
+    });
+    const rq = rich.groups[0]!.quests[0]!;
+    assert.equal(rq.priorArt, "Checked Router and CAP 704 call-sign guidance.");
+    assert.equal(rq.sources?.[0]?.title, "Call-sign study");
+    assert.equal(rq.aimChecksPending, true);
+    assert.equal(rq.selfAimReached, true);
+    assert.equal(rq.guards[0]?.selfBest, 92);
   });
 });
 
@@ -168,6 +214,127 @@ describe("quest UI helpers and prompt hand-offs", () => {
     assert.match(logAttemptHandoff("field-notes", SAMPLE_QUEST).buildPrompt(""), /kind: "result"/);
     assert.match(dataRequestHandoff("field-notes", SAMPLE_QUEST).buildPrompt(""), /router_trace_access/);
     assert.match(postMarkHandoff("field-notes", SAMPLE_QUEST, "finding", "Test finding").buildPrompt(""), /kind: "mark"/);
-    assert.match(createQuestHandoff("field-notes", { name: "new-q", goal: "Win" }).buildPrompt(""), /"quest":"new-q"/);
+    assert.match(createQuestHandoff("field-notes", { name: "new-q", goal: "Win", priorArt: "Checked Router and literature; nothing yet." }).buildPrompt(""), /"prior_art":"Checked Router and literature; nothing yet\."/);
+    assert.match(createQuestHandoff("field-notes", { name: "new-q", goal: "Win" }).buildPrompt(""), /router_search.*prior_art/);
+    assert.match(reproduceGroupMessage("field-notes", SAMPLE_QUEST, cand), /#field-notes.*first-try-pointing.*note c1/);
+    assert.match(updateQuestHandoff("field-notes", SAMPLE_QUEST, { status: "done", note: "Shipped!" }).buildPrompt(""), /"status":"done"/);
+
+    // Custom read-only instruction must never be contradicted by hardcoded posting commands.
+    const readOnly = reproduceCandidateHandoff("field-notes", SAMPLE_QUEST, cand).buildPrompt("Read only. Do not run or post anything.");
+    assert.match(readOnly, /^Read only\. Do not run or post anything\./);
+    assert.match(readOnly, /Do not run experiments or post to Router unless that instruction asks you to/);
+    assert.ok(!readOnly.includes("Once you measure it independently, post to"), "must not append imperative posting footer on custom asks");
+    assert.deepEqual(start.questLabels, { "quest.group": "field-notes", "quest.name": "agent-naming" });
+  });
+
+  it("computes clear state-aware next steps across every quest stage including solo and post-solo reproduction", () => {
+    const baseSearching: QuestView = { ...SAMPLE_QUEST, stage: "searching", benchmark: undefined, candidates: [] };
+    const opts = { groupId: "field-notes", viewerHandle: "ada", isAdmin: true, canSoloAdopt: true, memberCount: 3 };
+
+    assert.equal(questNextStep(baseSearching, opts).kind, "propose");
+
+    const myWaiting: QuestCandidate = {
+      id: "c-mine", handle: "ada", at: 1200, text: "Candidate", reproductions: [], status: "waiting",
+      fields: { scenario: "name-eval", title: "Name eval", metric: "score", better: "higher", baseline: 0.54, howToScore: "Run eval" },
+    };
+    const waitingMine = questNextStep({ ...baseSearching, candidates: [myWaiting] }, opts);
+    assert.equal(waitingMine.kind, "waiting-reproduction");
+    assert.match(waitingMine.headline, /Waiting for another member to reproduce/);
+
+    // In a 1-person solo group, waiting on yourself immediately becomes adopt-solo-ready.
+    const soloReady = questNextStep({ ...baseSearching, candidates: [myWaiting] }, { ...opts, memberCount: 1 });
+    assert.equal(soloReady.kind, "adopt-solo-ready");
+    assert.match(soloReady.headline, /Adopt solo/);
+
+    // After solo adoption, a second member still sees reproduce-adopted so Reproduce never disappears.
+    const soloAdopted: QuestView = {
+      ...SAMPLE_QUEST,
+      benchmark: { ...SAMPLE_QUEST.benchmark!, selfChecked: true, best: undefined },
+      versions: [{ scenario: "first-try-pointing", candidate: "c-mine", noteId: "ad1", adoptedBy: "ada", at: 1500, current: true, selfChecked: true }],
+      candidates: [{ ...myWaiting, status: "adopted" }],
+    };
+    const peerAfterSolo = questNextStep(soloAdopted, { ...opts, viewerHandle: "ben", isAdmin: false });
+    assert.equal(peerAfterSolo.kind, "reproduce-adopted");
+    assert.equal(peerAfterSolo.targetCandidate?.id, "c-mine");
+
+    // When score meets aim but guards/minGain are still pending, do not prompt Mark done.
+    const pendingAim = questNextStep({ ...SAMPLE_QUEST, aimReached: false, aimChecksPending: true }, opts);
+    assert.equal(pendingAim.kind, "aim-pending");
+    assert.match(pendingAim.headline, /checks pending/i);
+
+    const peerWaiting = questNextStep({ ...baseSearching, candidates: [{ ...myWaiting, handle: "ben" }] }, opts);
+    assert.equal(peerWaiting.kind, "reproduce");
+    assert.match(peerWaiting.detail, /@ben/);
+
+    const reproduced: QuestCandidate = {
+      ...myWaiting, status: "reproduced",
+      reproductions: [{ id: "r1", handle: "ben", at: 1300, score: 0.55, confirms: true }],
+    };
+    const readyAdopt = questNextStep({ ...baseSearching, candidates: [reproduced] }, opts);
+    assert.equal(readyAdopt.kind, "adopt-reproduced");
+    assert.match(readyAdopt.cardSubtitle, /Ready to adopt/);
+
+    const failedCand = questNextStep({ ...baseSearching, candidates: [{ ...myWaiting, status: "not-reproduced" }] }, opts);
+    assert.equal(failedCand.kind, "retry-candidate");
+
+    assert.equal(questNextStep(SAMPLE_QUEST, opts).kind, "climb");
+    assert.equal(questNextStep({ ...SAMPLE_QUEST, aimReached: true }, opts).kind, "aim-reached");
+    assert.equal(questNextStep({ ...SAMPLE_QUEST, stage: "done", status: "done" }, opts).kind, "finished");
+    assert.equal(questNextStep({ ...SAMPLE_QUEST, stage: "stopped", status: "stopped" }, opts).kind, "finished");
+  });
+
+  it("does not record sharing notice before display and exposes retry/delete when recording fails", async () => {
+    const store = new Store(60_000);
+    let shownCalls = 0;
+    let failShown = true;
+    const fakeSource: Source = {
+      sync: async () => ({ ok: true, unchanged: true, version: 1, live: { state: "live", updatedAt: 1 } }),
+      send: async () => ({ ok: false, code: "invalid", message: "unused" }),
+      shown: async () => {
+        shownCalls++;
+        if (failShown) return { ok: false, code: "unreachable", message: "Router timed out while recording notice." };
+        return { ok: true, state: "sending", undoUntil: Date.now() + 5000 };
+      },
+      undo: async () => ({ ok: true }),
+      publish: async () => ({ ok: true }),
+      remove: async () => ({ ok: true }),
+      read: async () => ({ ok: true }),
+      people: async () => ({ ok: true, people: [] }),
+      questNote: async () => ({
+        ok: true,
+        message: {
+          id: "qn-1", conversation: "group:field-notes", author: { handle: "ada", label: "Ada", me: true },
+          ts: 1, text: "Finding text", replies: 0, state: "unseen", audience: "#field-notes",
+          forMe: false, canReply: true, url: "https://router.test/e/qn-1",
+        },
+        notice: { noticeId: "notice-qn-1", noticeSha256: "a".repeat(64) },
+        preview: 'Quest "agent-naming": a finding.',
+      }),
+    };
+    store.attach(fakeSource);
+    try {
+      const posted = await store.postQuestNote("field-notes", "Finding text", { kind: "mark", quest: "agent-naming", mark: "finding" });
+      assert.equal(posted.ok, true);
+      assert.equal(shownCalls, 0, "postQuestNote must NOT call shown() before the inline notice renders");
+      assert.equal(store.getState().questNotice?.entryId, "qn-1");
+      assert.equal(store.getState().questNotice?.reported, false);
+
+      // Simulate rendered notice reporting shown() and failing: must show error and stay unreported.
+      await store.reportQuestNotice("qn-1");
+      assert.equal(shownCalls, 1);
+      assert.equal(store.getState().questNotice?.reported, false);
+      assert.match(store.getState().questNotice?.error ?? "", /timed out/i);
+
+      // Retry succeeds using the same entryId/noticeId and moves to sending with undoUntil.
+      failShown = false;
+      store.retryQuestNotice();
+      await new Promise(r => setTimeout(r, 20));
+      assert.equal(shownCalls, 2);
+      assert.equal(store.getState().questNotice?.reported, true);
+      assert.equal(store.getState().questNotice?.state, "sending");
+      assert.equal(store.getState().questNotice?.error, undefined);
+    } finally {
+      store.dispose();
+    }
   });
 });

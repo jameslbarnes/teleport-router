@@ -1,4 +1,4 @@
-import { createElement, useMemo, useState, type ReactNode } from "react";
+import { createElement, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Platform, Pressable, ScrollView, Text, TextInput as NativeTextInput, View } from "react-native";
 import * as hostUi from "@getpaseo/plugin/client/ui";
 import type {
@@ -7,9 +7,10 @@ import type {
 import { alpha, initials, shortWhen, tint, type Colors } from "./format";
 import {
   adoptCandidateHandoff, benchmarkSeries, createQuestHandoff, dataRequestHandoff, formatScore, logAttemptHandoff, postMarkHandoff,
-  proposeBenchmarkHandoff, questTitle, reproduceCandidateHandoff, slugifyQuest, startQuestHandoff,
+  proposeBenchmarkHandoff, questNextStep, questTitle, reproduceCandidateHandoff, reproduceGroupMessage, slugifyQuest, startQuestHandoff,
+  updateQuestHandoff,
 } from "./quest-handoff";
-import { newElsewhere, type State, type Store } from "./store";
+import { newElsewhere, type QuestNotice, type State, type Store } from "./store";
 
 const HostIcon = (hostUi as { Icon?: (props: { name: string; size?: number; color?: string }) => ReactNode }).Icon;
 const HostTextInput = (hostUi as unknown as { TextInput?: typeof NativeTextInput }).TextInput ?? NativeTextInput;
@@ -102,6 +103,78 @@ function BenchmarkChart({ quest, colors }: { quest: QuestView; colors: Colors })
   </View>;
 }
 
+/**
+ * Honest inline sharing notice for direct quest writes.
+ * Only reports `shown` to the Router after this banner has rendered on screen.
+ */
+export function QuestNoticeBanner({ notice, store, colors }: { notice: QuestNotice; store: Store; colors: Colors }) {
+  useEffect(() => {
+    if (notice.reported || notice.error || !notice.notice) return;
+    let cancelled = false;
+    const report = () => { if (!cancelled) void store.reportQuestNotice(notice.entryId); };
+    if (typeof requestAnimationFrame === "function") {
+      const id = requestAnimationFrame(() => requestAnimationFrame(report));
+      return () => { cancelled = true; cancelAnimationFrame(id); };
+    }
+    report();
+    return () => { cancelled = true; };
+  }, [notice.entryId, notice.reported, notice.error, notice.notice, store]);
+
+  const statusLabel = notice.error
+    ? "Saved privately · notice failed"
+    : !notice.reported && notice.notice
+      ? "Recording sharing notice…"
+      : notice.state === "sending"
+        ? "Sending · undo available"
+        : notice.state === "sent"
+          ? "Published"
+          : notice.state === "held"
+            ? "Held for review"
+            : "Waiting to publish";
+
+  const tone = notice.error
+    ? colors.statusDanger
+    : notice.state === "sent"
+      ? (colors.statusSuccess || colors.accent)
+      : notice.state === "held" || notice.state === "waiting" || notice.state === "unseen"
+        ? colors.statusWarning
+        : colors.accent;
+
+  return <View testID="router-quest-notice" accessibilityLiveRegion="polite"
+    style={{ marginHorizontal: 10, marginTop: 8, marginBottom: 4, padding: 10, borderRadius: 8, backgroundColor: colors.surface1, borderWidth: 1, borderColor: notice.error ? colors.statusDanger : colors.border, gap: 6 }}>
+    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+      <Text testID="router-quest-notice-status" style={{ fontSize: 12, fontWeight: "700", color: tone, flexShrink: 1 }}>
+        {notice.audience} · {statusLabel}
+      </Text>
+      <Pressable testID="router-quest-notice-dismiss" accessibilityRole="button" accessibilityLabel="Dismiss notice"
+        onPress={() => store.dismissQuestNotice()}>
+        <Text style={{ fontSize: 13, color: colors.foregroundMuted }}>×</Text>
+      </Pressable>
+    </View>
+    <Text numberOfLines={3} style={{ fontSize: 12.5, lineHeight: 17, color: colors.foreground }}>{notice.preview ?? notice.text}</Text>
+    {notice.error && <Text testID="router-quest-notice-error" style={{ fontSize: 12, lineHeight: 16, color: colors.statusDanger }}>{notice.error}</Text>}
+    <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 12 }}>
+      {notice.error && notice.notice && <Pressable testID="router-quest-notice-retry" accessibilityRole="button"
+        onPress={() => store.retryQuestNotice()}
+        style={{ paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6, backgroundColor: colors.accent }}>
+        <Text style={{ fontSize: 12, fontWeight: "600", color: colors.accentForeground }}>Retry notice</Text>
+      </Pressable>}
+      {!notice.error && notice.state === "sending" && <Pressable testID="router-quest-notice-undo" accessibilityRole="button"
+        onPress={() => { void store.undoQuestNotice(); }}>
+        <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.accent }}>Undo</Text>
+      </Pressable>}
+      {!notice.error && (notice.state === "waiting" || notice.state === "unseen") && <Pressable testID="router-quest-notice-publish" accessibilityRole="button"
+        onPress={() => { void store.publishQuestNotice(); }}>
+        <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.accent }}>Publish now</Text>
+      </Pressable>}
+      {notice.state !== "sent" && <Pressable testID="router-quest-notice-delete" accessibilityRole="button"
+        onPress={() => { void store.deleteQuestNotice(); }}>
+        <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.statusDanger }}>Delete</Text>
+      </Pressable>}
+    </View>
+  </View>;
+}
+
 // ── Sidebar Quests Section (shown above Groups in ListView) ──────────────────
 
 export function QuestsSection({ quests, store, colors }: { quests: QuestsPayload; store: Store; colors: Colors }) {
@@ -110,17 +183,18 @@ export function QuestsSection({ quests, store, colors }: { quests: QuestsPayload
     for (const group of quests.groups) for (const quest of group.quests) out.push({ group, quest });
     return out;
   }, [quests]);
+  const viewerHandle = store.getState().data?.me.handle;
   const canCreate = quests.groups.some(g => g.viewerIsAdmin !== false) && (quests.capabilities.questWrites || store.handoffAvailable);
   if (!quests.groups.length) return null;
 
-  return <View testID="router-quests-section" style={{ marginTop: 8, marginBottom: 4 }}>
-    <View style={{ flexDirection: "row", alignItems: "center", marginHorizontal: 12, marginBottom: 6, minHeight: 22 }}>
+  return <View testID="router-quests-section" style={{ marginTop: 10, marginBottom: 4 }}>
+    <View style={{ flexDirection: "row", alignItems: "center", marginHorizontal: 12, marginBottom: 4, minHeight: 22 }}>
       <Text accessibilityRole="header" style={{ flex: 1, fontSize: 12, fontWeight: "600", letterSpacing: 0.6, color: colors.foregroundMuted, textTransform: "uppercase" }}>
         Quests{rows.length > 0 ? <Text style={{ color: colors.accent }}>{`  ${rows.length}`}</Text> : null}
       </Text>
       {canCreate && <Pressable testID="router-quest-new-btn" accessibilityRole="button" accessibilityLabel="New quest"
         onPress={() => store.go({ view: "new-quest", groupId: quests.groups[0]?.groupId })}
-        style={(s) => ({ paddingHorizontal: 7, paddingVertical: 2, borderRadius: 6, backgroundColor: (s as { hovered?: boolean }).hovered || s.pressed ? colors.surface2 : "transparent" })}>
+        style={(s) => ({ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 5, backgroundColor: (s as { hovered?: boolean }).hovered || s.pressed ? colors.surface2 : "transparent" })}>
         <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.accent }}>+ New</Text>
       </Pressable>}
     </View>
@@ -128,67 +202,52 @@ export function QuestsSection({ quests, store, colors }: { quests: QuestsPayload
       ? <Text style={{ marginHorizontal: 12, marginBottom: 6, fontSize: 13.5, color: colors.foregroundMuted }}>
         No quests in your enabled groups yet.
       </Text>
-      : <View style={{ gap: 6, paddingHorizontal: 8 }}>
-        {rows.map(({ group, quest }) => <QuestCard key={`${group.groupId}:${quest.name}`} group={group} quest={quest} colors={colors}
+      : <View>
+        {rows.map(({ group, quest }) => <QuestCard key={`${group.groupId}:${quest.name}`} group={group} quest={quest}
+          viewerHandle={viewerHandle} canSoloAdopt={quests.capabilities.soloQuests === true} colors={colors}
           onPress={() => store.go({ view: "quest", groupId: group.groupId, name: quest.name })} />)}
       </View>}
   </View>;
 }
 
-function QuestCard({ group, quest, colors, onPress }: { group: QuestGroup; quest: QuestView; colors: Colors; onPress(): void }) {
+function QuestCard({
+  group, quest, viewerHandle, canSoloAdopt, colors, onPress,
+}: {
+  group: QuestGroup; quest: QuestView; viewerHandle?: string; canSoloAdopt: boolean; colors: Colors; onPress(): void;
+}) {
   const b = quest.benchmark;
   const series = useMemo(() => benchmarkSeries(quest).map(p => p.score), [quest]);
-  const reproduced = quest.candidates.filter(c => c.status === "reproduced").length;
   const incomingData = (quest.dataRequests ?? []).filter(r => r.direction === "incoming" && (r.state === "pending" || r.state === "answered")).length;
   const workingCount = quest.workingNow?.length ?? 0;
-
-  let subtitle = "";
-  if (quest.stage === "climbing" && b) {
-    const score = b.best ? `${formatScore(b.best.score)} now`
-      : b.selfBest ? `${formatScore(b.selfBest.score)} self-checked`
-      : b.baseline !== undefined ? `baseline ${formatScore(b.baseline)}` : "no score yet";
-    subtitle = `Climbing · ${score}${quest.aim !== undefined ? `, aim ${formatScore(quest.aim)}` : ""}`;
-  } else if (quest.stage === "searching") {
-    subtitle = quest.candidates.length
-      ? `Searching · ${quest.candidates.length} candidate${quest.candidates.length === 1 ? "" : "s"}, ${reproduced} reproduced`
-      : "Searching · defining the measure";
-  } else if (quest.stage === "done") {
-    subtitle = `Done${quest.aimReached ? " · aim reached" : ""}`;
-  } else {
-    subtitle = "Stopped";
-  }
+  const next = useMemo(() => questNextStep(quest, {
+    groupId: group.groupId, viewerHandle, isAdmin: group.viewerIsAdmin !== false, canSoloAdopt, memberCount: group.memberCount,
+  }), [quest, group.groupId, group.viewerIsAdmin, group.memberCount, viewerHandle, canSoloAdopt]);
+  const subtitle = next.cardSubtitle;
 
   return <Pressable testID={`router-quest-card-${group.groupId}-${quest.name}`} accessibilityRole="button"
     accessibilityLabel={`Quest ${questTitle(quest.name)} in #${group.groupId}: ${subtitle}`} onPress={onPress}
     style={(s) => ({
-      paddingHorizontal: 11, paddingVertical: 9, borderRadius: 10, borderWidth: 1, borderColor: colors.border,
-      backgroundColor: (s as { hovered?: boolean }).hovered || s.pressed ? colors.surface2 : colors.surface1, gap: 5,
+      paddingHorizontal: 12, paddingVertical: 8,
+      backgroundColor: (s as { hovered?: boolean }).hovered || s.pressed ? colors.surface1 : "transparent", gap: 3,
     })}>
-    <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
       <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          <Text numberOfLines={1} style={{ flexShrink: 1, fontSize: 14.5, fontWeight: "700", color: colors.foreground }}>{questTitle(quest.name)}</Text>
-          <Text numberOfLines={1} style={{ fontSize: 11.5, color: colors.foregroundMuted }}>#{group.groupId}</Text>
+        <View style={{ flexDirection: "row", alignItems: "baseline", gap: 6 }}>
+          <Text numberOfLines={1} style={{ flexShrink: 1, fontSize: 14.5, fontWeight: "600", color: colors.foreground }}>{questTitle(quest.name)}</Text>
+          <Text numberOfLines={1} style={{ fontSize: 12, color: colors.foregroundMuted }}>#{group.groupId}</Text>
         </View>
         <Text numberOfLines={1} style={{ fontSize: 13, color: colors.foregroundMuted }}>{subtitle}</Text>
       </View>
       {quest.stage === "climbing" && series.length >= 2 && <MiniSparkline points={series} color={colors.statusSuccess || colors.accent} />}
     </View>
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-        {quest.people.slice(0, 4).map(p => <PersonAvatar key={p.handle} handle={p.handle} size={20} colors={colors} />)}
-      </View>
-      {workingCount > 0 && <View style={{ flexDirection: "row", alignItems: "center", gap: 4, marginLeft: 2 }}>
+    {(workingCount > 0 || b?.selfChecked || incomingData > 0) && <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+      {workingCount > 0 && <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
         <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: colors.statusSuccess }} />
         <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>{workingCount} agent{workingCount === 1 ? "" : "s"} working</Text>
       </View>}
-      {b?.selfChecked && <View style={{ paddingHorizontal: 6, paddingVertical: 1, borderRadius: 99, backgroundColor: alpha(colors.statusWarning, 0.16, colors.surface2) }}>
-        <Text style={{ fontSize: 11, fontWeight: "600", color: colors.statusWarning }}>self-checked</Text>
-      </View>}
-      {incomingData > 0 && <View style={{ paddingHorizontal: 6, paddingVertical: 1, borderRadius: 99, backgroundColor: alpha(colors.accent, 0.18, colors.surface2) }}>
-        <Text style={{ fontSize: 11, fontWeight: "600", color: colors.accent }}>{incomingData} data req</Text>
-      </View>}
-    </View>
+      {b?.selfChecked && <Text style={{ fontSize: 12, color: colors.statusWarning }}>self-checked</Text>}
+      {incomingData > 0 && <Text style={{ fontSize: 12, color: colors.accent }}>{incomingData} data req</Text>}
+    </View>}
   </Pressable>;
 }
 
@@ -255,6 +314,24 @@ export function QuestDetailView({
   const [draft, setDraft] = useState("");
   const [posting, setPosting] = useState(false);
   const [adoptingId, setAdoptingId] = useState<string | null>(null);
+  const [adoptError, setAdoptError] = useState<string | null>(null);
+  const [adoptPending, setAdoptPending] = useState<{ message: string; waiting?: boolean } | null>(null);
+  const [panel, setPanel] = useState<null | "edit" | "finish" | "ask-group" | "log-score">(null);
+  const [editGoal, setEditGoal] = useState("");
+  const [editAim, setEditAim] = useState("");
+  const [editBudget, setEditBudget] = useState("");
+  const [editGuards, setEditGuards] = useState("");
+  const [editError, setEditError] = useState<string | null>(null);
+  const [finishNote, setFinishNote] = useState("");
+  const [savingMeta, setSavingMeta] = useState(false);
+  const [groupDraft, setGroupDraft] = useState("");
+  const [sendingGroup, setSendingGroup] = useState(false);
+  const [scoreMode, setScoreMode] = useState<"result" | "failed-attempt">("result");
+  const [scoreValue, setScoreValue] = useState("");
+  const [scoreMethod, setScoreMethod] = useState("");
+  const [scoreRun, setScoreRun] = useState("");
+  const [scoreError, setScoreError] = useState<string | null>(null);
+  const [savingScore, setSavingScore] = useState(false);
 
   const payload = state.data?.quests;
   const group = payload?.groups.find(g => g.groupId === groupId);
@@ -262,7 +339,15 @@ export function QuestDetailView({
   const canDirectWrite = payload?.capabilities.questWrites === true;
   const canSoloAdopt = payload?.capabilities.soloQuests === true;
   const isAdmin = group?.viewerIsAdmin !== false;
+  const viewerHandle = state.data?.me.handle;
   const { count: elsewhereCount, forMe: elsewhereForMe } = newElsewhere(state.data, `group:${groupId}`);
+
+  useEffect(() => {
+    if (quest?.benchmark?.scenario) {
+      setAdoptPending(null);
+      setAdoptError(null);
+    }
+  }, [quest?.benchmark?.scenario]);
 
   if (!quest || !group) {
     return <View testID="router-quest-detail" style={{ flex: 1, minHeight: 0, backgroundColor: colors.surface0 }}>
@@ -283,6 +368,144 @@ export function QuestDetailView({
   const knowledge = quest.marks.filter(m => m.mark !== "failed-attempt");
   const candidatesOpen = quest.stage === "searching" || showCandidates;
   const now = Date.now();
+  const canManage = isAdmin && (canDirectWrite || store.handoffAvailable);
+  const memberCount = group.memberCount ?? quest.people.length;
+  const next = questNextStep(quest, {
+    groupId, viewerHandle, isAdmin, canSoloAdopt: canSoloAdopt || store.handoffAvailable, memberCount,
+  });
+  const toneColor = next.tone === "success" ? (colors.statusSuccess || colors.accent)
+    : next.tone === "warning" ? colors.statusWarning
+    : next.tone === "accent" ? colors.accent : colors.foregroundMuted;
+
+  const openNote = (id: string) => store.go({ view: "thread", id, back: { view: "quest", groupId, name: quest.name } });
+
+  const openEditPanel = () => {
+    if (panel === "edit") { setPanel(null); return; }
+    setEditGoal(quest.goal);
+    setEditAim(quest.aim !== undefined ? String(quest.aim) : "");
+    setEditBudget(quest.budget ?? "");
+    setEditGuards(quest.guards.map(g => g.scenario).join(", "));
+    setEditError(null);
+    setPanel("edit");
+  };
+
+  const openFinishPanel = () => {
+    if (panel === "finish") { setPanel(null); return; }
+    setFinishNote("");
+    setPanel("finish");
+  };
+
+  const openAskGroupPanel = (candidate: QuestCandidate) => {
+    if (panel === "ask-group") { setPanel(null); return; }
+    setGroupDraft(reproduceGroupMessage(groupId, quest, candidate));
+    setPanel("ask-group");
+  };
+
+  const openLogScorePanel = () => {
+    if (panel === "log-score") { setPanel(null); return; }
+    setScoreError(null);
+    setScoreMode("result");
+    setPanel("log-score");
+  };
+
+  const submitScore = async () => {
+    if (savingScore || !b) return;
+    setScoreError(null);
+    const methodText = scoreMethod.trim();
+    if (!methodText) { setScoreError(scoreMode === "result" ? "Describe what you tried." : "Describe what failed and why."); return; }
+    if (scoreMode === "failed-attempt") {
+      if (canDirectWrite) {
+        setSavingScore(true);
+        const res = await store.postQuestNote(groupId, methodText, { kind: "mark", quest: quest.name, mark: "failed-attempt" });
+        setSavingScore(false);
+        if (!res.ok) { setScoreError(res.message); return; }
+        setScoreMethod(""); setScoreRun(""); setPanel(null);
+      } else if (store.handoffAvailable) {
+        store.handOffQuest(postMarkHandoff(groupId, quest, "failed-attempt", methodText));
+        setPanel(null);
+      }
+      return;
+    }
+    const num = Number(scoreValue.trim());
+    if (!scoreValue.trim() || !Number.isFinite(num)) { setScoreError("Enter a numeric score."); return; }
+    if (canDirectWrite) {
+      setSavingScore(true);
+      const benchmark: Record<string, unknown> = {
+        kind: "result",
+        scenario: b.scenario,
+        score: num,
+        method: methodText,
+        ...(scoreRun.trim() ? { run: scoreRun.trim() } : {}),
+        ...(b.testSetSha256 ? { test_set_sha256: b.testSetSha256 } : {}),
+      };
+      const noteText = `${formatScore(num)} on ${b.scenario}: ${methodText}${scoreRun.trim() ? ` (${scoreRun.trim()})` : ""}`;
+      const res = await store.postQuestNote(groupId, noteText, benchmark);
+      setSavingScore(false);
+      if (!res.ok) { setScoreError(res.message); return; }
+      setScoreValue(""); setScoreMethod(""); setScoreRun(""); setPanel(null);
+    } else if (store.handoffAvailable) {
+      store.handOffQuest(logAttemptHandoff(groupId, quest));
+      setPanel(null);
+    }
+  };
+
+  const submitEdit = async () => {
+    setEditError(null);
+    const goalText = editGoal.trim();
+    if (!goalText) { setEditError("Goal cannot be empty."); return; }
+    const aimNum = editAim.trim() ? Number(editAim.trim()) : undefined;
+    if (editAim.trim() && !Number.isFinite(aimNum)) { setEditError("Aim must be a number (or blank)."); return; }
+    const guardList = editGuards.split(",").map(s => slugifyQuest(s)).filter(s => s.length >= 3);
+    const budgetText = editBudget.trim() || undefined;
+    if (canDirectWrite) {
+      setSavingMeta(true);
+      const benchmark: Record<string, unknown> = {
+        kind: "quest", quest: quest.name, goal: goalText, status: quest.status,
+        ...(aimNum !== undefined ? { aim: aimNum } : {}),
+        ...(budgetText ? { budget: budgetText } : {}),
+        ...(guardList.length ? { guards: guardList } : {}),
+      };
+      const res = await store.postQuestNote(groupId, `Updated quest "${quest.name}": ${goalText}`, benchmark);
+      setSavingMeta(false);
+      if (res.ok) setPanel(null); else setEditError(res.message);
+    } else if (store.handoffAvailable) {
+      store.handOffQuest(updateQuestHandoff(groupId, quest, { goal: goalText, aim: aimNum, budget: budgetText, guards: guardList }));
+      setPanel(null);
+    }
+  };
+
+  const submitStatus = async (status: "open" | "done" | "stopped") => {
+    if (savingMeta) return;
+    const noteText = finishNote.trim()
+      || (status === "done" ? `Marked quest "${quest.name}" done.` : status === "stopped" ? `Stopped quest "${quest.name}".` : `Reopened quest "${quest.name}".`);
+    if (canDirectWrite) {
+      setSavingMeta(true);
+      const guardList = quest.guards.map(g => g.scenario);
+      const benchmark: Record<string, unknown> = {
+        kind: "quest", quest: quest.name, goal: quest.goal, status,
+        ...(quest.aim !== undefined ? { aim: quest.aim } : {}),
+        ...(quest.budget ? { budget: quest.budget } : {}),
+        ...(guardList.length ? { guards: guardList } : {}),
+      };
+      const res = await store.postQuestNote(groupId, noteText, benchmark);
+      setSavingMeta(false);
+      if (res.ok) { setPanel(null); setFinishNote(""); }
+    } else if (store.handoffAvailable) {
+      store.handOffQuest(updateQuestHandoff(groupId, quest, { status, note: noteText }));
+      setPanel(null);
+    }
+  };
+
+  const sendAskGroup = async () => {
+    const body = groupDraft.trim();
+    if (!body || sendingGroup) return;
+    setSendingGroup(true);
+    const convKey = `group:${groupId}` as const;
+    await store.send(convKey, convKey, body);
+    setSendingGroup(false);
+    setPanel(null);
+    store.go({ view: "conversation", key: convKey });
+  };
 
   const submitUpdate = async () => {
     const text = draft.trim();
@@ -302,10 +525,12 @@ export function QuestDetailView({
 
   const handleAdopt = async (candidate: QuestCandidate, solo: boolean) => {
     if (adoptingId) return;
+    setAdoptError(null);
+    setAdoptPending(null);
     const f = candidate.fields;
     if (canDirectWrite && (!solo || canSoloAdopt)) {
       setAdoptingId(candidate.id);
-      await store.postQuestNote(
+      const res = await store.postQuestNote(
         groupId,
         `Adopting "${f.title}" (${f.scenario}) as the benchmark for quest "${quest.name}"${solo ? " (self-checked solo benchmark)" : ""}.`,
         {
@@ -316,12 +541,27 @@ export function QuestDetailView({
         },
       );
       setAdoptingId(null);
+      if (!res.ok) {
+        setAdoptError(res.message);
+      } else if (res.state === "waiting" || res.state === "unseen") {
+        setAdoptPending({ message: `Saved to Waiting in #${groupId} — open #${groupId} and click Publish to activate it.`, waiting: true });
+      } else if (res.state === "sending") {
+        setAdoptPending({ message: "Adopting — publishing in a few seconds…" });
+      } else {
+        setAdoptPending({ message: "Adopted — refreshing quest…" });
+      }
     } else if (store.handoffAvailable) {
       store.handOffQuest(adoptCandidateHandoff(groupId, quest, candidate, solo));
+    } else {
+      setAdoptError("Direct adoption isn't available here and no agent is connected to hand it off to.");
     }
   };
 
-  const memberCount = group.memberCount ?? quest.people.length;
+  const targetCand = next.targetCandidate;
+  const currentVersion = quest.versions.find(v => v.current) ?? quest.versions[0];
+  const adoptedCandidate = currentVersion ? quest.candidates.find(c => c.id === currentVersion.candidate) : undefined;
+  const targetNeedsAgreement = !!targetCand?.fields.standsInForJudgment && !targetCand?.fields.agreement;
+  const hasAgents = !!quest.workingNow?.length || !!quest.recentAgents?.length;
 
   return <View testID="router-quest-detail" style={{ flex: 1, minHeight: 0, backgroundColor: colors.surface0 }}>
     {/* Header */}
@@ -335,78 +575,265 @@ export function QuestDetailView({
       </Pressable>
       <View style={{ flex: 1, minWidth: 0 }}>
         <Text testID="router-quest-title" numberOfLines={1} style={{ fontSize: 15.5, fontWeight: "700", color: colors.foreground }}>{questTitle(quest.name)}</Text>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>{memberCount} member{memberCount === 1 ? "" : "s"}</Text>
-          <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>·</Text>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
           <Pressable testID="router-quest-open-group" accessibilityRole="button" onPress={() => store.go({ view: "conversation", key: `group:${groupId}` })}>
-            <Text style={{ fontSize: 12, fontWeight: "600", color: colors.accent }}>#{groupId}</Text>
+            <Text style={{ fontSize: 12, fontWeight: "500", color: colors.accent }}>#{groupId}</Text>
           </Pressable>
+          <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>· {memberCount} member{memberCount === 1 ? "" : "s"}</Text>
         </View>
       </View>
     </View>
 
-    <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 12, gap: 12, paddingBottom: 20 }}>
-      {/* Stage pills */}
-      <View testID="router-quest-stages" style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
-        {STAGE_STEPS.map(step => {
-          const active = quest.stage === step.id;
-          return <View key={step.id} style={{
-            paddingHorizontal: 11, paddingVertical: 4, borderRadius: 99, borderWidth: 1,
-            borderColor: active ? (colors.statusSuccess || colors.accent) : colors.border,
-            backgroundColor: active ? (colors.statusSuccess || colors.accent) : colors.surface1,
-          }}>
-            <Text style={{ fontSize: 12, fontWeight: active ? "700" : "500", color: active ? colors.accentForeground : colors.foregroundMuted }}>{step.label}</Text>
-          </View>;
-        })}
-        {quest.stage === "stopped" && <View style={{ paddingHorizontal: 11, paddingVertical: 4, borderRadius: 99, backgroundColor: alpha(colors.statusDanger, 0.18, colors.surface2) }}>
-          <Text style={{ fontSize: 12, fontWeight: "700", color: colors.statusDanger }}>Stopped</Text>
+    <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingBottom: 24 }}>
+      {/* Stage breadcrumb + Goal + quiet admin links (flat on surface0, no box) */}
+      <View style={{ paddingHorizontal: 14, paddingTop: 12, paddingBottom: 12, gap: 8 }}>
+        <View testID="router-quest-stages" style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          {STAGE_STEPS.map((step, i) => {
+            const active = quest.stage === step.id;
+            return <View key={step.id} style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              {i > 0 && <Text style={{ fontSize: 11.5, color: colors.foregroundMuted }}>›</Text>}
+              <Text style={{ fontSize: 12, fontWeight: active ? "700" : "400", color: active ? colors.foreground : colors.foregroundMuted }}>{step.label}</Text>
+            </View>;
+          })}
+          {quest.stage === "stopped" && <Text style={{ fontSize: 12, fontWeight: "600", color: colors.statusDanger }}>· Stopped</Text>}
+        </View>
+
+        <Text style={{ fontSize: 14.5, lineHeight: 20, color: colors.foreground }}>{quest.goal}</Text>
+
+        {quest.priorArt && <View testID="router-quest-prior-art" style={{ paddingHorizontal: 9, paddingVertical: 6, borderRadius: 7, backgroundColor: colors.surface1, gap: 2 }}>
+          <Text style={{ fontSize: 11, fontWeight: "600", letterSpacing: 0.4, color: colors.foregroundMuted, textTransform: "uppercase" }}>
+            Prior art checked{quest.sources?.length ? ` · ${quest.sources.length} source${quest.sources.length === 1 ? "" : "s"}` : ""}
+          </Text>
+          <Text style={{ fontSize: 12.5, lineHeight: 17, color: colors.foreground }}>{quest.priorArt}</Text>
+        </View>}
+
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10, alignItems: "center", justifyContent: "space-between" }}>
+          <Text style={{ fontSize: 12.5, color: colors.foregroundMuted, flexShrink: 1 }}>
+            @{quest.startedBy}
+            {quest.budget ? ` · ${quest.budget}` : ""}
+            {!b && quest.aim !== undefined ? ` · aim ${formatScore(quest.aim)}` : ""}
+          </Text>
+          {canManage && <View style={{ flexDirection: "row", gap: 12 }}>
+            <Pressable testID="router-quest-edit-btn" accessibilityRole="button" onPress={openEditPanel}>
+              <Text style={{ fontSize: 12.5, fontWeight: "500", color: panel === "edit" ? colors.foreground : colors.accent }}>Edit</Text>
+            </Pressable>
+            {quest.status === "open"
+              ? <Pressable testID="router-quest-finish-btn" accessibilityRole="button" onPress={openFinishPanel}>
+                <Text style={{ fontSize: 12.5, fontWeight: "500", color: panel === "finish" ? colors.foreground : colors.foregroundMuted }}>Close</Text>
+              </Pressable>
+              : <Pressable testID="router-quest-reopen-btn" accessibilityRole="button" disabled={savingMeta} onPress={() => { void submitStatus("open"); }}>
+                <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.accent }}>{savingMeta ? "Reopening…" : "Reopen"}</Text>
+              </Pressable>}
+          </View>}
+        </View>
+
+        {panel === "edit" && <View testID="router-quest-edit-form" style={{ marginTop: 4, padding: 10, borderRadius: 8, backgroundColor: colors.surface1, borderWidth: 1, borderColor: colors.border, gap: 8 }}>
+          <HostTextInput testID="router-quest-edit-goal" value={editGoal} onChangeText={setEditGoal} multiline placeholder="Goal"
+            placeholderTextColor={colors.foregroundMuted}
+            style={{ minHeight: 52, padding: 8, borderRadius: 6, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0, color: colors.foreground, fontSize: 13.5, textAlignVertical: "top" } as object} />
+          <View style={{ flexDirection: "row", gap: 6 }}>
+            <HostTextInput testID="router-quest-edit-aim" value={editAim} onChangeText={setEditAim} placeholder="Aim (number)"
+              placeholderTextColor={colors.foregroundMuted}
+              style={{ flex: 1, padding: 7, borderRadius: 6, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0, color: colors.foreground, fontSize: 13 } as object} />
+            <HostTextInput testID="router-quest-edit-budget" value={editBudget} onChangeText={setEditBudget} placeholder="Budget"
+              placeholderTextColor={colors.foregroundMuted}
+              style={{ flex: 1, padding: 7, borderRadius: 6, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0, color: colors.foreground, fontSize: 13 } as object} />
+          </View>
+          <HostTextInput testID="router-quest-edit-guards" value={editGuards} onChangeText={setEditGuards} placeholder="Guards (comma-separated slugs)"
+            placeholderTextColor={colors.foregroundMuted}
+            style={{ padding: 7, borderRadius: 6, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0, color: colors.foreground, fontSize: 13 } as object} />
+          {editError && <Text style={{ fontSize: 12, color: colors.statusDanger }}>{editError}</Text>}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
+            <Pressable testID="router-quest-edit-save" accessibilityRole="button" disabled={savingMeta} onPress={() => { void submitEdit(); }}
+              style={{ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, backgroundColor: colors.accent, opacity: savingMeta ? 0.6 : 1 }}>
+              <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.accentForeground }}>{savingMeta ? "Saving…" : "Save"}</Text>
+            </Pressable>
+            <Pressable accessibilityRole="button" onPress={() => setPanel(null)}>
+              <Text style={{ fontSize: 12.5, color: colors.foregroundMuted }}>Cancel</Text>
+            </Pressable>
+          </View>
+        </View>}
+
+        {panel === "finish" && <View testID="router-quest-finish-form" style={{ marginTop: 4, padding: 10, borderRadius: 8, backgroundColor: colors.surface1, borderWidth: 1, borderColor: colors.border, gap: 8 }}>
+          <HostTextInput testID="router-quest-finish-note" value={finishNote} onChangeText={setFinishNote} multiline
+            placeholder="Optional closing note for the group…" placeholderTextColor={colors.foregroundMuted}
+            style={{ minHeight: 44, padding: 8, borderRadius: 6, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0, color: colors.foreground, fontSize: 13, textAlignVertical: "top" } as object} />
+          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 12 }}>
+            <Pressable testID="router-quest-confirm-done" accessibilityRole="button" disabled={savingMeta} onPress={() => { void submitStatus("done"); }}
+              style={{ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, backgroundColor: colors.accent, opacity: savingMeta ? 0.6 : 1 }}>
+              <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.accentForeground }}>{savingMeta ? "Saving…" : "Mark done"}</Text>
+            </Pressable>
+            <Pressable testID="router-quest-confirm-stop" accessibilityRole="button" disabled={savingMeta} onPress={() => { void submitStatus("stopped"); }}>
+              <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.statusDanger }}>Stop quest</Text>
+            </Pressable>
+            <Pressable accessibilityRole="button" onPress={() => setPanel(null)}>
+              <Text style={{ fontSize: 12.5, color: colors.foregroundMuted }}>Cancel</Text>
+            </Pressable>
+          </View>
         </View>}
       </View>
 
-      {/* Goal + Primary CTA */}
-      <View style={{ padding: 11, borderRadius: 10, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1, gap: 8 }}>
-        <Text style={{ fontSize: 14, lineHeight: 20, color: colors.foreground }}>{quest.goal}</Text>
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
-          <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>Started by @{quest.startedBy}</Text>
-          {quest.budget && <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>· Budget: {quest.budget}</Text>}
+      {/* Single calm Next Step surface (one primary button + quiet text links) */}
+      <View testID="router-quest-next" style={{ marginHorizontal: 12, marginBottom: 14, paddingHorizontal: 12, paddingVertical: 10, borderRadius: 8, backgroundColor: colors.surface1, gap: 5 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: toneColor }} />
+          <Text style={{ fontSize: 13.5, fontWeight: "600", color: colors.foreground, flexShrink: 1 }}>{next.headline}</Text>
         </View>
-        {store.handoffAvailable && <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 2 }}>
-          <Pressable testID="router-quest-start-agent" accessibilityRole="button"
-            onPress={() => store.handOffQuest(startQuestHandoff(groupId, quest))}
-            style={(s) => ({ paddingHorizontal: 11, paddingVertical: 6, borderRadius: 8, backgroundColor: colors.accent, opacity: s.pressed ? 0.85 : 1 })}>
-            <Text style={{ fontSize: 13, fontWeight: "600", color: colors.accentForeground }}>Start an agent on this quest</Text>
-          </Pressable>
-          {b && <Pressable testID="router-quest-log-attempt" accessibilityRole="button"
-            onPress={() => store.handOffQuest(logAttemptHandoff(groupId, quest))}
-            style={(s) => ({ paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, borderWidth: 1, borderColor: colors.border, backgroundColor: (s as { hovered?: boolean }).hovered ? colors.surface2 : colors.surface0 })}>
-            <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.foreground }}>Log attempt</Text>
+        <Text style={{ fontSize: 13, lineHeight: 18, color: colors.foregroundMuted }}>{next.detail}</Text>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 12, marginTop: 4 }}>
+          {next.kind === "propose" && store.handoffAvailable && <Pressable testID="router-quest-propose-btn" accessibilityRole="button"
+            onPress={() => store.handOffQuest(proposeBenchmarkHandoff(groupId, quest))}
+            style={(s) => ({ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, backgroundColor: colors.accent, opacity: s.pressed ? 0.85 : 1 })}>
+            <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.accentForeground }}>Propose benchmark</Text>
+          </Pressable>}
+          {next.kind === "retry-candidate" && store.handoffAvailable && <Pressable testID="router-quest-propose-btn" accessibilityRole="button"
+            onPress={() => store.handOffQuest(proposeBenchmarkHandoff(groupId, quest))}
+            style={(s) => ({ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, backgroundColor: colors.accent, opacity: s.pressed ? 0.85 : 1 })}>
+            <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.accentForeground }}>Propose updated</Text>
+          </Pressable>}
+          {next.kind === "waiting-reproduction" && targetCand && <>
+            <Pressable testID="router-quest-ask-group" accessibilityRole="button"
+              onPress={() => openAskGroupPanel(targetCand)}
+              style={(s) => ({ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, backgroundColor: colors.accent, opacity: s.pressed ? 0.85 : 1 })}>
+              <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.accentForeground }}>Ask #{groupId}</Text>
+            </Pressable>
+            {isAdmin && (canSoloAdopt || store.handoffAvailable) && !targetNeedsAgreement && <Pressable testID="router-quest-next-adopt-solo" accessibilityRole="button"
+              disabled={adoptingId === targetCand.id} onPress={() => { void handleAdopt(targetCand, true); }}>
+              <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.statusWarning }}>{adoptingId === targetCand.id ? "Adopting…" : "Adopt solo"}</Text>
+            </Pressable>}
+          </>}
+          {next.kind === "adopt-solo-ready" && isAdmin && targetCand && <Pressable testID="router-quest-next-adopt-solo" accessibilityRole="button"
+            disabled={adoptingId === targetCand.id} onPress={() => { void handleAdopt(targetCand, true); }}
+            style={(s) => ({ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, backgroundColor: colors.accent, opacity: s.pressed ? 0.85 : 1 })}>
+            <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.accentForeground }}>{adoptingId === targetCand.id ? "Adopting…" : "Adopt solo & climb"}</Text>
+          </Pressable>}
+          {next.kind === "reproduce" && store.handoffAvailable && targetCand && <Pressable testID="router-quest-next-reproduce" accessibilityRole="button"
+            onPress={() => store.handOffQuest(reproduceCandidateHandoff(groupId, quest, targetCand))}
+            style={(s) => ({ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, backgroundColor: colors.accent, opacity: s.pressed ? 0.85 : 1 })}>
+            <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.accentForeground }}>Reproduce</Text>
+          </Pressable>}
+          {next.kind === "reproduce-adopted" && store.handoffAvailable && targetCand && <Pressable testID="router-quest-next-reproduce" accessibilityRole="button"
+            onPress={() => store.handOffQuest(reproduceCandidateHandoff(groupId, quest, targetCand))}
+            style={(s) => ({ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, backgroundColor: colors.accent, opacity: s.pressed ? 0.85 : 1 })}>
+            <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.accentForeground }}>Reproduce baseline</Text>
+          </Pressable>}
+          {next.kind === "adopt-reproduced" && isAdmin && targetCand && <Pressable testID="router-quest-next-adopt" accessibilityRole="button"
+            disabled={adoptingId === targetCand.id} onPress={() => { void handleAdopt(targetCand, false); }}
+            style={(s) => ({ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, backgroundColor: colors.accent, opacity: s.pressed ? 0.85 : 1 })}>
+            <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.accentForeground }}>{adoptingId === targetCand.id ? "Adopting…" : "Adopt benchmark"}</Text>
+          </Pressable>}
+          {next.kind === "aim-reached" && canManage && <Pressable testID="router-quest-next-done" accessibilityRole="button"
+            onPress={openFinishPanel}
+            style={(s) => ({ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, backgroundColor: colors.accent, opacity: s.pressed ? 0.85 : 1 })}>
+            <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.accentForeground }}>Mark done</Text>
+          </Pressable>}
+          {next.kind === "finished" && canManage && <Pressable testID="router-quest-next-reopen" accessibilityRole="button"
+            disabled={savingMeta} onPress={() => { void submitStatus("open"); }}
+            style={(s) => ({ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, backgroundColor: colors.accent, opacity: s.pressed ? 0.85 : 1 })}>
+            <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.accentForeground }}>{savingMeta ? "Reopening…" : "Reopen quest"}</Text>
+          </Pressable>}
+          {store.handoffAvailable && (next.kind === "climb" || next.kind === "aim-pending"
+            ? <Pressable testID="router-quest-start-agent" accessibilityRole="button"
+              onPress={() => store.handOffQuest(startQuestHandoff(groupId, quest))}
+              style={(s) => ({ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, backgroundColor: colors.accent, opacity: s.pressed ? 0.85 : 1 })}>
+              <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.accentForeground }}>Start agent</Text>
+            </Pressable>
+            : <Pressable testID="router-quest-start-agent" accessibilityRole="button"
+              onPress={() => store.handOffQuest(startQuestHandoff(groupId, quest))}>
+              <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.foregroundMuted }}>Start agent</Text>
+            </Pressable>)}
+          {b && (next.kind === "climb" || next.kind === "aim-pending" || next.kind === "reproduce-adopted") && (canDirectWrite || store.handoffAvailable) && <Pressable testID="router-quest-log-attempt" accessibilityRole="button"
+            onPress={() => canDirectWrite ? openLogScorePanel() : store.handOffQuest(logAttemptHandoff(groupId, quest))}>
+            <Text style={{ fontSize: 12.5, fontWeight: "500", color: panel === "log-score" ? colors.foreground : colors.accent }}>
+              {canDirectWrite ? "Log score" : "Log attempt"}
+            </Text>
+          </Pressable>}
+          {b?.selfChecked && memberCount > 1 && adoptedCandidate && (!viewerHandle || adoptedCandidate.handle.toLowerCase() === viewerHandle.toLowerCase()) && <Pressable testID="router-quest-ask-group" accessibilityRole="button"
+            onPress={() => openAskGroupPanel(adoptedCandidate)}>
+            <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.foregroundMuted }}>Ask #{groupId} to check</Text>
+          </Pressable>}
+        </View>
+        {adoptError && <Text testID="router-quest-adopt-error" style={{ fontSize: 12, lineHeight: 17, color: colors.statusDanger, marginTop: 4 }}>{adoptError}</Text>}
+        {adoptPending && <View testID="router-quest-adopt-pending" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, marginTop: 4 }}>
+          <Text style={{ fontSize: 12, lineHeight: 17, color: colors.statusWarning, flexShrink: 1 }}>{adoptPending.message}</Text>
+          {adoptPending.waiting && <Pressable accessibilityRole="button" onPress={() => store.go({ view: "conversation", key: `group:${groupId}` })}>
+            <Text style={{ fontSize: 12, fontWeight: "600", color: colors.accent }}>Open #{groupId} ›</Text>
           </Pressable>}
         </View>}
+
+        {panel === "log-score" && b && <View testID="router-quest-log-score-form" style={{ marginTop: 6, paddingTop: 8, borderTopWidth: 1, borderColor: colors.border, gap: 7 }}>
+          <View style={{ flexDirection: "row", gap: 12 }}>
+            <Pressable testID="router-quest-score-mode-result" accessibilityRole="button" onPress={() => setScoreMode("result")}>
+              <Text style={{ fontSize: 12, fontWeight: scoreMode === "result" ? "700" : "400", color: scoreMode === "result" ? colors.accent : colors.foregroundMuted }}>Scored attempt</Text>
+            </Pressable>
+            <Pressable testID="router-quest-score-mode-fail" accessibilityRole="button" onPress={() => setScoreMode("failed-attempt")}>
+              <Text style={{ fontSize: 12, fontWeight: scoreMode === "failed-attempt" ? "700" : "400", color: scoreMode === "failed-attempt" ? colors.statusDanger : colors.foregroundMuted }}>Failed attempt</Text>
+            </Pressable>
+          </View>
+          {scoreMode === "result" && <HostTextInput testID="router-quest-score-input" value={scoreValue} onChangeText={setScoreValue}
+            placeholder={`Score (${b.metric})`} placeholderTextColor={colors.foregroundMuted}
+            style={{ padding: 7, borderRadius: 6, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0, color: colors.foreground, fontSize: 13 } as object} />}
+          <HostTextInput testID="router-quest-method-input" value={scoreMethod} onChangeText={setScoreMethod} multiline
+            placeholder={scoreMode === "result" ? "What changed in this attempt?" : "What failed and why should future runs skip it?"}
+            placeholderTextColor={colors.foregroundMuted}
+            style={{ minHeight: 44, padding: 8, borderRadius: 6, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0, color: colors.foreground, fontSize: 13, textAlignVertical: "top" } as object} />
+          {scoreMode === "result" && <HostTextInput testID="router-quest-run-input" value={scoreRun} onChangeText={setScoreRun}
+            placeholder="Run command / model / commit (optional)" placeholderTextColor={colors.foregroundMuted}
+            style={{ padding: 7, borderRadius: 6, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0, color: colors.foreground, fontSize: 12.5 } as object} />}
+          {scoreError && <Text testID="router-quest-score-error" style={{ fontSize: 12, color: colors.statusDanger }}>{scoreError}</Text>}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
+            <Pressable testID="router-quest-score-submit" accessibilityRole="button" disabled={savingScore} onPress={() => { void submitScore(); }}
+              style={{ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, backgroundColor: colors.accent, opacity: savingScore ? 0.6 : 1 }}>
+              <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.accentForeground }}>{savingScore ? "Posting…" : scoreMode === "result" ? "Log score" : "Log failed attempt"}</Text>
+            </Pressable>
+            {store.handoffAvailable && <Pressable accessibilityRole="button" onPress={() => { setPanel(null); store.handOffQuest(logAttemptHandoff(groupId, quest)); }}>
+              <Text style={{ fontSize: 12.5, color: colors.accent }}>Via agent</Text>
+            </Pressable>}
+            <Pressable accessibilityRole="button" onPress={() => setPanel(null)}>
+              <Text style={{ fontSize: 12.5, color: colors.foregroundMuted }}>Cancel</Text>
+            </Pressable>
+          </View>
+        </View>}
+
+        {panel === "ask-group" && <View testID="router-quest-ask-group-form" style={{ marginTop: 6, paddingTop: 8, borderTopWidth: 1, borderColor: colors.border, gap: 7 }}>
+          <HostTextInput testID="router-quest-ask-group-input" value={groupDraft} onChangeText={setGroupDraft} multiline
+            placeholder={`Ask #${groupId} to reproduce this candidate…`} placeholderTextColor={colors.foregroundMuted}
+            style={{ minHeight: 72, padding: 8, borderRadius: 6, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0, color: colors.foreground, fontSize: 13, lineHeight: 18, textAlignVertical: "top" } as object} />
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
+            <Pressable testID="router-quest-ask-group-send" accessibilityRole="button" disabled={!groupDraft.trim() || sendingGroup}
+              onPress={() => { void sendAskGroup(); }}
+              style={{ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, backgroundColor: groupDraft.trim() ? colors.accent : colors.surface2, opacity: sendingGroup ? 0.6 : 1 }}>
+              <Text style={{ fontSize: 12.5, fontWeight: "600", color: groupDraft.trim() ? colors.accentForeground : colors.foregroundMuted }}>
+                {sendingGroup ? "Sending…" : `Send to #${groupId}`}
+              </Text>
+            </Pressable>
+            <Pressable accessibilityRole="button" onPress={() => setPanel(null)}>
+              <Text style={{ fontSize: 12.5, color: colors.foregroundMuted }}>Cancel</Text>
+            </Pressable>
+          </View>
+        </View>}
       </View>
 
-      {/* Active Benchmark Card (when climbing/done) OR Searching Callout */}
-      {b ? <View testID="router-quest-benchmark" style={{ padding: 12, borderRadius: 10, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1, gap: 6 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-          <Text style={{ fontSize: 15, fontWeight: "700", color: colors.foreground }}>
+      {/* Active Benchmark (flat section with hairline divider) */}
+      {b && <View testID="router-quest-benchmark" style={{ paddingHorizontal: 14, paddingVertical: 12, borderTopWidth: 1, borderColor: colors.border, gap: 6 }}>
+        <View style={{ flexDirection: "row", alignItems: "baseline", gap: 6, flexWrap: "wrap" }}>
+          <Text style={{ fontSize: 14.5, fontWeight: "700", color: colors.foreground }}>
             {b.title}{quest.versions.length > 1 && !new RegExp(`\\bv${quest.versions.length}\\b`, "i").test(b.title) ? ` · v${quest.versions.length}` : ""}
           </Text>
-          {b.selfChecked && <View style={{ paddingHorizontal: 6, paddingVertical: 1, borderRadius: 99, backgroundColor: alpha(colors.statusWarning, 0.18, colors.surface2) }}>
-            <Text style={{ fontSize: 11, fontWeight: "600", color: colors.statusWarning }}>self-checked · 0 pts</Text>
-          </View>}
-          {quest.aimReached && <View style={{ paddingHorizontal: 6, paddingVertical: 1, borderRadius: 99, backgroundColor: alpha(colors.statusSuccess, 0.18, colors.surface2) }}>
-            <Text style={{ fontSize: 11, fontWeight: "700", color: colors.statusSuccess }}>Aim reached</Text>
-          </View>}
+          {b.selfChecked && <Text style={{ fontSize: 11.5, fontWeight: "600", color: colors.statusWarning }}>self-checked · 0 pts</Text>}
+          {quest.aimReached && <Text style={{ fontSize: 11.5, fontWeight: "600", color: colors.statusSuccess }}>aim reached</Text>}
+          {quest.aimChecksPending && <Text style={{ fontSize: 11.5, fontWeight: "600", color: colors.statusWarning }}>score met · checks pending</Text>}
+          {!quest.aimReached && !quest.aimChecksPending && quest.selfAimReached && <Text style={{ fontSize: 11.5, fontWeight: "600", color: colors.accent }}>self-checked aim met</Text>}
         </View>
         <Text style={{ fontSize: 12.5, color: colors.foregroundMuted }}>{b.metric} · {b.better} is better</Text>
 
-        {/* Key numbers row */}
-        <View style={{ flexDirection: "row", gap: 10, marginTop: 2, flexWrap: "wrap" }}>
+        <View style={{ flexDirection: "row", gap: 16, marginTop: 2, flexWrap: "wrap" }}>
           {b.baseline !== undefined && <View style={{ gap: 1 }}>
             <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>Baseline</Text>
             <Text style={{ fontSize: 15, fontWeight: "600", color: colors.foreground }}>{formatScore(b.baseline)}</Text>
           </View>}
           <View style={{ gap: 1 }}>
-            <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>{b.best ? "Checked best" : b.selfBest ? "Self-checked best" : "Best"}</Text>
+            <Text style={{ fontSize: 11, color: colors.foregroundMuted }}>{b.best ? "Checked best" : b.selfBest ? "Self-checked" : "Best"}</Text>
             <Text style={{ fontSize: 15, fontWeight: "700", color: b.best ? (colors.statusSuccess || colors.accent) : b.selfBest ? colors.statusWarning : colors.foregroundMuted }}>
               {b.best ? `${formatScore(b.best.score)} (@${b.best.handle})` : b.selfBest ? `${formatScore(b.selfBest.score)} (@${b.selfBest.handle})` : "—"}
             </Text>
@@ -425,107 +852,93 @@ export function QuestDetailView({
           {b.disputed > 0 ? `${b.disputed} disputed` : ""}
         </Text>}
 
-        {b.howToScore && <Pressable onPress={() => setShowScoring(v => !v)} style={{ marginTop: 2 }}>
-          <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.accent }}>
-            {showScoring ? "Hide how to score ▴" : "How to score & details ▾"}
+        {b.howToScore && <Pressable onPress={() => setShowScoring(v => !v)} style={{ alignSelf: "flex-start", marginTop: 2 }}>
+          <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.accent }}>
+            {showScoring ? "Hide how to score ▴" : "How to score ▾"}
           </Text>
         </Pressable>}
-        {showScoring && b.howToScore && <View style={{ padding: 8, borderRadius: 7, backgroundColor: colors.surface0, gap: 4 }}>
+        {showScoring && b.howToScore && <View style={{ padding: 8, borderRadius: 6, backgroundColor: colors.surface1, gap: 4 }}>
           <Text style={{ fontSize: 13, lineHeight: 18, color: colors.foreground }}>{b.howToScore}</Text>
           {b.testSetSha256 && <Text style={{ fontSize: 11.5, color: colors.foregroundMuted }}>Test set SHA-256: {b.testSetSha256.slice(0, 16)}…</Text>}
           {quest.versions.length > 1 && <Text style={{ fontSize: 11.5, color: colors.foregroundMuted }}>
             Earlier versions: {quest.versions.slice(1).map(v => v.scenario).join(", ")}
           </Text>}
         </View>}
-      </View> : <View testID="router-quest-searching" style={{ padding: 12, borderRadius: 10, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1, gap: 6 }}>
-        <Text style={{ fontSize: 14, fontWeight: "700", color: colors.foreground }}>Searching for a benchmark</Text>
-        <Text style={{ fontSize: 13, lineHeight: 18, color: colors.foregroundMuted }}>
-          Propose a concrete way to measure this goal with a starting score. Once another member reproduces it (or an admin adopts it solo as self-checked), the quest starts climbing.
-        </Text>
-        {store.handoffAvailable && <Pressable testID="router-quest-propose-btn" accessibilityRole="button"
-          onPress={() => store.handOffQuest(proposeBenchmarkHandoff(groupId, quest))}
-          style={(s) => ({ alignSelf: "flex-start", marginTop: 2, paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, borderWidth: 1, borderColor: colors.accent, backgroundColor: (s as { hovered?: boolean }).hovered ? alpha(colors.accent, 0.12, colors.surface2) : "transparent" })}>
-          <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.accent }}>Propose a benchmark with my agent</Text>
-        </Pressable>}
       </View>}
 
       {/* Must not get worse (Guards) */}
-      {quest.guards.length > 0 && <View testID="router-quest-guards" style={{ padding: 12, borderRadius: 10, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1, gap: 6 }}>
-        <Text style={{ fontSize: 14, fontWeight: "700", color: colors.foreground }}>Must not get worse</Text>
+      {quest.guards.length > 0 && <View testID="router-quest-guards" style={{ paddingHorizontal: 14, paddingVertical: 12, borderTopWidth: 1, borderColor: colors.border, gap: 6 }}>
+        <Text style={{ fontSize: 11.5, fontWeight: "600", letterSpacing: 0.6, color: colors.foregroundMuted, textTransform: "uppercase" }}>Must not get worse</Text>
         {quest.guards.map(g => <View key={g.scenario} style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-          <Text style={{ fontSize: 13.5, color: g.defined ? colors.statusSuccess : colors.foregroundMuted }}>{g.defined ? "✓" : "○"}</Text>
+          <Text style={{ fontSize: 13, color: g.best !== undefined ? colors.statusSuccess : g.selfBest !== undefined ? colors.statusWarning : colors.foregroundMuted }}>
+            {g.best !== undefined ? "✓" : g.selfBest !== undefined ? "◔" : "○"}
+          </Text>
           <Text numberOfLines={1} style={{ flex: 1, fontSize: 13.5, color: colors.foreground }}>{g.title ?? g.scenario}</Text>
-          <Text style={{ fontSize: 13, fontWeight: "600", color: colors.foregroundMuted }}>
-            {g.best !== undefined ? formatScore(g.best) : g.defined ? "no score yet" : "not defined"}
+          <Text style={{ fontSize: 13, fontWeight: "600", color: g.best !== undefined ? colors.foreground : g.selfBest !== undefined ? colors.statusWarning : colors.foregroundMuted }}>
+            {g.best !== undefined ? formatScore(g.best) : g.selfBest !== undefined ? `${formatScore(g.selfBest)} (self)` : g.defined ? "no score yet" : "not defined"}
           </Text>
         </View>)}
       </View>}
 
       {/* Candidates */}
-      {(quest.stage === "searching" || quest.candidates.length > 0) && <View testID="router-quest-candidates" style={{ padding: 12, borderRadius: 10, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1, gap: 8 }}>
+      {(quest.stage === "searching" || quest.candidates.length > 0) && <View testID="router-quest-candidates" style={{ paddingHorizontal: 14, paddingVertical: 12, borderTopWidth: 1, borderColor: colors.border, gap: 8 }}>
         <Pressable onPress={() => setShowCandidates(v => !v)} style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-          <Text style={{ fontSize: 14, fontWeight: "700", color: colors.foreground }}>Candidate benchmarks ({quest.candidates.length})</Text>
+          <Text style={{ fontSize: 11.5, fontWeight: "600", letterSpacing: 0.6, color: colors.foregroundMuted, textTransform: "uppercase" }}>
+            Candidate benchmarks{quest.candidates.length > 0 ? `  ${quest.candidates.length}` : ""}
+          </Text>
           {quest.stage !== "searching" && <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>{candidatesOpen ? "Hide" : "Show"}</Text>}
         </Pressable>
         {candidatesOpen && (quest.candidates.length === 0
           ? <Text style={{ fontSize: 13, color: colors.foregroundMuted }}>No candidates proposed yet.</Text>
-          : quest.candidates.map(c => <CandidateRow key={c.id} groupId={groupId} quest={quest} candidate={c}
-            isAdmin={isAdmin} viewerHandle={state.data?.me.handle} canSoloAdopt={canSoloAdopt || store.handoffAvailable}
-            adopting={adoptingId === c.id} onAdopt={handleAdopt} store={store} colors={colors} />))}
+          : quest.candidates.map((c, idx) => <CandidateRow key={c.id} groupId={groupId} quest={quest} candidate={c} first={idx === 0}
+            isAdmin={isAdmin} viewerHandle={viewerHandle} canSoloAdopt={canSoloAdopt || store.handoffAvailable}
+            adopting={adoptingId === c.id} onAdopt={handleAdopt} onOpenNote={openNote} store={store} colors={colors} />))}
       </View>}
 
       {/* Attempts & Failed Attempts */}
-      {(b || quest.attempts.length > 0) && <View testID="router-quest-attempts" style={{ padding: 12, borderRadius: 10, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1, gap: 7 }}>
-        <Text style={{ fontSize: 14, fontWeight: "700", color: colors.foreground }}>Attempts ({quest.attempts.length})</Text>
+      {(b || quest.attempts.length > 0) && <View testID="router-quest-attempts" style={{ paddingHorizontal: 14, paddingVertical: 12, borderTopWidth: 1, borderColor: colors.border, gap: 4 }}>
+        <Text style={{ fontSize: 11.5, fontWeight: "600", letterSpacing: 0.6, color: colors.foregroundMuted, textTransform: "uppercase", marginBottom: 2 }}>
+          Attempts{quest.attempts.length > 0 ? `  ${quest.attempts.length}` : ""}
+        </Text>
         {quest.attempts.length === 0
           ? <Text style={{ fontSize: 13, color: colors.foregroundMuted }}>No attempts logged yet.</Text>
-          : quest.attempts.slice(0, 12).map(a => <AttemptRow key={a.id} attempt={a} now={now} colors={colors} />)}
+          : quest.attempts.slice(0, 12).map((a, idx) => <AttemptRow key={a.id} attempt={a} first={idx === 0} now={now} onOpenNote={openNote} colors={colors} />)}
       </View>}
 
-      {/* Data contributions (Trace requests) */}
-      <View testID="router-quest-data" style={{ padding: 12, borderRadius: 10, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1, gap: 8 }}>
+      {/* Data contributions (only shown when linked trace requests exist) */}
+      {!!quest.dataRequests?.length && <View testID="router-quest-data" style={{ paddingHorizontal: 14, paddingVertical: 12, borderTopWidth: 1, borderColor: colors.border, gap: 8 }}>
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-          <Text style={{ fontSize: 14, fontWeight: "700", color: colors.foreground }}>
-            Data contributions{quest.dataRequests?.length ? ` (${quest.dataRequests.length})` : ""}
+          <Text style={{ fontSize: 11.5, fontWeight: "600", letterSpacing: 0.6, color: colors.foregroundMuted, textTransform: "uppercase" }}>
+            Data contributions  {quest.dataRequests.length}
           </Text>
           {store.handoffAvailable && <Pressable testID="router-quest-data-btn" accessibilityRole="button"
-            onPress={() => store.handOffQuest(dataRequestHandoff(groupId, quest))}
-            style={(s) => ({ paddingHorizontal: 8, paddingVertical: 3, borderRadius: 6, backgroundColor: (s as { hovered?: boolean }).hovered ? colors.surface2 : "transparent" })}>
-            <Text style={{ fontSize: 12, fontWeight: "600", color: colors.accent }}>Request / contribute</Text>
+            onPress={() => store.handOffQuest(dataRequestHandoff(groupId, quest))}>
+            <Text style={{ fontSize: 12, fontWeight: "500", color: colors.accent }}>Request</Text>
           </Pressable>}
         </View>
-        {!quest.dataRequests?.length
-          ? <Text style={{ fontSize: 12.5, lineHeight: 18, color: colors.foregroundMuted }}>
-            No private trace requests linked to this quest for you yet. Trace apps run inside the enclave so raw logs stay private.
+        {quest.dataRequests.map(dr => <View key={dr.requestId} testID="router-quest-data-item" style={{ gap: 3 }}>
+          <Text numberOfLines={1} style={{ fontSize: 12, color: colors.foregroundMuted }}>
+            <Text style={{ fontWeight: "600", color: dr.direction === "incoming" ? colors.accent : colors.foregroundMuted }}>
+              {dr.direction === "incoming" ? "needs your review" : "sent"} · {dr.state}
+            </Text>
+            {dr.direction === "incoming" ? ` · from ${dr.requester}` : ` · to ${dr.owner}`}
           </Text>
-          : quest.dataRequests.map(dr => <View key={dr.requestId} testID="router-quest-data-item"
-            style={{ padding: 8, borderRadius: 8, backgroundColor: colors.surface0, borderWidth: 1, borderColor: colors.border, gap: 4 }}>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-              <View style={{ paddingHorizontal: 6, paddingVertical: 1, borderRadius: 99, backgroundColor: alpha(dr.direction === "incoming" ? colors.accent : colors.foregroundMuted, 0.16, colors.surface2) }}>
-                <Text style={{ fontSize: 11, fontWeight: "600", color: dr.direction === "incoming" ? colors.accent : colors.foregroundMuted }}>
-                  {dr.direction === "incoming" ? "needs your review" : "sent"} · {dr.state}
-                </Text>
-              </View>
-              <Text numberOfLines={1} style={{ flex: 1, fontSize: 12, color: colors.foregroundMuted }}>
-                {dr.direction === "incoming" ? `from ${dr.requester}` : `to ${dr.owner}`}
-              </Text>
-            </View>
-            <Text numberOfLines={2} style={{ fontSize: 13, color: colors.foreground }}>{dr.objective || dr.purpose}</Text>
-            {dr.direction === "incoming" && store.handoffAvailable && <Pressable accessibilityRole="button"
-              onPress={() => store.handOffQuest(dataRequestHandoff(groupId, quest, dr))}
-              style={{ alignSelf: "flex-start", marginTop: 2 }}>
-              <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.accent }}>Review with my agent ›</Text>
-            </Pressable>}
-          </View>)}
-      </View>
+          <Text numberOfLines={2} style={{ fontSize: 13.5, color: colors.foreground }}>{dr.objective || dr.purpose}</Text>
+          {dr.direction === "incoming" && store.handoffAvailable && <Pressable accessibilityRole="button"
+            onPress={() => store.handOffQuest(dataRequestHandoff(groupId, quest, dr))}
+            style={{ alignSelf: "flex-start" }}>
+            <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.accent }}>Review with agent ›</Text>
+          </Pressable>}
+        </View>)}
+      </View>}
 
-      {/* Working now (local Paseo agents) */}
-      {!!quest.workingNow?.length && <View testID="router-quest-working" style={{ padding: 12, borderRadius: 10, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1, gap: 6 }}>
-        <Text style={{ fontSize: 14, fontWeight: "700", color: colors.foreground }}>Working now</Text>
-        {quest.workingNow.map(a => <Pressable key={a.agentId} accessibilityRole="button"
+      {/* Local Paseo agents on this quest (running + recent) */}
+      {hasAgents && <View testID="router-quest-working" style={{ paddingHorizontal: 14, paddingVertical: 12, borderTopWidth: 1, borderColor: colors.border, gap: 4 }}>
+        <Text style={{ fontSize: 11.5, fontWeight: "600", letterSpacing: 0.6, color: colors.foregroundMuted, textTransform: "uppercase", marginBottom: 2 }}>Agents on this quest</Text>
+        {(quest.workingNow ?? []).map(a => <Pressable key={a.agentId} testID={`router-quest-agent-${a.agentId}`} accessibilityRole="button"
           onPress={() => openChat?.(a.agentId)}
-          style={(s) => ({ flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 4, paddingHorizontal: 4, borderRadius: 7, backgroundColor: (s as { hovered?: boolean }).hovered ? colors.surface2 : "transparent" })}>
-          <PersonAvatar handle={a.title} size={24} colors={colors} />
+          style={(s) => ({ flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 5, paddingHorizontal: 6, marginHorizontal: -6, borderRadius: 6, backgroundColor: (s as { hovered?: boolean }).hovered ? colors.surface1 : "transparent" })}>
+          <PersonAvatar handle={a.title} size={22} colors={colors} />
           <View style={{ flex: 1, minWidth: 0 }}>
             <Text numberOfLines={1} style={{ fontSize: 13.5, fontWeight: "600", color: colors.foreground }}>{a.title}</Text>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
@@ -533,56 +946,70 @@ export function QuestDetailView({
               <Text style={{ fontSize: 11.5, color: colors.foregroundMuted }}>running</Text>
             </View>
           </View>
-          {openChat && <Text style={{ fontSize: 12, color: colors.accent }}>Open ›</Text>}
+          {openChat && <Text style={{ fontSize: 13, color: colors.foregroundMuted }}>›</Text>}
+        </Pressable>)}
+        {(quest.recentAgents ?? []).map(a => <Pressable key={a.agentId} testID={`router-quest-agent-${a.agentId}`} accessibilityRole="button"
+          onPress={() => openChat?.(a.agentId)}
+          style={(s) => ({ flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 5, paddingHorizontal: 6, marginHorizontal: -6, borderRadius: 6, backgroundColor: (s as { hovered?: boolean }).hovered ? colors.surface1 : "transparent" })}>
+          <PersonAvatar handle={a.title} size={22} colors={colors} />
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <Text numberOfLines={1} style={{ fontSize: 13.5, fontWeight: "500", color: colors.foreground }}>{a.title}</Text>
+            <Text style={{ fontSize: 11.5, color: colors.foregroundMuted }}>recent{a.updatedAt ? ` · ${shortWhen(a.updatedAt, now)}` : ""}</Text>
+          </View>
+          {openChat && <Text style={{ fontSize: 13, color: colors.foregroundMuted }}>›</Text>}
         </Pressable>)}
       </View>}
 
       {/* Prior art, findings, directions & questions */}
-      <View testID="router-quest-marks" style={{ padding: 12, borderRadius: 10, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1, gap: 6 }}>
-        <Pressable onPress={() => setShowPriorArt(v => !v)} style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-          <Text style={{ fontSize: 14, fontWeight: "700", color: colors.foreground }}>Prior art & findings ({knowledge.length})</Text>
+      <View testID="router-quest-marks" style={{ paddingHorizontal: 14, paddingVertical: 12, borderTopWidth: 1, borderColor: colors.border, gap: 4 }}>
+        <Pressable onPress={() => setShowPriorArt(v => !v)} style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 2 }}>
+          <Text style={{ fontSize: 11.5, fontWeight: "600", letterSpacing: 0.6, color: colors.foregroundMuted, textTransform: "uppercase" }}>
+            Prior art & findings{knowledge.length > 0 ? `  ${knowledge.length}` : ""}
+          </Text>
           <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>{showPriorArt ? "▾" : "▸"}</Text>
         </Pressable>
         {showPriorArt && (knowledge.length === 0
-          ? <Text style={{ fontSize: 13, color: colors.foregroundMuted }}>No findings, prior art, directions, or questions attached yet.</Text>
-          : knowledge.slice(0, 15).map(m => <View key={m.id} style={{ paddingTop: 5, borderTopWidth: 1, borderColor: colors.border, gap: 2 }}>
+          ? <Text style={{ fontSize: 13, color: colors.foregroundMuted }}>No findings or prior art yet.</Text>
+          : knowledge.slice(0, 15).map((m, idx) => <Pressable key={m.id} testID={`router-quest-mark-${m.id}`} accessibilityRole="button"
+            onPress={() => openNote(m.id)}
+            style={(s) => ({
+              paddingVertical: 7, paddingHorizontal: 6, marginHorizontal: -6, borderRadius: 6,
+              ...(idx > 0 ? { borderTopWidth: 1, borderColor: colors.border } : {}),
+              gap: 2, backgroundColor: (s as { hovered?: boolean }).hovered ? colors.surface1 : "transparent",
+            })}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-              <View style={{ paddingHorizontal: 6, paddingVertical: 1, borderRadius: 5, backgroundColor: colors.surface2 }}>
-                <Text style={{ fontSize: 11, fontWeight: "600", color: colors.foregroundMuted }}>{m.mark.replace("-", " ")}</Text>
-              </View>
-              <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>@{m.handle} · {shortWhen(m.at, now)}</Text>
+              <Text style={{ flex: 1, fontSize: 12, color: colors.foregroundMuted }}>
+                <Text style={{ fontWeight: "600", color: colors.foreground }}>{m.mark.replace("-", " ")}</Text>
+                {` · @${m.handle} · ${shortWhen(m.at, now)}`}
+              </Text>
+              <Text style={{ fontSize: 13, color: colors.foregroundMuted }}>›</Text>
             </View>
-            <Text style={{ fontSize: 13.5, lineHeight: 19, color: colors.foreground }}>{m.text}</Text>
-          </View>))}
+            <Text numberOfLines={2} style={{ fontSize: 13.5, lineHeight: 19, color: colors.foreground }}>{m.text}</Text>
+          </Pressable>))}
       </View>
 
-      {/* People & Points */}
-      {quest.people.length > 0 && <View style={{ padding: 10, borderRadius: 10, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1, gap: 6 }}>
-        <Text style={{ fontSize: 13, fontWeight: "700", color: colors.foreground }}>Contributors</Text>
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-          {quest.people.slice(0, 8).map(p => <View key={p.handle} style={{ flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 7, paddingVertical: 3, borderRadius: 99, backgroundColor: colors.surface0, borderWidth: 1, borderColor: colors.border }}>
-            <PersonAvatar handle={p.handle} size={18} colors={colors} />
-            <Text style={{ fontSize: 12.5, color: colors.foreground }}>@{p.handle}</Text>
-            {p.points > 0 && <Text style={{ fontSize: 12, fontWeight: "700", color: colors.accent }}>{p.points} pts</Text>}
-          </View>)}
-        </View>
+      {/* Contributors (quiet single-line footer) */}
+      {quest.people.length > 0 && <View style={{ paddingHorizontal: 14, paddingTop: 10, borderTopWidth: 1, borderColor: colors.border }}>
+        <Text style={{ fontSize: 12, lineHeight: 18, color: colors.foregroundMuted }}>
+          Contributors: {quest.people.slice(0, 8).map(p => `@${p.handle}${p.points > 0 ? ` (${p.points} pts)` : ""}`).join(" · ")}
+        </Text>
       </View>}
     </ScrollView>
 
-    {/* Bottom Update Composer */}
-    <View testID="router-quest-composer" style={{ borderTopWidth: 1, borderColor: colors.border, padding: 10, gap: 6, backgroundColor: colors.surface0 }}>
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 5 }}>
+    {/* Bottom Update Composer (quiet text tabs + input matching conversation composer) */}
+    <View testID="router-quest-composer" style={{ borderTopWidth: 1, borderColor: colors.border, paddingHorizontal: 10, paddingTop: 7, paddingBottom: 10, gap: 6, backgroundColor: colors.surface0 }}>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 12, paddingHorizontal: 2 }}>
         {MARK_KINDS.map(k => {
           const active = markKind === k.id;
           return <Pressable key={k.id} testID={`router-quest-kind-${k.id}`} accessibilityRole="button" onPress={() => setMarkKind(k.id)}
-            style={{ paddingHorizontal: 8, paddingVertical: 3, borderRadius: 99, backgroundColor: active ? alpha(colors.accent, 0.2, colors.surface2) : colors.surface1, borderWidth: 1, borderColor: active ? colors.accent : colors.border }}>
-            <Text style={{ fontSize: 11.5, fontWeight: active ? "700" : "500", color: active ? colors.accent : colors.foregroundMuted }}>{k.label}</Text>
+            style={{ paddingVertical: 2 }}>
+            <Text style={{ fontSize: 12, fontWeight: active ? "700" : "400", color: active ? colors.accent : colors.foregroundMuted }}>{k.label}</Text>
           </Pressable>;
         })}
       </ScrollView>
       <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 6 }}>
         <HostTextInput testID="router-quest-input" value={draft} onChangeText={setDraft}
-          placeholder={`Post a ${markKind.replace("-", " ")} to ${quest.name}…`}
+          placeholder={`Post a ${markKind.replace("-", " ")}…`}
           placeholderTextColor={colors.foregroundMuted} multiline
           style={{ flex: 1, minHeight: 36, maxHeight: 96, paddingHorizontal: 10, paddingVertical: 7, borderRadius: 9, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1, color: colors.foreground, fontSize: 13.5, lineHeight: 18 } as object} />
         <Pressable testID="router-quest-send" accessibilityRole="button" accessibilityLabel={canDirectWrite ? "Post update" : "Post via my agent"}
@@ -598,88 +1025,104 @@ export function QuestDetailView({
 }
 
 function CandidateRow({
-  groupId, quest, candidate, isAdmin, viewerHandle, canSoloAdopt, adopting, onAdopt, store, colors,
+  groupId, quest, candidate, first, isAdmin, viewerHandle, canSoloAdopt, adopting, onAdopt, onOpenNote, store, colors,
 }: {
-  groupId: string; quest: QuestView; candidate: QuestCandidate; isAdmin: boolean; viewerHandle?: string;
-  canSoloAdopt: boolean; adopting: boolean; onAdopt(c: QuestCandidate, solo: boolean): void; store: Store; colors: Colors;
+  groupId: string; quest: QuestView; candidate: QuestCandidate; first: boolean; isAdmin: boolean; viewerHandle?: string;
+  canSoloAdopt: boolean; adopting: boolean; onAdopt(c: QuestCandidate, solo: boolean): void; onOpenNote(id: string): void; store: Store; colors: Colors;
 }) {
   const f = candidate.fields;
-  const chipColor = candidate.status === "adopted" ? colors.statusSuccess
+  const currentVersion = quest.versions.find(v => v.current) ?? quest.versions[0];
+  const isAdoptedSelfChecked = candidate.status === "adopted" && !!quest.benchmark?.selfChecked && currentVersion?.candidate === candidate.id;
+  const chipColor = isAdoptedSelfChecked ? colors.statusWarning
+    : candidate.status === "adopted" ? colors.statusSuccess
     : candidate.status === "reproduced" ? colors.accent
     : candidate.status === "not-reproduced" ? colors.statusDanger : colors.statusWarning;
-  const canReproduce = store.handoffAvailable && candidate.status !== "adopted" && viewerHandle !== candidate.handle;
+  const chipLabel = isAdoptedSelfChecked ? "adopted solo · needs check"
+    : candidate.status === "waiting" ? "needs reproduction"
+    : candidate.status === "not-reproduced" ? "did not hold" : candidate.status;
+  const isOwnCandidate = !!viewerHandle && viewerHandle.toLowerCase() === candidate.handle.toLowerCase();
+  const canReproduce = store.handoffAvailable && (candidate.status !== "adopted" || isAdoptedSelfChecked) && !isOwnCandidate;
   const needsAgreement = !!f.standsInForJudgment && !f.agreement;
   const canAdoptPeer = isAdmin && candidate.status === "reproduced" && !needsAgreement;
   const canAdoptSolo = isAdmin && canSoloAdopt && candidate.status === "waiting" && !needsAgreement;
 
-  return <View testID={`router-quest-candidate-${candidate.id}`} style={{ padding: 9, borderRadius: 8, backgroundColor: colors.surface0, borderWidth: 1, borderColor: colors.border, gap: 4 }}>
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-      <View style={{ paddingHorizontal: 6, paddingVertical: 1, borderRadius: 99, backgroundColor: alpha(chipColor, 0.16, colors.surface2) }}>
-        <Text style={{ fontSize: 11, fontWeight: "700", color: chipColor }}>{candidate.status}</Text>
+  return <View testID={`router-quest-candidate-${candidate.id}`} style={{ ...(first ? {} : { paddingTop: 10, borderTopWidth: 1, borderColor: colors.border }), gap: 4 }}>
+    <Pressable testID={`router-quest-candidate-open-${candidate.id}`} accessibilityRole="button" onPress={() => onOpenNote(candidate.id)}
+      style={(s) => ({ gap: 3, borderRadius: 6, paddingVertical: 4, paddingHorizontal: 6, marginHorizontal: -6, backgroundColor: (s as { hovered?: boolean }).hovered ? colors.surface1 : "transparent" })}>
+      <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 6 }}>
+        <Text style={{ fontSize: 14, fontWeight: "600", color: colors.foreground, flex: 1, flexShrink: 1 }}>{f.title}</Text>
+        <Text style={{ fontSize: 13, color: colors.foregroundMuted }}>›</Text>
       </View>
-      <Text style={{ fontSize: 13.5, fontWeight: "600", color: colors.foreground, flexShrink: 1 }}>{f.title}</Text>
-    </View>
-    <Text style={{ fontSize: 12.5, color: colors.foregroundMuted }}>
-      @{candidate.handle} · {f.metric} ({f.better} is better) · baseline {formatScore(f.baseline)}{f.noise !== undefined ? ` ± ${formatScore(f.noise)}` : ""}
-    </Text>
-    <Text style={{ fontSize: 12.5, lineHeight: 17, color: colors.foreground }}>{f.howToScore}</Text>
-    {f.why && <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>Why: {f.why}</Text>}
-    {f.couldMislead && <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>Could mislead: {f.couldMislead}</Text>}
-    {f.standsInForJudgment && <Text style={{ fontSize: 12, color: f.agreement ? colors.foregroundMuted : colors.statusWarning }}>
-      Human-judgment proxy · agreement: {f.agreement ?? "not measured yet (needed before adoption)"}
-    </Text>}
-    {candidate.reproductions.length > 0 && <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
-      Checks: {candidate.reproductions.map(r => `@${r.handle} got ${formatScore(r.score)} (${r.confirms ? "holds" : "did not hold"})`).join(", ")}
-    </Text>}
-    {(canReproduce || canAdoptPeer || canAdoptSolo) && <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginTop: 4 }}>
-      {canReproduce && <Pressable accessibilityRole="button"
-        onPress={() => store.handOffQuest(reproduceCandidateHandoff(groupId, quest, candidate))}
-        style={{ paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6, borderWidth: 1, borderColor: colors.accent }}>
-        <Text style={{ fontSize: 12, fontWeight: "600", color: colors.accent }}>Reproduce with agent</Text>
-      </Pressable>}
+      <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+        <Text style={{ fontWeight: "600", color: chipColor }}>{chipLabel}</Text>
+        {` · @${candidate.handle} · baseline ${formatScore(f.baseline)}${f.noise !== undefined ? ` ± ${formatScore(f.noise)}` : ""} (${f.better} is better)`}
+      </Text>
+      <Text numberOfLines={3} style={{ fontSize: 13, lineHeight: 18, color: colors.foreground }}>{f.howToScore}</Text>
+      {f.standsInForJudgment && !f.agreement && <Text style={{ fontSize: 12, color: colors.statusWarning }}>
+        Needs human-agreement check before adoption
+      </Text>}
+      {candidate.reproductions.length > 0 && <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+        Checks: {candidate.reproductions.map(r => `@${r.handle} got ${formatScore(r.score)} (${r.confirms ? "holds" : "did not hold"})`).join(", ")}
+      </Text>}
+    </Pressable>
+    {(canReproduce || canAdoptPeer || canAdoptSolo) && <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 14, marginTop: 2 }}>
       {canAdoptPeer && <Pressable testID={`router-quest-adopt-${candidate.id}`} accessibilityRole="button" disabled={adopting}
-        onPress={() => onAdopt(candidate, false)}
-        style={{ paddingHorizontal: 9, paddingVertical: 4, borderRadius: 6, backgroundColor: colors.statusSuccess || colors.accent }}>
-        <Text style={{ fontSize: 12, fontWeight: "700", color: colors.accentForeground }}>{adopting ? "Adopting…" : "Adopt benchmark"}</Text>
+        onPress={() => onAdopt(candidate, false)}>
+        <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.accent }}>{adopting ? "Adopting…" : "Adopt benchmark"}</Text>
       </Pressable>}
       {canAdoptSolo && <Pressable testID={`router-quest-adopt-solo-${candidate.id}`} accessibilityRole="button" disabled={adopting}
-        onPress={() => onAdopt(candidate, true)}
-        style={{ paddingHorizontal: 9, paddingVertical: 4, borderRadius: 6, borderWidth: 1, borderColor: colors.statusWarning }}>
-        <Text style={{ fontSize: 12, fontWeight: "600", color: colors.statusWarning }}>{adopting ? "Adopting…" : "Adopt solo (self-checked)"}</Text>
+        onPress={() => onAdopt(candidate, true)}>
+        <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.statusWarning }}>{adopting ? "Adopting…" : "Adopt solo"}</Text>
+      </Pressable>}
+      {canReproduce && <Pressable testID={`router-quest-reproduce-${candidate.id}`} accessibilityRole="button"
+        onPress={() => store.handOffQuest(reproduceCandidateHandoff(groupId, quest, candidate))}>
+        <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.accent }}>
+          {isAdoptedSelfChecked ? "Reproduce baseline" : "Reproduce"}
+        </Text>
       </Pressable>}
     </View>}
   </View>;
 }
 
-function AttemptRow({ attempt, now, colors }: { attempt: QuestAttempt; now: number; colors: Colors }) {
+function AttemptRow({ attempt, first, now, onOpenNote, colors }: { attempt: QuestAttempt; first: boolean; now: number; onOpenNote(id: string): void; colors: Colors }) {
   const isFail = attempt.kind === "failed-attempt";
   const badge = isFail ? { label: "failed", color: colors.statusDanger }
     : attempt.status === "disputed" ? { label: "disputed", color: colors.statusDanger }
     : attempt.status === "checked" ? { label: attempt.movedBest ? "kept" : "checked", color: colors.statusSuccess }
     : { label: "waiting check", color: colors.statusWarning };
 
-  return <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8, paddingTop: 5, borderTopWidth: 1, borderColor: colors.border }}>
+  return <Pressable testID={`router-quest-attempt-${attempt.id}`} accessibilityRole="button" onPress={() => onOpenNote(attempt.id)}
+    style={(s) => ({
+      flexDirection: "row", alignItems: "flex-start", gap: 8, paddingVertical: 7, paddingHorizontal: 6, marginHorizontal: -6, borderRadius: 6,
+      ...(first ? {} : { borderTopWidth: 1, borderColor: colors.border }),
+      backgroundColor: (s as { hovered?: boolean }).hovered ? colors.surface1 : "transparent",
+    })}>
     <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-      <Text numberOfLines={2} style={{ fontSize: 13.5, color: colors.foreground }}>
+      <Text numberOfLines={2} style={{ fontSize: 13.5, lineHeight: 19, color: colors.foreground }}>
         {!isFail && attempt.score !== undefined ? <Text style={{ fontWeight: "700" }}>{formatScore(attempt.score)} · </Text> : null}
         {attempt.text}
       </Text>
-      <Text style={{ fontSize: 11.5, color: colors.foregroundMuted }}>@{attempt.handle} · {shortWhen(attempt.at, now)}</Text>
+      <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+        <Text style={{ fontWeight: "600", color: badge.color }}>{badge.label}</Text>
+        {` · @${attempt.handle} · ${shortWhen(attempt.at, now)}`}
+      </Text>
     </View>
-    <View style={{ paddingHorizontal: 7, paddingVertical: 2, borderRadius: 99, backgroundColor: alpha(badge.color, 0.16, colors.surface2) }}>
-      <Text style={{ fontSize: 11, fontWeight: "700", color: badge.color }}>{badge.label}</Text>
-    </View>
-  </View>;
+    <Text style={{ fontSize: 13, color: colors.foregroundMuted, paddingTop: 2 }}>›</Text>
+  </Pressable>;
 }
 
 // ── New Quest View ───────────────────────────────────────────────────────────
 
 export function NewQuestView({ initialGroupId, state, store, colors }: { initialGroupId?: string; state: State; store: Store; colors: Colors }) {
   const payload = state.data?.quests;
-  const groups = payload?.groups ?? [];
-  const [groupId, setGroupId] = useState(initialGroupId ?? groups[0]?.groupId ?? "");
+  const allGroups = payload?.groups ?? [];
+  const adminGroups = allGroups.filter(g => g.viewerIsAdmin !== false);
+  const groups = adminGroups.length ? adminGroups : allGroups;
+  const defaultGroup = initialGroupId && groups.some(g => g.groupId === initialGroupId) ? initialGroupId : groups[0]?.groupId ?? "";
+  const [groupId, setGroupId] = useState(defaultGroup);
   const [title, setTitle] = useState("");
   const [goal, setGoal] = useState("");
+  const [priorArt, setPriorArt] = useState("");
   const [aim, setAim] = useState("");
   const [budget, setBudget] = useState("");
   const [guards, setGuards] = useState("");
@@ -689,22 +1132,33 @@ export function NewQuestView({ initialGroupId, state, store, colors }: { initial
   const canDirectWrite = payload?.capabilities.questWrites === true;
   const slug = slugifyQuest(title);
 
+  const parseFields = (): { err: string } | { aimNum: number | undefined; guardList: string[] } => {
+    if (!groupId) return { err: "Choose a quest-enabled private group." };
+    if (slug.length < 3) return { err: "Quest name needs at least 3 letters or numbers." };
+    if (!goal.trim()) return { err: "Describe the quest's goal in plain words." };
+    const aimNum = aim.trim() ? Number(aim.trim()) : undefined;
+    if (aim.trim() && !Number.isFinite(aimNum)) return { err: "Aim must be a number (or leave it blank)." };
+    const guardList = guards.split(",").map(s => slugifyQuest(s)).filter(s => s.length >= 3);
+    return { aimNum, guardList };
+  };
+
   const create = async () => {
     setError(null);
-    if (!groupId) { setError("Choose a quest-enabled private group."); return; }
-    if (slug.length < 3) { setError("Quest name needs at least 3 letters or numbers."); return; }
-    if (!goal.trim()) { setError("Describe the quest's goal in plain words."); return; }
-    const aimNum = aim.trim() ? Number(aim.trim()) : undefined;
-    if (aim.trim() && !Number.isFinite(aimNum)) { setError("Aim must be a number (or leave it blank)."); return; }
-    const guardList = guards.split(",").map(s => slugifyQuest(s)).filter(s => s.length >= 3);
+    const parsed = parseFields();
+    if ("err" in parsed) { setError(parsed.err); return; }
+    const priorArtText = priorArt.trim();
 
     if (canDirectWrite) {
+      if (priorArtText.length < 10) {
+        setError("Summarize what prior art you checked (at least 10 characters), or let your agent search prior art first.");
+        return;
+      }
       setBusy(true);
       const benchmark: Record<string, unknown> = {
-        kind: "quest", quest: slug, goal: goal.trim(),
-        ...(aimNum !== undefined ? { aim: aimNum } : {}),
+        kind: "quest", quest: slug, goal: goal.trim(), prior_art: priorArtText,
+        ...(parsed.aimNum !== undefined ? { aim: parsed.aimNum } : {}),
         ...(budget.trim() ? { budget: budget.trim() } : {}),
-        ...(guardList.length ? { guards: guardList } : {}),
+        ...(parsed.guardList.length ? { guards: parsed.guardList } : {}),
       };
       const res = await store.postQuestNote(groupId, `Starting quest "${slug}": ${goal.trim()}`, benchmark);
       setBusy(false);
@@ -712,12 +1166,21 @@ export function NewQuestView({ initialGroupId, state, store, colors }: { initial
       store.go({ view: "quest", groupId, name: slug });
     } else if (store.handoffAvailable) {
       store.handOffQuest(createQuestHandoff(groupId, {
-        name: slug, goal: goal.trim(), aim: aimNum, budget: budget.trim() || undefined, guards: guardList,
+        name: slug, goal: goal.trim(), priorArt: priorArtText || undefined, aim: parsed.aimNum, budget: budget.trim() || undefined, guards: parsed.guardList,
       }));
       store.back();
     } else {
       setError("Direct quest creation unlocks once the server update deploys.");
     }
+  };
+
+  const createViaAgent = () => {
+    setError(null);
+    const parsed = parseFields();
+    if ("err" in parsed) { setError(parsed.err); return; }
+    store.handOffQuest(createQuestHandoff(groupId, {
+      name: slug, goal: goal.trim(), priorArt: priorArt.trim() || undefined, aim: parsed.aimNum, budget: budget.trim() || undefined, guards: parsed.guardList,
+    }));
   };
 
   return <View testID="router-new-quest" style={{ flex: 1, minHeight: 0, backgroundColor: colors.surface0 }}>
@@ -754,6 +1217,13 @@ export function NewQuestView({ initialGroupId, state, store, colors }: { initial
           placeholder="What is the group trying to improve or discover?" placeholderTextColor={colors.foregroundMuted}
           style={{ minHeight: 68, padding: 9, borderRadius: 8, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1, color: colors.foreground, fontSize: 14, textAlignVertical: "top" } as object} />
       </View>
+      <View style={{ gap: 4 }}>
+        <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.foreground }}>Prior art checked (required)</Text>
+        <HostTextInput testID="router-new-quest-prior-art" value={priorArt} onChangeText={setPriorArt} multiline
+          placeholder="e.g. Checked Router and literature; no existing benchmark measures this directly." placeholderTextColor={colors.foregroundMuted}
+          style={{ minHeight: 56, padding: 9, borderRadius: 8, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1, color: colors.foreground, fontSize: 13.5, textAlignVertical: "top" } as object} />
+        <Text style={{ fontSize: 11.5, color: colors.foregroundMuted }}>Router requires at least 10 characters summarizing what you searched before opening a new quest.</Text>
+      </View>
       <View style={{ flexDirection: "row", gap: 8 }}>
         <View style={{ flex: 1, gap: 4 }}>
           <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.foreground }}>Aim (optional)</Text>
@@ -781,6 +1251,10 @@ export function NewQuestView({ initialGroupId, state, store, colors }: { initial
           {busy ? "Creating…" : canDirectWrite ? "Start quest" : "Start quest via my agent"}
         </Text>
       </Pressable>
+      {canDirectWrite && store.handoffAvailable && <Pressable testID="router-new-quest-agent" accessibilityRole="button" disabled={busy} onPress={createViaAgent}
+        style={(s) => ({ paddingVertical: 8, borderRadius: 9, alignItems: "center", borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1, opacity: s.pressed ? 0.85 : 1 })}>
+        <Text style={{ fontSize: 13, fontWeight: "600", color: colors.accent }}>Research prior art & start with agent</Text>
+      </Pressable>}
     </ScrollView>
   </View>;
 }
