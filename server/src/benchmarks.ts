@@ -24,6 +24,8 @@ export const POINTS = {
   /** Points per unit of the metric gained, when a scenario does not set its own. */
   perUnitDefault: 100,
   firstScore: 25,
+  /** For adding a genuinely new non-dominated interior point to a multi-metric Pareto frontier. */
+  frontierPoint: 50,
   review: 15,
   replication: 30,
   /** For a reviewer whose disagreement led the author to revise. */
@@ -34,6 +36,7 @@ export const POINTS = {
   helpedSomeone: 20,
 } as const;
 
+export const MAX_INTERIOR_FRONTIER_BONUSES = 3;
 export const DEFAULT_TOLERANCE = 0.01;
 const EPS = 1e-9;
 const MAX_LINE = 160;
@@ -41,6 +44,34 @@ const MAX_LEVEL = 1000;
 
 export type Better = 'lower' | 'higher';
 export type CheckKind = 'review' | 'replication';
+export type MetricRole = 'objective' | 'guard';
+
+/** One named axis of a multi-metric benchmark: either a Pareto objective or a hard per-attempt guard. */
+export interface MetricSpec {
+  /** Stable metric key, e.g. "verbatim_edits", "video_delta", "latency_p50_ms". */
+  name: string;
+  /** Human-readable name and units, e.g. "p50 latency (ms)". */
+  label: string;
+  better: Better;
+  /** 'objective' axes form the Pareto frontier; 'guard' axes are hard pass/fail bars per attempt. */
+  role: MetricRole;
+  /** Starting score measured on the baseline run. */
+  baseline: number;
+  /** For role='guard': required threshold (defaults to baseline = "must not get worse"). */
+  bar?: number;
+  /** For role='objective': optional target score for aimReached. */
+  aim?: number;
+  /** Smallest gain that counts as real progress on this axis (default 0). */
+  minGain?: number;
+  /** Review, replication and reproduction tolerance on this axis (default 0.01). */
+  tolerance?: number;
+  /** Points per unit gained when this objective sets a new per-axis best (default 100). */
+  pointsPerUnit?: number;
+  /** True when this axis stands in for a person's judgment, such as an AI judge. */
+  standsInForJudgment?: boolean;
+  /** Measured agreement with members' own calls on unseen cases. Needed before adopting if standsInForJudgment. */
+  agreement?: string;
+}
 
 export interface ScenarioFields {
   kind: 'scenario';
@@ -70,6 +101,8 @@ export interface ScenarioFields {
   adopts?: string;
   /** With `adopts`: adopt a candidate solo before a second member reproduces it (0 points until reproduced). */
   selfChecked?: boolean;
+  /** Optional multi-metric specification: objectives form a Pareto frontier; guards are hard per-attempt bars. */
+  metrics?: MetricSpec[];
 }
 
 export type QuestStatus = 'open' | 'done' | 'stopped';
@@ -122,6 +155,8 @@ export interface CandidateFields {
   standsInForJudgment?: boolean;
   /** Its measured agreement with members' own calls on cases it has not seen. Needed before such a candidate is adopted. */
   agreement?: string;
+  /** Optional multi-metric specification: objectives form a Pareto frontier; guards are hard per-attempt bars. */
+  metrics?: MetricSpec[];
 }
 
 /** Someone other than the proposer measures a candidate's starting score again. */
@@ -130,6 +165,8 @@ export interface ReproductionFields {
   /** The candidate note's ID. */
   candidate: string;
   score: number;
+  /** For multi-metric candidates: measured value for every declared metric key. */
+  scores?: Record<string, number>;
 }
 
 /** Any member attaches something to a quest; the note's text says what. */
@@ -145,6 +182,10 @@ export interface ResultFields {
   kind: 'result';
   scenario: string;
   score: number;
+  /** True when `score` was explicitly supplied by the caller (used to check consistency with `scores`). */
+  explicitScore?: boolean;
+  /** For multi-metric scenarios: measured value for every declared metric key (objectives and guards). */
+  scores?: Record<string, number>;
   method: string;
   /** One line: command, model and code version, so someone can replicate it. */
   run?: string;
@@ -164,6 +205,8 @@ export interface CheckFields {
   result: string;
   /** The score the reviewer or replicator got. */
   score: number;
+  /** For multi-metric scenarios: reviewer/replicator value for every declared metric key. */
+  scores?: Record<string, number>;
   outputsSha256?: string;
 }
 
@@ -182,10 +225,154 @@ export function touchesQuest(note: BenchmarkNote): boolean {
 }
 
 const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const METRIC_KEY = /^[a-z0-9]+(?:[_-][a-z0-9]+)*$/;
 const NOTE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const SHA256 = /^[a-f0-9]{64}$/;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const HANDLE = /^[a-z][a-z0-9_]{2,14}$/;
+const MAX_METRICS = 6;
+const MAX_OBJECTIVES = 4;
+const MAX_GUARDS = 4;
+
+function metricKey(value: unknown, field: string): string {
+  const text = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (text.length < 1 || text.length > 48 || !METRIC_KEY.test(text)) {
+    throw new Error(`benchmark.${field} must be 1-48 lowercase letters, digits, hyphens or underscores, for example "latency_p50_ms".`);
+  }
+  return text;
+}
+
+function normalizeMetrics(value: unknown): MetricSpec[] | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new Error('benchmark.metrics must be a non-empty list of metric objects.');
+  }
+  if (value.length > MAX_METRICS) {
+    throw new Error(`benchmark.metrics may declare at most ${MAX_METRICS} metrics.`);
+  }
+  const seen = new Set<string>();
+  const out: MetricSpec[] = [];
+  let objectives = 0;
+  let guards = 0;
+  for (let i = 0; i < value.length; i++) {
+    const raw = value[i];
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error(`benchmark.metrics[${i}] must be an object.`);
+    }
+    const r = raw as Record<string, unknown>;
+    const pick = (snake: string, camel: string) => r[snake] ?? r[camel];
+    const name = metricKey(r.name, `metrics[${i}].name`);
+    if (seen.has(name)) throw new Error(`benchmark.metrics has duplicate metric name "${name}".`);
+    seen.add(name);
+    if (r.better !== 'lower' && r.better !== 'higher') {
+      throw new Error(`benchmark.metrics[${i}].better must be "lower" or "higher".`);
+    }
+    const role: MetricRole = r.role === undefined || r.role === null || r.role === ''
+      ? 'objective'
+      : r.role === 'objective' || r.role === 'guard'
+        ? r.role
+        : (() => { throw new Error(`benchmark.metrics[${i}].role must be "objective" or "guard".`); })();
+    if (role === 'objective') objectives++; else guards++;
+    const label = line(r.label ?? r.metric ?? name, `metrics[${i}].label`, true);
+    const baseline = num(r.baseline, `metrics[${i}].baseline`, true);
+    const spec: MetricSpec = { name, label, better: r.better, role, baseline };
+    const bar = num(r.bar, `metrics[${i}].bar`, false);
+    if (bar !== undefined) {
+      if (role !== 'guard') throw new Error(`benchmark.metrics[${i}].bar is only for role "guard" metrics.`);
+      spec.bar = bar;
+    }
+    const aim = num(r.aim, `metrics[${i}].aim`, false);
+    if (aim !== undefined) {
+      if (role !== 'objective') throw new Error(`benchmark.metrics[${i}].aim is only for role "objective" metrics.`);
+      spec.aim = aim;
+    }
+    const minGain = num(pick('min_gain', 'minGain'), `metrics[${i}].min_gain`, false, n => n >= 0, 'zero or more');
+    if (minGain !== undefined) spec.minGain = minGain;
+    const tolerance = num(r.tolerance, `metrics[${i}].tolerance`, false, n => n >= 0, 'zero or more');
+    if (tolerance !== undefined) spec.tolerance = tolerance;
+    const ppu = num(pick('points_per_unit', 'pointsPerUnit'), `metrics[${i}].points_per_unit`, false, n => n > 0 && n <= 100000, 'a number above 0 and at most 100000');
+    if (ppu !== undefined) spec.pointsPerUnit = ppu;
+    if (flag(pick('stands_in_for_judgment', 'standsInForJudgment'))) spec.standsInForJudgment = true;
+    const agreement = line(r.agreement, `metrics[${i}].agreement`, false, MAX_LONG_LINE);
+    if (agreement) spec.agreement = agreement;
+    out.push(spec);
+  }
+  if (objectives === 0) throw new Error('benchmark.metrics must include at least one metric with role "objective".');
+  if (objectives > MAX_OBJECTIVES) throw new Error(`benchmark.metrics may include at most ${MAX_OBJECTIVES} objective metrics.`);
+  if (guards > MAX_GUARDS) throw new Error(`benchmark.metrics may include at most ${MAX_GUARDS} guard metrics.`);
+  return out;
+}
+
+function normalizeScores(value: unknown): Record<string, number> | undefined {
+  if (value === undefined || value === null) return undefined;
+  const parsed = parseObjectText(value, 'benchmark.scores');
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('benchmark.scores must be an object mapping metric names to numbers.');
+  }
+  const entries = Object.entries(parsed as Record<string, unknown>);
+  if (entries.length === 0) throw new Error('benchmark.scores must not be empty.');
+  if (entries.length > MAX_METRICS) throw new Error(`benchmark.scores may have at most ${MAX_METRICS} entries.`);
+  const out: Record<string, number> = {};
+  for (const [k, v] of entries) {
+    const key = metricKey(k, `scores.${k}`);
+    if (key in out) throw new Error(`benchmark.scores has duplicate metric "${key}".`);
+    out[key] = num(v, `scores.${key}`, true);
+  }
+  return out;
+}
+
+export function primaryObjective(metrics: MetricSpec[]): MetricSpec {
+  return metrics.find(m => m.role === 'objective') ?? metrics[0]!;
+}
+
+export function objectiveMetrics(metrics: MetricSpec[]): MetricSpec[] {
+  return metrics.filter(m => m.role === 'objective');
+}
+
+export function guardMetrics(metrics: MetricSpec[]): MetricSpec[] {
+  return metrics.filter(m => m.role === 'guard');
+}
+
+export function metricScoresProblem(
+  metrics: MetricSpec[],
+  scores: Record<string, number> | undefined,
+  explicitScore?: number,
+): string | undefined {
+  const names = metrics.map(m => m.name);
+  if (!scores) {
+    return `This scenario measures multiple metrics (${names.join(', ')}). Supply all of them in benchmark.scores — an unmeasured metric is not a pass.`;
+  }
+  const missing = names.filter(n => !(n in scores));
+  if (missing.length) {
+    return `Missing required metric(s) in benchmark.scores: ${missing.join(', ')}. Report every declared objective and guard on the same run.`;
+  }
+  const known = new Set(names);
+  const extra = Object.keys(scores).filter(k => !known.has(k));
+  if (extra.length) {
+    return `Unknown metric(s) in benchmark.scores: ${extra.join(', ')}. Expected: ${names.join(', ')}.`;
+  }
+  if (explicitScore !== undefined) {
+    const primary = primaryObjective(metrics);
+    if (Math.abs(explicitScore - scores[primary.name]!) > EPS) {
+      return `benchmark.score (${formatScore(explicitScore)}) must match benchmark.scores.${primary.name} (${formatScore(scores[primary.name]!)}).`;
+    }
+  }
+  return undefined;
+}
+
+export function evaluateGuards(metrics: MetricSpec[], scores: Record<string, number>): { guardsPassed: boolean; failedGuards: string[] } {
+  const failedGuards: string[] = [];
+  for (const m of guardMetrics(metrics)) {
+    const value = scores[m.name];
+    const bar = m.bar ?? m.baseline;
+    if (value === undefined || !atLeastAsGood(m.better, value, bar)) failedGuards.push(m.name);
+  }
+  return { guardsPassed: failedGuards.length === 0, failedGuards };
+}
+
+export function formatScoreVector(metrics: MetricSpec[], scores: Record<string, number>): string {
+  return metrics.map(m => `${m.name}=${formatScore(scores[m.name]!)}`).join(', ');
+}
 
 function slug(value: unknown, field: string): string {
   const text = typeof value === 'string' ? value.trim().toLowerCase() : '';
@@ -218,6 +405,7 @@ function flag(value: unknown): boolean {
 
 function num(value: unknown, field: string, required: true, ok?: (n: number) => boolean, hint?: string): number;
 function num(value: unknown, field: string, required: false, ok?: (n: number) => boolean, hint?: string): number | undefined;
+function num(value: unknown, field: string, required: boolean, ok?: (n: number) => boolean, hint?: string): number | undefined;
 function num(value: unknown, field: string, required: boolean, ok?: (n: number) => boolean, hint?: string): number | undefined {
   if (value === undefined || value === null || value === '') {
     if (required) throw new Error(`benchmark.${field} is required: a number.`);
@@ -267,21 +455,32 @@ export function normalizeBenchmarkNote(input: unknown): BenchmarkNote | undefine
   const pick = (snake: string, camel: string) => raw[snake] ?? raw[camel];
 
   if (raw.kind === 'scenario') {
-    if (raw.better !== 'lower' && raw.better !== 'higher') throw new Error('benchmark.better must be "lower" or "higher".');
+    const metrics = normalizeMetrics(raw.metrics);
+    const primary = metrics ? primaryObjective(metrics) : undefined;
+    const rawBetter = raw.better ?? primary?.better;
+    if (rawBetter !== 'lower' && rawBetter !== 'higher') throw new Error('benchmark.better must be "lower" or "higher".');
+    if (primary && raw.better !== undefined && raw.better !== primary.better) {
+      throw new Error(`benchmark.better ("${raw.better}") must match primary objective "${primary.name}" ("${primary.better}").`);
+    }
     const note: ScenarioFields = {
       kind: 'scenario',
       name: slug(raw.scenario ?? raw.name, 'scenario'),
       title: line(raw.title, 'title', true),
       region: slug(raw.region, 'region'),
-      metric: line(raw.metric, 'metric', true),
-      better: raw.better,
+      metric: line(raw.metric ?? primary?.label, 'metric', true),
+      better: rawBetter,
     };
     const perUnit = num(pick('points_per_unit', 'pointsPerUnit'), 'points_per_unit', false, n => n > 0 && n <= 100000, 'a number above 0 and at most 100000');
     if (perUnit !== undefined) note.pointsPerUnit = perUnit;
     const tolerance = num(raw.tolerance, 'tolerance', false, n => n >= 0, 'zero or more');
     if (tolerance !== undefined) note.tolerance = tolerance;
-    const baseline = num(raw.baseline, 'baseline', false);
+    const rawBaseline = num(raw.baseline, 'baseline', false);
+    if (primary && rawBaseline !== undefined && Math.abs(rawBaseline - primary.baseline) > EPS) {
+      throw new Error(`benchmark.baseline (${formatScore(rawBaseline)}) must match primary objective "${primary.name}" baseline (${formatScore(primary.baseline)}).`);
+    }
+    const baseline = rawBaseline ?? primary?.baseline;
     if (baseline !== undefined) note.baseline = baseline;
+    if (metrics) note.metrics = metrics;
     const published = num(pick('published_score', 'publishedScore'), 'published_score', false);
     if (published !== undefined) {
       note.publishedScore = published;
@@ -296,6 +495,7 @@ export function normalizeBenchmarkNote(input: unknown): BenchmarkNote | undefine
     if (how) note.howToScore = how;
     const minGain = num(pick('min_gain', 'minGain'), 'min_gain', false, n => n >= 0, 'zero or more');
     if (minGain !== undefined) note.minGain = minGain;
+    else if (primary?.minGain !== undefined) note.minGain = primary.minGain;
     const testSet = sha(pick('test_set_sha256', 'testSetSha256'), 'test_set_sha256');
     if (testSet) note.testSetSha256 = testSet;
     if (raw.quest !== undefined && raw.quest !== null && raw.quest !== '') note.quest = slug(raw.quest, 'quest');
@@ -330,17 +530,28 @@ export function normalizeBenchmarkNote(input: unknown): BenchmarkNote | undefine
   }
 
   if (raw.kind === 'candidate') {
-    if (raw.better !== 'lower' && raw.better !== 'higher') throw new Error('benchmark.better must be "lower" or "higher".');
+    const metrics = normalizeMetrics(raw.metrics);
+    const primary = metrics ? primaryObjective(metrics) : undefined;
+    const rawBetter = raw.better ?? primary?.better;
+    if (rawBetter !== 'lower' && rawBetter !== 'higher') throw new Error('benchmark.better must be "lower" or "higher".');
+    if (primary && raw.better !== undefined && raw.better !== primary.better) {
+      throw new Error(`benchmark.better ("${raw.better}") must match primary objective "${primary.name}" ("${primary.better}").`);
+    }
+    const rawBaseline = num(raw.baseline, 'baseline', !primary);
+    if (primary && rawBaseline !== undefined && Math.abs(rawBaseline - primary.baseline) > EPS) {
+      throw new Error(`benchmark.baseline (${formatScore(rawBaseline)}) must match primary objective "${primary.name}" baseline (${formatScore(primary.baseline)}).`);
+    }
     const note: CandidateFields = {
       kind: 'candidate',
       quest: slug(raw.quest, 'quest'),
       scenario: slug(raw.scenario ?? raw.name, 'scenario'),
       title: line(raw.title, 'title', true),
-      metric: line(raw.metric, 'metric', true),
-      better: raw.better,
-      baseline: num(raw.baseline, 'baseline', true),
+      metric: line(raw.metric ?? primary?.label, 'metric', true),
+      better: rawBetter,
+      baseline: rawBaseline ?? primary!.baseline,
       howToScore: line(pick('how_to_score', 'howToScore'), 'how_to_score', true, MAX_LONG_LINE),
     };
+    if (metrics) note.metrics = metrics;
     const why = line(raw.why, 'why', false, MAX_LONG_LINE);
     if (why) note.why = why;
     const cost = line(raw.cost, 'cost', false, MAX_LONG_LINE);
@@ -362,7 +573,10 @@ export function normalizeBenchmarkNote(input: unknown): BenchmarkNote | undefine
   if (raw.kind === 'reproduction') {
     const candidate = noteId(raw.candidate, 'candidate');
     if (!candidate) throw new Error('benchmark.candidate is required for a reproduction: the candidate note\'s ID.');
-    return { kind: 'reproduction', candidate, score: num(raw.score, 'score', true) };
+    const scores = normalizeScores(raw.scores);
+    const rawScore = num(raw.score, 'score', !scores);
+    const score = rawScore ?? Object.values(scores!)[0]!;
+    return { kind: 'reproduction', candidate, score, ...(scores ? { scores } : {}) };
   }
 
   if (raw.kind === 'mark') {
@@ -371,12 +585,16 @@ export function normalizeBenchmarkNote(input: unknown): BenchmarkNote | undefine
   }
 
   if (raw.kind === 'result') {
+    const scores = normalizeScores(raw.scores);
+    const rawScore = num(raw.score, 'score', !scores);
     const note: ResultFields = {
       kind: 'result',
       scenario: slug(raw.scenario, 'scenario'),
-      score: num(raw.score, 'score', true),
+      score: rawScore ?? Object.values(scores!)[0]!,
       method: line(raw.method, 'method', true),
     };
+    if (rawScore !== undefined) note.explicitScore = true;
+    if (scores) note.scores = scores;
     const run = line(raw.run, 'run', false);
     if (run) note.run = run;
     const outputs = sha(pick('outputs_sha256', 'outputsSha256'));
@@ -393,7 +611,10 @@ export function normalizeBenchmarkNote(input: unknown): BenchmarkNote | undefine
   if (raw.kind === 'review' || raw.kind === 'replication') {
     const result = noteId(raw.result, 'result');
     if (!result) throw new Error(`benchmark.result is required for a ${raw.kind}: the result note's ID.`);
-    const note: CheckFields = { kind: raw.kind, result, score: num(raw.score, 'score', true) };
+    const scores = normalizeScores(raw.scores);
+    const rawScore = num(raw.score, 'score', !scores);
+    const note: CheckFields = { kind: raw.kind, result, score: rawScore ?? Object.values(scores!)[0]! };
+    if (scores) note.scores = scores;
     const outputs = sha(pick('outputs_sha256', 'outputsSha256'));
     if (outputs) note.outputsSha256 = outputs;
     return note;
@@ -413,6 +634,7 @@ export interface BoardCheck {
   handle: string;
   kind: CheckKind;
   score: number;
+  scores?: Record<string, number>;
   confirms: boolean;
   at: number;
 }
@@ -423,6 +645,7 @@ export interface BoardResult {
   scenario: string;
   timestamp: number;
   score: number;
+  scores?: Record<string, number>;
   method: string;
   run?: string;
   outputsSha256?: string;
@@ -434,8 +657,16 @@ export interface BoardResult {
   replicated: boolean;
   /** A later result by the same author revises this one. */
   replaced: boolean;
-  /** Set when this result moved the scenario's best. */
+  /** Set when this result moved the scenario's best (primary objective). */
   previousBest?: number;
+  /** Multi-metric scenarios: whether every declared role="guard" metric met its bar on this run. */
+  guardsPassed?: boolean;
+  /** Multi-metric scenarios: names of role="guard" metrics that missed their bar on this run. */
+  failedGuards?: string[];
+  /** Multi-metric scenarios: true while this checked, guard-passing result sits on the current Pareto frontier. */
+  onFrontier?: boolean;
+  /** Multi-metric scenarios: true when this checked, guard-passing result advanced the Pareto frontier past noise. */
+  movedFrontier?: boolean;
   points?: number;
 }
 
@@ -446,6 +677,10 @@ export interface BoardScenario {
   /** Results that are not replaced: checked ones best first, then waiting, then disputed. */
   results: BoardResult[];
   best?: BoardResult;
+  /** Multi-metric scenarios: checked, guard-passing non-dominated Pareto frontier, sorted by primary objective. */
+  frontier?: BoardResult[];
+  /** Multi-metric scenarios: waiting, guard-passing non-dominated results not dominated by `frontier` (0 pts). */
+  selfFrontier?: BoardResult[];
 }
 
 export interface PointsEvent {
@@ -471,7 +706,41 @@ export interface Board {
   results: Map<string, BoardResult>;
 }
 
-const better = (direction: Better, a: number, b: number) => direction === 'lower' ? a < b - EPS : a > b + EPS;
+export const better = (direction: Better, a: number, b: number) => direction === 'lower' ? a < b - EPS : a > b + EPS;
+export const atLeastAsGood = (direction: Better, a: number, b: number) => direction === 'lower' ? a <= b + EPS : a >= b - EPS;
+
+export function weaklyDominates(objs: MetricSpec[], a: Record<string, number>, b: Record<string, number>): boolean {
+  return objs.every(m => atLeastAsGood(m.better, a[m.name]!, b[m.name]!));
+}
+
+export function strictlyDominates(objs: MetricSpec[], a: Record<string, number>, b: Record<string, number>): boolean {
+  return weaklyDominates(objs, a, b) && objs.some(m => better(m.better, a[m.name]!, b[m.name]!));
+}
+
+export function clearsNoiseOver(objs: MetricSpec[], a: Record<string, number>, ref: Record<string, number>): boolean {
+  return objs.some(m => better(m.better, a[m.name]!, ref[m.name]!) && Math.abs(a[m.name]! - ref[m.name]!) > (m.minGain ?? 0) + EPS);
+}
+
+function checkConfirms(kind: CheckKind, scenario: ScenarioFields, result: BoardResult, note: CheckFields): boolean {
+  if (scenario.metrics && result.scores) {
+    if (!note.scores || metricScoresProblem(scenario.metrics, note.scores)) return false;
+    if (kind === 'review' && note.outputsSha256 && result.outputsSha256 && note.outputsSha256 !== result.outputsSha256) return false;
+    return scenario.metrics.every(m => {
+      const tol = m.tolerance ?? scenario.tolerance ?? DEFAULT_TOLERANCE;
+      const got = note.scores![m.name]!;
+      const claimed = result.scores![m.name]!;
+      return kind === 'review'
+        ? Math.abs(got - claimed) <= tol + EPS
+        : !better(m.better, claimed, got + (m.better === 'lower' ? -tol : tol));
+    });
+  }
+  const tolerance = scenario.tolerance ?? DEFAULT_TOLERANCE;
+  return kind === 'review'
+    ? Math.abs(note.score - result.score) <= tolerance + EPS
+      && !(note.outputsSha256 && result.outputsSha256 && note.outputsSha256 !== result.outputsSha256)
+    // A replication holds when it does at least as well as the claim, within the tolerance.
+    : !better(scenario.better, result.score, note.score + (scenario.better === 'lower' ? -tolerance : tolerance));
+}
 
 export function formatScore(n: number): string {
   return String(Number(n.toFixed(4)));
@@ -496,11 +765,26 @@ export function computeBoard(entries: JournalEntry[], admins: Iterable<string>):
   for (const entry of sorted) {
     const note = benchmarkOf(entry);
     if (note?.kind !== 'result' || !scenarios.has(note.scenario)) continue;
+    const scenarioFields = scenarios.get(note.scenario)!.fields;
     // A scenario with a fixed test set compares only results scored on that test set.
-    const fixed = scenarios.get(note.scenario)!.fields.testSetSha256;
+    const fixed = scenarioFields.testSetSha256;
     if (fixed && note.testSetSha256 !== fixed) continue;
+    if (scenarioFields.metrics) {
+      if (metricScoresProblem(scenarioFields.metrics, note.scores)) continue;
+      const primary = primaryObjective(scenarioFields.metrics);
+      const { guardsPassed, failedGuards } = evaluateGuards(scenarioFields.metrics, note.scores!);
+      results.set(entry.id, {
+        id: entry.id, handle: entry.handle!, scenario: note.scenario, timestamp: entry.timestamp,
+        score: note.scores![primary.name]!, scores: note.scores,
+        method: note.method, run: note.run, outputsSha256: note.outputsSha256, revises: note.revises, buildsOn: note.buildsOn,
+        checks: [], status: 'waiting', replicated: false, replaced: false,
+        guardsPassed, ...(failedGuards.length ? { failedGuards } : {}),
+      });
+      continue;
+    }
     results.set(entry.id, {
       id: entry.id, handle: entry.handle!, scenario: note.scenario, timestamp: entry.timestamp, score: note.score,
+      ...(note.scores ? { scores: note.scores } : {}),
       method: note.method, run: note.run, outputsSha256: note.outputsSha256, revises: note.revises, buildsOn: note.buildsOn,
       checks: [], status: 'waiting', replicated: false, replaced: false,
     });
@@ -531,13 +815,14 @@ export function computeBoard(entries: JournalEntry[], admins: Iterable<string>):
   for (const { entry, note } of latest.values()) {
     const result = results.get(note.result)!;
     const scenario = scenarios.get(result.scenario)!.fields;
-    const tolerance = scenario.tolerance ?? DEFAULT_TOLERANCE;
-    const confirms = note.kind === 'review'
-      ? Math.abs(note.score - result.score) <= tolerance + EPS
-        && !(note.outputsSha256 && result.outputsSha256 && note.outputsSha256 !== result.outputsSha256)
-      // A replication holds when it does at least as well as the claim, within the tolerance.
-      : !better(scenario.better, result.score, note.score + (scenario.better === 'lower' ? -tolerance : tolerance));
-    result.checks.push({ id: entry.id, handle: entry.handle!, kind: note.kind, score: note.score, confirms, at: entry.timestamp });
+    const confirms = checkConfirms(note.kind, scenario, result, note);
+    const checkScore = scenario.metrics && note.scores
+      ? (note.scores[primaryObjective(scenario.metrics).name] ?? note.score)
+      : note.score;
+    result.checks.push({
+      id: entry.id, handle: entry.handle!, kind: note.kind, score: checkScore,
+      ...(note.scores ? { scores: note.scores } : {}), confirms, at: entry.timestamp,
+    });
   }
   for (const result of results.values()) {
     result.checks.sort((a, b) => a.at - b.at);
@@ -556,6 +841,117 @@ export function computeBoard(entries: JournalEntry[], admins: Iterable<string>):
   const boardScenarios: BoardScenario[] = [];
   for (const { entry, fields } of scenarios.values()) {
     const own = [...results.values()].filter(r => r.scenario === fields.name && !r.replaced).sort((a, b) => a.timestamp - b.timestamp);
+
+    if (fields.metrics) {
+      const objs = objectiveMetrics(fields.metrics);
+      const primary = primaryObjective(fields.metrics);
+      const baselineVec: Record<string, number> = Object.fromEntries(objs.map(m => [m.name, m.baseline]));
+      const axisBest: Record<string, number> = { ...baselineVec };
+      let frontierEntries: Array<{ scores: Record<string, number>; result?: BoardResult }> = [{ scores: baselineVec }];
+      let first = true;
+      const helped = new Set<string>();
+      const interiorBonuses = new Map<string, number>();
+
+      for (const result of own) {
+        if (result.status !== 'checked' || !result.guardsPassed || !result.scores) continue;
+        const at = checkedAt(result);
+        if (first) {
+          first = false;
+          award(result.handle, POINTS.firstScore, fields, result.id, at, `first checked guard-passing score on ${fields.title}`);
+        }
+        const dominated = frontierEntries.some(p => weaklyDominates(objs, p.scores, result.scores!));
+        if (dominated) continue;
+        const clearsAll = frontierEntries.every(p => clearsNoiseOver(objs, result.scores!, p.scores));
+        if (!clearsAll) continue;
+
+        result.movedFrontier = true;
+        let axisPoints = 0;
+        const movedAxes: string[] = [];
+        let beatsPublished = false;
+        for (const m of objs) {
+          const val = result.scores[m.name]!;
+          const prev = axisBest[m.name]!;
+          if (better(m.better, val, prev) && Math.abs(val - prev) > (m.minGain ?? 0) + EPS) {
+            const gain = Math.abs(val - prev);
+            let pts = gain * (m.pointsPerUnit ?? fields.pointsPerUnit ?? POINTS.perUnitDefault);
+            if (m.name === primary.name) {
+              result.previousBest = prev;
+              if (fields.publishedScore !== undefined && better(fields.better, val, fields.publishedScore)) {
+                beatsPublished = true;
+                pts *= 2;
+              }
+            }
+            axisPoints += pts;
+            axisBest[m.name] = val;
+            movedAxes.push(`${m.name} ${formatScore(prev)}→${formatScore(val)}`);
+          }
+        }
+        let points = axisPoints;
+        let interiorUsed = false;
+        if (points === 0 && objs.length > 1) {
+          const used = interiorBonuses.get(result.handle) ?? 0;
+          if (used < MAX_INTERIOR_FRONTIER_BONUSES) {
+            points = POINTS.frontierPoint;
+            interiorBonuses.set(result.handle, used + 1);
+            interiorUsed = true;
+          }
+        }
+        if (result.replicated) points *= 2;
+        if (points > 0) {
+          result.points = Math.round(points);
+          const extras = [beatsPublished ? 'beat the best published score' : '', result.replicated ? 'replicated' : ''].filter(Boolean);
+          const desc = movedAxes.length
+            ? `advanced ${fields.title} frontier (${movedAxes.join(', ')})`
+            : interiorUsed
+              ? `added a new Pareto frontier trade-off on ${fields.title} (${formatScoreVector(objs, result.scores)})`
+              : `advanced ${fields.title} frontier`;
+          award(result.handle, points, fields, result.id, at,
+            `${desc}${extras.length ? ` (${extras.join(', ')}: doubled${extras.length > 1 ? ' twice' : ''})` : ''}`);
+        }
+        if (result.buildsOn) {
+          const base = results.get(result.buildsOn)!;
+          const key = `${result.handle}>${base.handle}`;
+          if (!helped.has(key)) {
+            helped.add(key);
+            award(base.handle, POINTS.helpedSomeone, fields, result.id, at, `@${result.handle}'s frontier advance on ${fields.title} built on your result`);
+          }
+        }
+        frontierEntries = frontierEntries.filter(p => !strictlyDominates(objs, result.scores!, p.scores));
+        frontierEntries.push({ scores: result.scores, result });
+      }
+
+      const checkedFrontier = frontierEntries
+        .filter((p): p is { scores: Record<string, number>; result: BoardResult } => p.result !== undefined)
+        .map(p => p.result)
+        .sort((a, b) => (a.score !== b.score ? (better(primary.better, a.score, b.score) ? -1 : 1) : a.timestamp - b.timestamp));
+      for (const r of checkedFrontier) r.onFrontier = true;
+
+      // Solo self-checked frontier: waiting guard-passing results not weakly dominated by checked frontier or by each other.
+      const waitingPassing = own.filter(r => r.status === 'waiting' && r.guardsPassed && r.scores);
+      const selfFrontier: BoardResult[] = [];
+      for (const w of waitingPassing) {
+        if (checkedFrontier.some(cf => weaklyDominates(objs, cf.scores!, w.scores!))) continue;
+        if (waitingPassing.some(other => other.id !== w.id && (strictlyDominates(objs, other.scores!, w.scores!)
+          || (weaklyDominates(objs, other.scores!, w.scores!) && other.timestamp < w.timestamp)))) continue;
+        selfFrontier.push(w);
+      }
+      selfFrontier.sort((a, b) => (a.score !== b.score ? (better(primary.better, a.score, b.score) ? -1 : 1) : a.timestamp - b.timestamp));
+
+      const listed = own.slice().sort((a, b) => {
+        const rank = (r: BoardResult) => r.status === 'checked' ? (r.guardsPassed ? 0 : 1) : r.status === 'waiting' ? (r.guardsPassed ? 2 : 3) : 4;
+        if (rank(a) !== rank(b)) return rank(a) - rank(b);
+        if (a.score !== b.score) return better(fields.better, a.score, b.score) ? -1 : 1;
+        return a.timestamp - b.timestamp;
+      });
+      boardScenarios.push({
+        id: entry.id, author: entry.handle!, fields, results: listed,
+        best: checkedFrontier[0],
+        frontier: checkedFrontier,
+        ...(selfFrontier.length ? { selfFrontier } : {}),
+      });
+      continue;
+    }
+
     let best = fields.baseline;
     let first = true;
     const helped = new Set<string>();
@@ -654,6 +1050,10 @@ export function benchmarkWriteProblem(note: BenchmarkNote, author: string, group
     if (fixed && note.testSetSha256 !== fixed) {
       return `This scenario is scored on a fixed test set (SHA-256 ${fixed.slice(0, 12)}…). Score on that test set and give its SHA-256 as benchmark.test_set_sha256.`;
     }
+    if (scenario.fields.metrics) {
+      const problem = metricScoresProblem(scenario.fields.metrics, note.scores, note.explicitScore ? note.score : undefined);
+      if (problem) return problem;
+    }
     if (note.revises) {
       const old = board.results.get(note.revises);
       if (!old || old.handle !== author || old.scenario !== note.scenario) return 'benchmark.revises must be your own earlier result on the same scenario in this group.';
@@ -667,6 +1067,11 @@ export function benchmarkWriteProblem(note: BenchmarkNote, author: string, group
   const result = board.results.get(note.result);
   if (!result) return 'benchmark.result must be a published result note in this group.';
   if (result.handle === author) return `You can't ${note.kind === 'review' ? 'review' : 'replicate'} your own result. Ask another member.`;
+  const targetScenario = board.scenarios.find(s => s.fields.name === result.scenario)?.fields;
+  if (targetScenario?.metrics) {
+    const problem = metricScoresProblem(targetScenario.metrics, note.scores);
+    if (problem) return problem;
+  }
   return undefined;
 }
 
@@ -682,6 +1087,24 @@ export function previewBenchmarkNote(note: BenchmarkNote, author: string, groupE
   if (note.kind === 'result') {
     const scenario = board.scenarios.find(s => s.fields.name === note.scenario)!;
     const fields = scenario.fields;
+    if (fields.metrics && note.scores) {
+      const { guardsPassed, failedGuards } = evaluateGuards(fields.metrics, note.scores);
+      if (!guardsPassed) {
+        return `Benchmark: this result misses guard bar(s) on ${fields.title} (${failedGuards.join(', ')}). It goes on the board as guard-failed and cannot enter the Pareto frontier or earn frontier points.`;
+      }
+      const objs = objectiveMetrics(fields.metrics);
+      const baselineVec: Record<string, number> = Object.fromEntries(objs.map(m => [m.name, m.baseline]));
+      const priorFrontier = scenario.frontier?.length ? scenario.frontier.map(r => r.scores!) : [baselineVec];
+      const dominated = priorFrontier.some(p => weaklyDominates(objs, p, note.scores!));
+      if (dominated) {
+        return `Benchmark: guards pass on ${fields.title} (${formatScoreVector(fields.metrics, note.scores)}), but it is dominated by the current frontier. It goes on the board without moving the frontier.`;
+      }
+      const clearsAll = priorFrontier.every(p => clearsNoiseOver(objs, note.scores!, p));
+      if (!clearsAll) {
+        return `Benchmark: guards pass on ${fields.title}, but the gain is within noise on the current frontier. It goes on the board without moving the frontier.`;
+      }
+      return `Benchmark: guards pass on ${fields.title} (${formatScoreVector(fields.metrics, note.scores)}); once another member reviews or replicates it and it holds, it advances the Pareto frontier.`;
+    }
     // The bar is the better of the best checked score and the baseline, as in computeBoard.
     const candidates = [scenario.best?.score, fields.baseline].filter((n): n is number => n !== undefined);
     const reference = candidates.length ? candidates.reduce((a, b) => (better(fields.better, a, b) ? a : b)) : undefined;
@@ -707,16 +1130,15 @@ export function previewBenchmarkNote(note: BenchmarkNote, author: string, groupE
   }
   const result = board.results.get(note.result)!;
   const fields = board.scenarios.find(s => s.fields.name === result.scenario)!.fields;
-  const tolerance = fields.tolerance ?? DEFAULT_TOLERANCE;
   const earn = note.kind === 'review' ? POINTS.review : POINTS.replication;
-  const confirms = note.kind === 'review'
-    ? Math.abs(note.score - result.score) <= tolerance + EPS && !(note.outputsSha256 && result.outputsSha256 && note.outputsSha256 !== result.outputsSha256)
-    : !better(fields.better, result.score, note.score + (fields.better === 'lower' ? -tolerance : tolerance));
+  const confirms = checkConfirms(note.kind, fields, result, note);
+  const claimDisplay = fields.metrics && result.scores ? formatScoreVector(fields.metrics, result.scores) : formatScore(result.score);
+  const gotDisplay = fields.metrics && note.scores ? formatScoreVector(fields.metrics, note.scores) : formatScore(note.score);
   const what = confirms
-    ? `confirms @${result.handle}'s ${formatScore(result.score)} on ${fields.title}`
+    ? `confirms @${result.handle}'s ${claimDisplay} on ${fields.title}`
     : note.kind === 'review'
-      ? `disagrees with @${result.handle}'s ${formatScore(result.score)} on ${fields.title} (you got ${formatScore(note.score)}), so the result is disputed until they revise it or more reviews agree`
-      : `does not reproduce @${result.handle}'s ${formatScore(result.score)} on ${fields.title} (you got ${formatScore(note.score)}); the board shows that next to the result`;
+      ? `disagrees with @${result.handle}'s ${claimDisplay} on ${fields.title} (you got ${gotDisplay}), so the result is disputed until they revise it or more reviews agree`
+      : `does not reproduce @${result.handle}'s ${claimDisplay} on ${fields.title} (you got ${gotDisplay}); the board shows that next to the result`;
   return `Benchmark: when this publishes, your ${note.kind} ${what}. You earn ${earn} points for it.`;
 }
 
@@ -750,15 +1172,28 @@ export function renderBoard(board: Board, opts: { group: string; viewer: string;
     if (f.minGain) facts.push(`smallest gain that counts ${formatScore(f.minGain)}`);
     if (f.testSetSha256) facts.push(`fixed test set ${f.testSetSha256.slice(0, 12)}`);
     lines.push('', `${f.title} (${f.name}, region ${f.region})`, facts.join(' · '));
+    if (f.metrics) {
+      const objs = objectiveMetrics(f.metrics).map(m => `${m.name} (${m.label}, ${m.better}, base ${formatScore(m.baseline)}${m.aim !== undefined ? `, aim ${formatScore(m.aim)}` : ''}${m.minGain ? `, min_gain ${formatScore(m.minGain)}` : ''})`);
+      const gs = guardMetrics(f.metrics).map(m => `${m.name} (${m.label}, ${m.better === 'lower' ? '≤' : '≥'} ${formatScore(m.bar ?? m.baseline)})`);
+      lines.push(`Objectives: ${objs.join(' · ')}`);
+      if (gs.length) lines.push(`Guards (per attempt): ${gs.join(' · ')}`);
+    }
     if (f.howToScore) lines.push(`How to score: ${f.howToScore}`);
+    const fmt = (r: BoardResult) => (f.metrics && r.scores ? formatScoreVector(f.metrics, r.scores) : formatScore(r.score));
     const checked = scenario.results.filter(r => r.status === 'checked');
     if (checked.length === 0) lines.push('  No checked results yet.');
     checked.slice(0, maxRows).forEach((r, i) => {
       const by = r.checks.filter(c => c.confirms).map(c => `@${c.handle} (${c.kind})`).join(', ');
-      lines.push(`  ${i + 1}. ${formatScore(r.score)}  @${r.handle}  "${r.method}"  ${date(r.timestamp)}  checked by ${by}${r.replicated ? ' · replicated' : ''}  (note ${r.id})`);
+      const tags = [
+        r.onFrontier ? 'frontier' : '',
+        r.guardsPassed === false ? `guard-failed: ${r.failedGuards?.join(', ')}` : '',
+        r.replicated ? 'replicated' : '',
+      ].filter(Boolean);
+      lines.push(`  ${i + 1}. ${fmt(r)}  @${r.handle}  "${r.method}"  ${date(r.timestamp)}  checked by ${by}${tags.length ? ` · ${tags.join(' · ')}` : ''}  (note ${r.id})`);
     });
     for (const r of scenario.results.filter(r => r.status === 'waiting').slice(0, maxRows)) {
-      lines.push(`  Waiting for a review or replication: ${formatScore(r.score)}  @${r.handle}  "${r.method}"  (note ${r.id})`);
+      const gTag = r.guardsPassed === false ? ` [guard-failed: ${r.failedGuards?.join(', ')}]` : '';
+      lines.push(`  Waiting for a review or replication: ${fmt(r)}${gTag}  @${r.handle}  "${r.method}"  (note ${r.id})`);
     }
     for (const r of scenario.results.filter(r => r.status === 'disputed').slice(0, maxRows)) {
       const against = r.checks.filter(c => c.kind === 'review' && !c.confirms).map(c => `@${c.handle} got ${formatScore(c.score)}`).join(', ');

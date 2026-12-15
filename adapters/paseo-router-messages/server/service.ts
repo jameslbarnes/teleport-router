@@ -1167,11 +1167,63 @@ function normalizeQuest(raw: unknown): QuestView | null {
   const status = q.status === "done" || q.status === "stopped" ? q.status : "open";
   const stage = q.stage === "climbing" || q.stage === "done" || q.stage === "stopped" ? q.stage : "searching";
 
+  function normalizeScoresMap(raw: unknown): Record<string, number> | undefined {
+    const obj = asObj(raw);
+    if (!obj) return undefined;
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(obj)) {
+      const key = asStr(k, 48)?.toLowerCase();
+      const val = asNum(v);
+      if (key && val !== undefined) out[key] = val;
+    }
+    return Object.keys(out).length ? out : undefined;
+  }
+
+  function normalizeMetricsList(raw: unknown) {
+    if (!Array.isArray(raw)) return undefined;
+    const out = raw.flatMap(item => {
+      const m = asObj(item);
+      const name = asStr(m?.name, 48)?.toLowerCase();
+      const label = asStr(m?.label, 160);
+      const baseline = asNum(m?.baseline);
+      const role = m?.role === "guard" ? "guard" as const : m?.role === "objective" ? "objective" as const : undefined;
+      if (!name || !label || baseline === undefined || !role) return [];
+      const bar = asNum(m?.bar), aim = asNum(m?.aim), minGain = asNum(m?.minGain), tolerance = asNum(m?.tolerance), ppu = asNum(m?.pointsPerUnit);
+      const agreement = asStr(m?.agreement, 400);
+      return [{
+        name, label, better: asBetter(m?.better), role, baseline,
+        ...(bar !== undefined ? { bar } : {}),
+        ...(aim !== undefined ? { aim } : {}),
+        ...(minGain !== undefined ? { minGain } : {}),
+        ...(tolerance !== undefined ? { tolerance } : {}),
+        ...(ppu !== undefined ? { pointsPerUnit: ppu } : {}),
+        ...(m?.standsInForJudgment === true ? { standsInForJudgment: true } : {}),
+        ...(agreement ? { agreement } : {}),
+      }];
+    });
+    return out.length ? out : undefined;
+  }
+
+  function normalizeFrontier(raw: unknown) {
+    if (!Array.isArray(raw)) return undefined;
+    const out = raw.flatMap(item => {
+      const p = asObj(item);
+      const noteId = asStr(p?.noteId, 120), handle = asStr(p?.handle, 40), score = asNum(p?.score), method = asStr(p?.method, 300);
+      const scores = normalizeScoresMap(p?.scores);
+      if (!noteId || !handle || score === undefined || !scores || !method) return [];
+      return [{ noteId, handle, score, scores, replicated: p?.replicated === true, method }];
+    });
+    return out.length ? out : undefined;
+  }
+
   const rawBench = asObj(q.benchmark);
   let benchmark: QuestView["benchmark"];
   if (rawBench && asStr(rawBench.scenario, 80) && asStr(rawBench.title, 200) && asStr(rawBench.metric, 200)) {
     const bestRaw = asObj(rawBench.best);
     const selfBestRaw = asObj(rawBench.selfBest);
+    const rawBenchMetrics = normalizeMetricsList(rawBench.metrics);
+    const rawBenchFrontier = normalizeFrontier(rawBench.frontier);
+    const rawBenchSelfFrontier = normalizeFrontier(rawBench.selfFrontier);
     benchmark = {
       scenario: asStr(rawBench.scenario, 80)!,
       title: asStr(rawBench.title, 200)!,
@@ -1182,12 +1234,15 @@ function normalizeQuest(raw: unknown): QuestView | null {
       ...(asStr(rawBench.testSetSha256, 80) ? { testSetSha256: asStr(rawBench.testSetSha256, 80)! } : {}),
       ...(asStr(rawBench.howToScore, 400) ? { howToScore: asStr(rawBench.howToScore, 400)! } : {}),
       ...(rawBench.selfChecked === true ? { selfChecked: true } : {}),
+      ...(rawBenchMetrics ? { metrics: rawBenchMetrics } : {}),
       ...(bestRaw && asNum(bestRaw.score) !== undefined && asStr(bestRaw.handle, 40) && asStr(bestRaw.noteId, 120)
         ? { best: { score: asNum(bestRaw.score)!, handle: asStr(bestRaw.handle, 40)!, replicated: bestRaw.replicated === true, noteId: asStr(bestRaw.noteId, 120)! } }
         : {}),
       ...(selfBestRaw && asNum(selfBestRaw.score) !== undefined && asStr(selfBestRaw.handle, 40) && asStr(selfBestRaw.noteId, 120)
         ? { selfBest: { score: asNum(selfBestRaw.score)!, handle: asStr(selfBestRaw.handle, 40)!, noteId: asStr(selfBestRaw.noteId, 120)! } }
         : {}),
+      ...(rawBenchFrontier ? { frontier: rawBenchFrontier } : {}),
+      ...(rawBenchSelfFrontier ? { selfFrontier: rawBenchSelfFrontier } : {}),
       waiting: asNum(rawBench.waiting) ?? 0,
       disputed: asNum(rawBench.disputed) ?? 0,
     };
@@ -1208,11 +1263,15 @@ function normalizeQuest(raw: unknown): QuestView | null {
     const reproductions = (Array.isArray(c?.reproductions) ? c.reproductions : []).flatMap(rep => {
       const r = asObj(rep);
       const rid = asStr(r?.id, 120), rHandle = asStr(r?.handle, 40), rAt = asNum(r?.at), score = asNum(r?.score);
-      return rid && rHandle && rAt !== undefined && score !== undefined ? [{ id: rid, handle: rHandle, at: rAt, score, confirms: r?.confirms === true }] : [];
+      const rScores = normalizeScoresMap(r?.scores);
+      return rid && rHandle && rAt !== undefined && score !== undefined
+        ? [{ id: rid, handle: rHandle, at: rAt, score, ...(rScores ? { scores: rScores } : {}), confirms: r?.confirms === true }]
+        : [];
     });
     const cStatus = c?.status === "reproduced" || c?.status === "not-reproduced" || c?.status === "adopted" ? c.status : "waiting";
     const cSources = normalizeSources(c?.sources);
     const cPeerChecks = normalizePeerChecks(c?.peerChecks);
+    const cMetrics = normalizeMetricsList(f?.metrics);
     return [{
       id, handle, at, text: asStr(c?.text, 300) ?? title, reproductions, status: cStatus as "waiting" | "reproduced" | "not-reproduced" | "adopted",
       ...(cSources ? { sources: cSources } : {}),
@@ -1227,6 +1286,7 @@ function normalizeQuest(raw: unknown): QuestView | null {
         ...(asStr(f?.testSetSha256, 80) ? { testSetSha256: asStr(f?.testSetSha256, 80)! } : {}),
         ...(f?.standsInForJudgment === true ? { standsInForJudgment: true } : {}),
         ...(asStr(f?.agreement, 400) ? { agreement: asStr(f?.agreement, 400)! } : {}),
+        ...(cMetrics ? { metrics: cMetrics } : {}),
       },
     }];
   });
@@ -1252,12 +1312,21 @@ function normalizeQuest(raw: unknown): QuestView | null {
     const aStatus: "checked" | "waiting" | "disputed" | undefined = a?.status === "checked" || a?.status === "waiting" || a?.status === "disputed" ? a.status : undefined;
     const aSources = normalizeSources(a?.sources);
     const aPeerChecks = normalizePeerChecks(a?.peerChecks);
+    const aScores = normalizeScoresMap(a?.scores);
+    const aFailedGuards = Array.isArray(a?.failedGuards)
+      ? a.failedGuards.map(x => asStr(x, 48)).filter((x): x is string => !!x)
+      : [];
     return [{
       id, handle, at, kind, text,
       ...(asStr(a?.scenario, 80) ? { scenario: asStr(a?.scenario, 80)! } : {}),
       ...(asNum(a?.score) !== undefined ? { score: asNum(a?.score)! } : {}),
+      ...(aScores ? { scores: aScores } : {}),
       ...(aStatus ? { status: aStatus } : {}),
       ...(a?.movedBest === true ? { movedBest: true } : {}),
+      ...(typeof a?.guardsPassed === "boolean" ? { guardsPassed: a.guardsPassed } : {}),
+      ...(aFailedGuards.length ? { failedGuards: aFailedGuards } : {}),
+      ...(a?.onFrontier === true ? { onFrontier: true } : {}),
+      ...(a?.movedFrontier === true ? { movedFrontier: true } : {}),
       ...(aSources ? { sources: aSources } : {}),
       ...(aPeerChecks ? { peerChecks: aPeerChecks } : {}),
     }];
@@ -1338,6 +1407,7 @@ export function normalizeQuestsPayload(body: Raw): QuestsPayload {
       questWrites: caps?.questWrites === true,
       soloQuests: caps?.soloQuests === true,
       questTraceRequests: caps?.questTraceRequests === true,
+      ...(caps?.paretoQuests === true ? { paretoQuests: true } : {}),
     },
   };
 }

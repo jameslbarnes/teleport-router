@@ -493,4 +493,86 @@ describe('solo self-checked quests and quest data requests', () => {
     const list3 = renderQuests(computeQuests(entries, ADMINS), { group: 'lab' });
     expect(list3).toContain('adopted "first-try-pointing"');
   });
+
+  it('supports multi-metric candidate reproduction, adoption matching, per-metric judgment gates, and coupled aimReached', () => {
+    const METRICS = [
+      { name: 'edits', label: 'word edits', better: 'lower', role: 'objective', baseline: 167, aim: 140, min_gain: 3, tolerance: 0 },
+      { name: 'video_delta', label: 'video minus audio edits', better: 'lower', role: 'objective', baseline: 1, aim: -5, min_gain: 2, tolerance: 0 },
+      { name: 'disfluency_recall', label: 'disfluency recall', better: 'higher', role: 'guard', baseline: 0.85, bar: 0.85, tolerance: 0.01 },
+    ];
+    const qNote = note('james', {
+      kind: 'quest', quest: 'multimodal-speech', goal: 'Improve verbatim edits and video lift without smoothing disfluencies',
+      prior_art: 'Checked Router notes and public AV-ASR papers.',
+    });
+    const candPayload = {
+      kind: 'candidate', quest: 'multimodal-speech', scenario: 'speech-pareto-v1', title: '25-clip multimodal Pareto',
+      metrics: METRICS, how_to_score: 'Score all 25 clips for edits, video delta, and disfluency recall.',
+    };
+    const cand = note('kofi', candPayload);
+    const entries = [qNote, cand];
+
+    // Missing metric in reproduction is rejected.
+    expect(questWriteProblem(normalizeBenchmarkNote({ kind: 'reproduction', candidate: cand.id, scores: { edits: 167, video_delta: 1 } })!, 'mia', entries, ADMINS))
+      .toMatch(/Missing required metric.*disfluency_recall/);
+
+    // Off-tolerance guard in reproduction fails confirmation; exact match confirms.
+    entries.push(note('bob', { kind: 'reproduction', candidate: cand.id, scores: { edits: 167, video_delta: 1, disfluency_recall: 0.70 } }));
+    expect(computeQuests(entries, ADMINS)[0]!.candidates[0]!.status).toBe('not-reproduced');
+    entries.push(note('mia', { kind: 'reproduction', candidate: cand.id, scores: { edits: 167, video_delta: 1, disfluency_recall: 0.85 } }));
+    expect(computeQuests(entries, ADMINS)[0]!.candidates[0]!.status).toBe('reproduced');
+
+    // Weakening a guard bar during adoption is rejected by adoptionMismatch.
+    const weakened = normalizeBenchmarkNote({
+      kind: 'scenario', scenario: 'speech-pareto-v1', title: '25-clip multimodal Pareto', region: 'speech',
+      metrics: [METRICS[0], METRICS[1], { ...METRICS[2], bar: 0.5 }],
+      how_to_score: candPayload.how_to_score, quest: 'multimodal-speech', adopts: cand.id,
+    })!;
+    expect(questWriteProblem(weakened, 'james', entries, ADMINS)).toMatch(/metrics must match/);
+
+    // Metric-level stands_in_for_judgment without agreement blocks adoption.
+    const judgeCand = note('kofi', {
+      ...candPayload, scenario: 'speech-judge-v1',
+      metrics: [{ ...METRICS[0], stands_in_for_judgment: true }, METRICS[2]],
+    });
+    const withJudge = [...entries, judgeCand];
+    const judgeAdopt = normalizeBenchmarkNote({
+      kind: 'scenario', scenario: 'speech-judge-v1', title: '25-clip multimodal Pareto', region: 'speech',
+      metrics: [{ ...METRICS[0], stands_in_for_judgment: true }, METRICS[2]],
+      how_to_score: candPayload.how_to_score, quest: 'multimodal-speech', adopts: judgeCand.id, self_checked: true,
+    })!;
+    expect(questWriteProblem(judgeAdopt, 'james', withJudge, ADMINS)).toMatch(/Metric "edits" stands in for a person's judgment/);
+
+    // Clean adoption moves quest to climbing.
+    entries.push(note('james', {
+      kind: 'scenario', scenario: 'speech-pareto-v1', title: '25-clip multimodal Pareto', region: 'speech',
+      metrics: METRICS, how_to_score: candPayload.how_to_score, quest: 'multimodal-speech', adopts: cand.id,
+    }));
+
+    // Two separate runs each meeting only ONE objective aim -> aimReached stays false.
+    const rA = note('kofi', { kind: 'result', scenario: 'speech-pareto-v1', scores: { edits: 135, video_delta: 0, disfluency_recall: 0.88 }, method: 'Better audio only' });
+    const rB = note('mia', { kind: 'result', scenario: 'speech-pareto-v1', scores: { edits: 160, video_delta: -8, disfluency_recall: 0.87 }, method: 'Lip encoder' });
+    const rCheat = note('bob', { kind: 'result', scenario: 'speech-pareto-v1', scores: { edits: 100, video_delta: -12, disfluency_recall: 0.50 }, method: 'Aggressive smoother' });
+    entries.push(
+      rA, note('mia', { kind: 'review', result: rA.id, scores: { edits: 135, video_delta: 0, disfluency_recall: 0.88 } }),
+      rB, note('kofi', { kind: 'review', result: rB.id, scores: { edits: 160, video_delta: -8, disfluency_recall: 0.87 } }),
+      rCheat,
+    );
+    const [mid] = computeQuests(entries, ADMINS);
+    expect(mid.benchmark?.frontier?.map(p => p.noteId)).toEqual([rA.id, rB.id]);
+    expect(mid.aimReached).toBe(false);
+    expect(mid.selfAimReached).toBeUndefined(); // rCheat failed guard, must NOT trigger selfAimReached!
+
+    // Single checked guard-passing point meeting BOTH aims -> aimReached flips true.
+    const rBoth = note('kofi', { kind: 'result', scenario: 'speech-pareto-v1', scores: { edits: 132, video_delta: -7, disfluency_recall: 0.89 }, method: 'Audio + lip fusion' });
+    entries.push(rBoth, note('mia', { kind: 'review', result: rBoth.id, scores: { edits: 132, video_delta: -7, disfluency_recall: 0.89 } }));
+    const [done] = computeQuests(entries, ADMINS);
+    expect(done.aimReached).toBe(true);
+    expect(done.benchmark?.frontier?.map(p => p.noteId)).toEqual([rBoth.id, rB.id]);
+
+    const rendered = renderQuests([done], { group: 'lab', quest: 'multimodal-speech' });
+    expect(rendered).toContain('Objectives:');
+    expect(rendered).toContain('Per-attempt guards:');
+    expect(rendered).toContain('Pareto frontier (checked, guard-passing):');
+    expect(rendered).toContain('guard-failed: disfluency_recall');
+  });
 });

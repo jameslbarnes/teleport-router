@@ -178,7 +178,7 @@ describe('quests in chosen groups', () => {
     expect((await api('/api/quests')).status).toBe(401);
     const all = await (await api('/api/quests', undefined, member.key)).json() as any;
     expect(all.viewer).toBe(member.handle);
-    expect(all.capabilities).toEqual({ questWrites: true, soloQuests: true, questTraceRequests: true });
+    expect(all.capabilities).toEqual({ questWrites: true, soloQuests: true, questTraceRequests: true, paretoQuests: true });
     expect(all.groups.map((g: any) => g.groupId)).toEqual([lab]);
     expect(all.groups[0].viewerIsAdmin).toBe(false);
     expect(all.groups[0].memberCount).toBe(3);
@@ -365,6 +365,70 @@ describe('quests in chosen groups', () => {
     const checkerQuests = await (await api(`/api/channels/${lab}/quests`, undefined, checker.key)).json() as any;
     const checkerQuest = checkerQuests.groups[0].quests.find((q: any) => q.name === 'agent-naming');
     expect(checkerQuest.dataRequests).toBeUndefined();
+  });
+
+  it('runs a multi-metric Pareto quest end-to-end over MCP and /api/quests', async () => {
+    const metrics = [
+      { name: 'payload_pct', label: 'payload size, %', better: 'lower', role: 'objective', baseline: 100, aim: 20, min_gain: 5, tolerance: 0.5 },
+      { name: 'decode_ms', label: 'decode latency, ms', better: 'lower', role: 'objective', baseline: 12, aim: 10, min_gain: 1, tolerance: 0.5 },
+      { name: 'lossless', label: 'lossless round-trip (1=pass)', better: 'higher', role: 'guard', baseline: 1, bar: 1, tolerance: 0 },
+    ];
+    expect((await write(adminClient, admin.key, {
+      kind: 'quest', quest: 'net-compress', goal: 'Cut network payload without losing data',
+      prior_art: 'Checked Router notes and 1990s binary encoding baselines.',
+    }, [`#${lab}`], 'Starting network compression Pareto quest')).error).toBe('');
+
+    const cand = await write(memberClient, member.key, {
+      kind: 'candidate', quest: 'net-compress', scenario: 'payload-pareto-v1', title: 'Payload & latency with lossless guard',
+      metrics, how_to_score: 'Measure payload %, decode ms, and exact lossless round-trip on the corpus.',
+    }, [`#${lab}`], 'Candidate multi-metric benchmark');
+    expect(cand.error).toBe('');
+
+    // Missing metric on reproduction is rejected.
+    const badRepro = await write(checkerClient, checker.key, {
+      kind: 'reproduction', candidate: cand.id, scores: { payload_pct: 100, decode_ms: 12 },
+    }, [`#${lab}`], 'Incomplete repro');
+    expect(badRepro.error).toMatch(/Missing required metric.*lossless/);
+
+    const goodRepro = await write(checkerClient, checker.key, {
+      kind: 'reproduction', candidate: cand.id, scores: { payload_pct: 100, decode_ms: 12, lossless: 1 },
+    }, [`#${lab}`], 'Full repro');
+    expect(goodRepro.error).toBe('');
+
+    const adopted = await write(adminClient, admin.key, {
+      kind: 'scenario', scenario: 'payload-pareto-v1', title: 'Payload & latency with lossless guard', region: 'net',
+      metrics, how_to_score: 'Measure payload %, decode ms, and exact lossless round-trip on the corpus.',
+      quest: 'net-compress', adopts: cand.id,
+    }, [`#${lab}`], 'Adopting multi-metric benchmark');
+    expect(adopted.error).toBe('');
+
+    // Guard-failed lossy compression is stored but blocked from frontier.
+    const lossy = await write(memberClient, member.key, {
+      kind: 'result', scenario: 'payload-pareto-v1', scores: { payload_pct: 2, decode_ms: 3, lossless: 0 }, method: 'Drop half the fields',
+    }, [`#${lab}`], 'Lossy shortcut');
+    expect(lossy.error).toBe('');
+    expect((await write(checkerClient, checker.key, {
+      kind: 'review', result: lossy.id, scores: { payload_pct: 2, decode_ms: 3, lossless: 0 },
+    }, [`#${lab}`], 'Confirmed lossy')).error).toBe('');
+
+    // Real lossless compression hitting both aims.
+    const win = await write(memberClient, member.key, {
+      kind: 'result', scenario: 'payload-pareto-v1', scores: { payload_pct: 6, decode_ms: 8, lossless: 1 }, method: '90s arithmetic binary codec',
+    }, [`#${lab}`], 'Lossless 6% codec');
+    expect(win.error).toBe('');
+    expect((await write(checkerClient, checker.key, {
+      kind: 'review', result: win.id, scores: { payload_pct: 6, decode_ms: 8, lossless: 1 },
+    }, [`#${lab}`], 'Verified 6% lossless')).error).toBe('');
+
+    const json = await (await api(`/api/channels/${lab}/quests`, undefined, member.key)).json() as any;
+    const q = json.groups[0].quests.find((x: any) => x.name === 'net-compress');
+    expect(q).toMatchObject({ stage: 'climbing', aimReached: true });
+    expect(q.benchmark.metrics).toHaveLength(3);
+    expect(q.benchmark.frontier.map((p: any) => p.noteId)).toEqual([win.id]);
+    expect(q.attempts.find((a: any) => a.id === lossy.id)).toMatchObject({ guardsPassed: false, failedGuards: ['lossless'] });
+    const mcpText = text(await quests(memberClient, { group_id: lab, quest: 'net-compress' }));
+    expect(mcpText).toContain('Pareto frontier (checked, guard-passing):');
+    expect(mcpText).toContain('guard-failed: lossless');
   });
 
   it('keeps a quest in view behind more than 500 newer notes', async () => {

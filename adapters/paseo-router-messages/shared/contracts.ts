@@ -186,11 +186,38 @@ export type QuestStage = z.infer<typeof questStageSchema>;
 export const questMarkKindSchema = z.enum(["finding", "failed-attempt", "direction", "question", "prior-art"]);
 export type QuestMarkKind = z.infer<typeof questMarkKindSchema>;
 
+export const questMetricSpecSchema = z.object({
+  name: z.string(),
+  label: z.string(),
+  better: z.enum(["lower", "higher"]),
+  role: z.enum(["objective", "guard"]),
+  baseline: z.number(),
+  bar: z.number().optional(),
+  aim: z.number().optional(),
+  minGain: z.number().optional(),
+  tolerance: z.number().optional(),
+  pointsPerUnit: z.number().optional(),
+  standsInForJudgment: z.boolean().optional(),
+  agreement: z.string().optional(),
+});
+export type QuestMetricSpec = z.infer<typeof questMetricSpecSchema>;
+
+export const questFrontierPointSchema = z.object({
+  noteId: z.string(),
+  handle: z.string(),
+  score: z.number(),
+  scores: z.record(z.string(), z.number()),
+  replicated: z.boolean(),
+  method: z.string(),
+});
+export type QuestFrontierPoint = z.infer<typeof questFrontierPointSchema>;
+
 export const questReproductionSchema = z.object({
   id: z.string(),
   handle: z.string(),
   at: z.number(),
   score: z.number(),
+  scores: z.record(z.string(), z.number()).optional(),
   confirms: z.boolean(),
 });
 export type QuestReproduction = z.infer<typeof questReproductionSchema>;
@@ -233,6 +260,7 @@ export const questCandidateSchema = z.object({
     testSetSha256: z.string().optional(),
     standsInForJudgment: z.boolean().optional(),
     agreement: z.string().optional(),
+    metrics: z.array(questMetricSpecSchema).optional(),
   }),
   text: z.string(),
   reproductions: z.array(questReproductionSchema),
@@ -263,8 +291,11 @@ export const questBenchmarkSchema = z.object({
   testSetSha256: z.string().optional(),
   howToScore: z.string().optional(),
   selfChecked: z.boolean().optional(),
+  metrics: z.array(questMetricSpecSchema).optional(),
   best: z.object({ score: z.number(), handle: z.string(), replicated: z.boolean(), noteId: z.string() }).optional(),
   selfBest: z.object({ score: z.number(), handle: z.string(), noteId: z.string() }).optional(),
+  frontier: z.array(questFrontierPointSchema).optional(),
+  selfFrontier: z.array(questFrontierPointSchema).optional(),
   waiting: z.number(),
   disputed: z.number(),
 });
@@ -289,8 +320,13 @@ export const questAttemptSchema = z.object({
   text: z.string(),
   scenario: z.string().optional(),
   score: z.number().optional(),
+  scores: z.record(z.string(), z.number()).optional(),
   status: z.enum(["checked", "waiting", "disputed"]).optional(),
   movedBest: z.boolean().optional(),
+  guardsPassed: z.boolean().optional(),
+  failedGuards: z.array(z.string()).optional(),
+  onFrontier: z.boolean().optional(),
+  movedFrontier: z.boolean().optional(),
   sources: z.array(questSourceSchema).optional(),
   peerChecks: questPeerCheckSummarySchema.optional(),
 });
@@ -396,6 +432,7 @@ export const questsPayloadSchema = z.object({
     questWrites: z.boolean(),
     soloQuests: z.boolean(),
     questTraceRequests: z.boolean(),
+    paretoQuests: z.boolean().optional(),
   }),
 });
 export type QuestsPayload = z.infer<typeof questsPayloadSchema>;

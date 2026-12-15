@@ -189,6 +189,59 @@ describe("quests server polling, normalization, and direct posting", () => {
 });
 
 describe("quest UI helpers and prompt hand-offs", () => {
+  it("normalizes multi-metric Pareto quests, excludes guard-failed points from series, and forwards metrics in handoffs", () => {
+    const metrics = [
+      { name: "edits", label: "word edits", better: "lower" as const, role: "objective" as const, baseline: 167, aim: 140, minGain: 3 },
+      { name: "video_delta", label: "video minus audio", better: "lower" as const, role: "objective" as const, baseline: 1, aim: -5 },
+      { name: "disfluency", label: "disfluency recall", better: "higher" as const, role: "guard" as const, baseline: 0.85, bar: 0.85 },
+    ];
+    const payload = normalizeQuestsPayload({
+      viewer: "ada",
+      capabilities: { questWrites: true, soloQuests: true, questTraceRequests: true, paretoQuests: true },
+      groups: [{
+        groupId: "audio-lab", name: "audio lab", viewerIsAdmin: true, memberCount: 2,
+        quests: [{
+          ...SAMPLE_QUEST,
+          name: "multimodal-speech",
+          benchmark: {
+            scenario: "speech-pareto-v1", title: "25-clip Pareto", metric: "word edits", better: "lower",
+            baseline: 167, metrics,
+            frontier: [{ noteId: "r-ok", handle: "ben", score: 150, scores: { edits: 150, video_delta: -4, disfluency: 0.88 }, replicated: false, method: "AV fusion" }],
+            selfFrontier: [{ noteId: "r-solo", handle: "ada", score: 145, scores: { edits: 145, video_delta: -6, disfluency: 0.87 }, replicated: false, method: "Solo try" }],
+            waiting: 1, disputed: 0,
+          },
+          candidates: [{
+            id: "c-multi", handle: "ben", at: 1200, text: "Multi candidate", reproductions: [], status: "waiting",
+            fields: { scenario: "speech-pareto-v1", title: "25-clip Pareto", metric: "word edits", better: "lower", baseline: 167, howToScore: "Score all 3", metrics },
+          }],
+          attempts: [
+            { id: "r-ok", handle: "ben", at: 1900, kind: "result", text: "AV fusion", scenario: "speech-pareto-v1", score: 150, scores: { edits: 150, video_delta: -4, disfluency: 0.88 }, status: "checked", onFrontier: true, movedFrontier: true, guardsPassed: true },
+            { id: "r-bad", handle: "dot", at: 1800, kind: "result", text: "Smoother", scenario: "speech-pareto-v1", score: 110, scores: { edits: 110, video_delta: -9, disfluency: 0.5 }, status: "checked", guardsPassed: false, failedGuards: ["disfluency"] },
+          ],
+        }],
+      }],
+    });
+    assert.equal(payload.capabilities.paretoQuests, true);
+    const mq = payload.groups[0]!.quests[0]!;
+    assert.equal(mq.benchmark?.metrics?.length, 3);
+    assert.equal(mq.benchmark?.frontier?.length, 1);
+    assert.equal(mq.benchmark?.selfFrontier?.length, 1);
+    assert.deepEqual(mq.attempts[1]?.failedGuards, ["disfluency"]);
+
+    // Guard-failed attempts must not appear in benchmarkSeries trend line.
+    const series = benchmarkSeries(mq);
+    assert.deepEqual(series.map(p => p.score), [167, 150]);
+
+    // Handoffs forward metrics and scores cleanly.
+    const adoptPrompt = adoptCandidateHandoff("audio-lab", mq, mq.candidates[0]!, true).buildPrompt("");
+    assert.match(adoptPrompt, /"metrics":\[/);
+    const logPrompt = logAttemptHandoff("audio-lab", mq).buildPrompt("");
+    assert.match(logPrompt, /scores: \{ "edits": <number>, "video_delta": <number>, "disfluency": <number> \}/);
+    const startPrompt = startQuestHandoff("audio-lab", mq).buildPrompt("");
+    assert.match(startPrompt, /Pareto frontier \(1 checked\)/);
+    assert.match(startPrompt, /guard-failed: disfluency/);
+  });
+
   it("slugifies titles, humanizes slugs, and builds ordered benchmark series", () => {
     assert.equal(slugifyQuest("  Time to First Pixel! "), "time-to-first-pixel");
     assert.equal(questTitle("time-to-first-pixel"), "Time to first pixel");
