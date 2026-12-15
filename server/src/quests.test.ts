@@ -177,7 +177,8 @@ describe('working out quests', () => {
     entries.push(note('kofi', mark('prior-art'), 'Air traffic control studies similar call signs'));
 
     const [quest] = computeQuests(entries, ADMINS);
-    expect(quest).toMatchObject({ stage: 'climbing', aim: 70, aimReached: true, benchmark: { best: { score: 71, handle: 'kofi' } } });
+    // Score meets aim 70, but guards are missing/unmeasured so aimReached stays false and aimChecksPending is true.
+    expect(quest).toMatchObject({ stage: 'climbing', aim: 70, aimReached: false, aimChecksPending: true, benchmark: { best: { score: 71, handle: 'kofi' } } });
     expect(quest.guards).toEqual([
       { scenario: 'task-success', defined: true, title: 'Tasks finished', metric: 'tasks finished, %', better: 'higher', best: undefined },
       { scenario: 'no-such-board', defined: false },
@@ -433,5 +434,63 @@ describe('solo self-checked quests and quest data requests', () => {
     const rendered = renderQuests([q], { group: 'lab', quest: 'agent-naming' });
     expect(rendered).toContain('Your data requests linked to this quest');
     expect(rendered).toContain('[incoming · pending] from @mia on note note-1');
+  });
+
+  it('requires minGain and checked guards before setting aimReached, and tracks solo selfAimReached and guard selfBest', () => {
+    const entries = [note('james', { ...QUEST, aim: 63, guards: ['task-success'] })];
+    entries.push(note('james', { kind: 'scenario', scenario: 'task-success', title: 'Tasks finished', region: 'coordination', metric: 'tasks finished, %', better: 'higher', baseline: 40 }));
+    const candidate = note('james', CANDIDATE);
+    entries.push(candidate, note('james', { ...adopt(candidate.id, { min_gain: 3 }), self_checked: true }));
+
+    // Solo hill-climbing hits aim and logs a solo guard measurement: tracks selfBest/selfAimReached without claiming verified aimReached.
+    entries.push(note('james', { kind: 'result', scenario: 'first-try-pointing', score: 66, method: 'Solo climb' }));
+    entries.push(note('james', { kind: 'result', scenario: 'task-success', score: 45, method: 'Solo guard check' }));
+    const [solo] = computeQuests(entries, ADMINS);
+    expect(solo.aimReached).toBeUndefined();
+    expect(solo.selfAimReached).toBe(true);
+    expect(solo.guards[0]).toMatchObject({ scenario: 'task-success', defined: true, best: undefined, selfBest: 45 });
+    const soloText = renderQuests([solo], { group: 'lab', quest: 'agent-naming' });
+    expect(soloText).toContain('aim 63 (self-checked met)');
+    expect(soloText).toContain('self-checked 45 (unverified)');
+
+    // A peer-checked 63 beats baseline 62 by less than minGain 3, and guard has no checked best yet -> aimChecksPending.
+    const small = note('kofi', { kind: 'result', scenario: 'first-try-pointing', score: 63, method: 'Tiny gain' });
+    entries.push(small, note('mia', { kind: 'review', result: small.id, score: 63 }));
+    const [pendingMinGain] = computeQuests(entries, ADMINS);
+    expect(pendingMinGain.aimReached).toBe(false);
+    expect(pendingMinGain.aimChecksPending).toBe(true);
+    expect(renderQuests([pendingMinGain], { group: 'lab' })).toContain('aim 63 (score met · checks pending)');
+
+    // Clearing minGain (66) still waits for the guard scenario to have a checked measurement.
+    const big = note('kofi', { kind: 'result', scenario: 'first-try-pointing', score: 66, method: 'Real gain' });
+    entries.push(big, note('mia', { kind: 'review', result: big.id, score: 66 }));
+    const [pendingGuard] = computeQuests(entries, ADMINS);
+    expect(pendingGuard.aimReached).toBe(false);
+    expect(pendingGuard.aimChecksPending).toBe(true);
+
+    // Once the guard also has a checked measurement, aimReached flips to true.
+    const guardRes = note('kofi', { kind: 'result', scenario: 'task-success', score: 45, method: 'Guard check' });
+    entries.push(guardRes, note('mia', { kind: 'review', result: guardRes.id, score: 45 }));
+    const [verified] = computeQuests(entries, ADMINS);
+    expect(verified.aimReached).toBe(true);
+    expect(verified.aimChecksPending).toBeUndefined();
+  });
+
+  it('includes newer candidates, reproductions, and adoptions in renderQuests Latest summary', () => {
+    const entries = [note('james', QUEST)];
+    entries.push(note('mia', mark('failed-attempt'), 'Old failed try'));
+    const candidate = note('kofi', CANDIDATE, 'Fresh candidate benchmark');
+    entries.push(candidate);
+    const list1 = renderQuests(computeQuests(entries, ADMINS), { group: 'lab' });
+    expect(list1).toContain('Latest:');
+    expect(list1).toContain('proposed candidate "Pointed at another agent: right one on the first try"');
+
+    entries.push(note('mia', reproduce(candidate.id, 62)));
+    const list2 = renderQuests(computeQuests(entries, ADMINS), { group: 'lab' });
+    expect(list2).toContain('reproduced "Pointed at another agent: right one on the first try"');
+
+    entries.push(note('james', adopt(candidate.id)));
+    const list3 = renderQuests(computeQuests(entries, ADMINS), { group: 'lab' });
+    expect(list3).toContain('adopted "first-try-pointing"');
   });
 });

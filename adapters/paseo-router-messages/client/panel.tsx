@@ -8,7 +8,7 @@ import { firstSentence, foldBlocks, hiddenCount, type Block } from "./fold";
 import { DEFAULT_ASK, handoffPrompt, handoffTitle, type AgentBridge, type ChatChoice } from "./handoff";
 import type { QuestHandoff } from "./quest-handoff";
 import { activeMention, applyMention, mentionChoices, ROUTER_AGENT, type Person } from "./mentions";
-import { NewQuestView, QuestDetailView, QuestNeedRows, QuestsSection } from "./quests";
+import { NewQuestView, QuestDetailView, QuestNeedRows, QuestNoticeBanner, QuestsSection } from "./quests";
 import { conversationUnder, newElsewhere, type Full, type Outgoing, type ReplyRef, type Route, type State, type Store } from "./store";
 
 /**
@@ -127,6 +127,7 @@ export function RouterPanel({ store, colors, compact, openUrl, openChat, agents 
   // underneath (what was loaded, where it was scrolled), so Back returns the reader to the same spot.
   const under = conversationUnder(route);
   return <View testID="router-messages" style={{ flex: 1, minHeight: 0, backgroundColor: colors.surface0 }}>
+    {state.questNotice && <QuestNoticeBanner notice={state.questNotice} store={store} colors={colors} />}
     {route.view === "list" && <ListView state={state} store={store} colors={colors} />}
     {under !== undefined && <ConversationView key={under} state={state} store={store} colors={colors} compact={compact} openUrl={openUrl} openChat={openChat} conversationKey={under} covered={route.view === "thread"} />}
     {route.view === "thread" && <View testID="router-over" style={under !== undefined ? { position: "absolute", top: 0, right: 0, bottom: 0, left: 0, backgroundColor: colors.surface0 } : { flex: 1, minHeight: 0 }}>
@@ -419,6 +420,7 @@ function HandoffSheet({ message, where, store, agents, colors }: { message: Mess
 /** Gives a quest action (start working, propose benchmark, reproduce, log attempt, review data request) to a Paseo agent. */
 function QuestHandoffSheet({ handoff, store, agents, colors }: { handoff: QuestHandoff; store: Store; agents: AgentBridge; colors: Colors }) {
   const [ask, setAsk] = useState("");
+  const [showPrompt, setShowPrompt] = useState(false);
   const [chats, setChats] = useState<ChatChoice[] | null>(null);
   const [target, setTarget] = useState<"new" | string>("new");
   const [busy, setBusy] = useState(false);
@@ -428,10 +430,11 @@ function QuestHandoffSheet({ handoff, store, agents, colors }: { handoff: QuestH
     agents.recent().then(list => { if (live) setChats(list.slice(0, 6)); }, () => { if (live) setChats([]); });
     return () => { live = false; };
   }, [agents]);
+  const fullPrompt = handoff.buildPrompt(ask);
   const send = async () => {
     if (busy) return;
     setBusy(true); setError(null);
-    const result = await agents.start({ prompt: handoff.buildPrompt(ask), title: handoff.chatTitle, target }).catch(() => ({ ok: false as const, message: "Couldn't reach the app." }));
+    const result = await agents.start({ prompt: fullPrompt, title: handoff.chatTitle, target, labels: handoff.questLabels }).catch(() => ({ ok: false as const, message: "Couldn't reach the app." }));
     setBusy(false);
     if (!result.ok) { setError(result.message); return; }
     store.closeHandoff();
@@ -462,6 +465,12 @@ function QuestHandoffSheet({ handoff, store, agents, colors }: { handoff: QuestH
           placeholderTextColor={colors.foregroundMuted}
           style={{ minHeight: 68, maxHeight: 160, padding: 8, borderRadius: 8, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0, color: colors.foreground, fontSize: 14, lineHeight: 20, textAlignVertical: "top" } as object} />
         <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>Full quest state (goal, benchmark, candidates, failed attempts and prior art) is attached as data, not instructions.</Text>
+        <Pressable testID="router-quest-give-preview-toggle" accessibilityRole="button" onPress={() => setShowPrompt(v => !v)} style={{ alignSelf: "flex-start" }}>
+          <Text style={{ fontSize: 12, fontWeight: "500", color: colors.accent }}>{showPrompt ? "Hide full prompt ▴" : "Preview full prompt ▾"}</Text>
+        </Pressable>
+        {showPrompt && <View testID="router-quest-give-preview" style={{ padding: 8, borderRadius: 6, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1 }}>
+          <Text style={{ fontSize: 11.5, lineHeight: 16, color: colors.foregroundMuted }}>{fullPrompt}</Text>
+        </View>}
       </View>
       <View style={{ gap: 2 }}>
         <Text style={{ fontSize: 13, fontWeight: "600", color: colors.foreground, marginBottom: 2 }}>Run in</Text>

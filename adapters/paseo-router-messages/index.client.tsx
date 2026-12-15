@@ -76,7 +76,7 @@ function agentBridge(client: PluginClientContext, workspaceId: string, open: (ag
       return entries.filter(entry => entry.agent.workspaceId === workspaceId)
         .map(entry => ({ id: entry.agent.id, title: entry.agent.title ?? "", running: entry.agent.status === "running" }));
     },
-    async start({ prompt, title, target }) {
+    async start({ prompt, title, target, labels }) {
       try {
         if (target !== "new") {
           await client.paseo.agents.ref(target).send(prompt);
@@ -90,6 +90,7 @@ function agentBridge(client: PluginClientContext, workspaceId: string, open: (ag
         const handle = await client.paseo.workspaces.ref(workspaceId).agents.create({
           config: { provider: `${a.provider}/${a.model}`, ...(a.currentModeId ? { modeId: a.currentModeId } : {}), ...(a.thinkingOptionId ? { thinkingOptionId: a.thinkingOptionId } : {}) },
           title, prompt,
+          ...(labels && Object.keys(labels).length ? { labels } : {}),
         });
         open(handle.id);
         return { ok: true, agentId: handle.id };

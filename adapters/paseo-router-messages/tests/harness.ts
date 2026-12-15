@@ -76,6 +76,9 @@ export function sampleRouter(now: () => number) {
     sharingNotice: { id: "notice-ll13", sha256: "e".repeat(64), review_url: "https://router.test/e/ll13#manage", delay_ms: 3_600_000, evidence: { kind: "agent_reported", recorded_at: t - 7 * min, conversation_ref_sha256: "y" } }, publishAt: t + 52 * min });
   router.pending.add(waitingLog.id);
   router.note("ada", "All 51 tests pass on the branch.", { ...agent, timestamp: t - 5 * min, id: "ll14" });
+  // Underlying Router entries for sample quest findings/candidates so tapping them opens the full note view.
+  router.note("ada", "Air traffic control studies on similar-sounding call signs causing misrouted instructions.\n\nKey takeaway: first-syllable distinctness matters more than total edit distance when people point quickly between 5+ active agents.", { to: ["#field-notes"], timestamp: t - 3 * day, id: "mk-atc" });
+  router.note("ben", "First-try agent pointing rate from session logs.\n\nScored 50 cross-agent references across recent transcripts: named agents reached 62% first-try finds vs 41% with description-only references.", { to: ["#field-notes"], timestamp: t - 3 * day + min, id: "cand-name" });
 
   // Sample quests for #field-notes: one climbing (with chart, guards, attempts, running agent) and
   // one searching (with a reproduced candidate and an incoming trace data request).
@@ -232,6 +235,7 @@ export async function startHarness(options: { mode: "fake" | "live"; port?: numb
       ? {
         chatOf: id => fakeChats[id],
         runningAgents: () => [{ agentId: "agent-quest-1", title: "Kestrel · time-to-first-pixel writer trial", running: true }],
+        recentAgents: () => [{ agentId: "agent-quest-recent", title: "Tessa · agent-naming benchmark survey", running: false, updatedAt: now() - 2 * 60 * 60_000 }],
         revision: () => 0,
       }
       : new LocalChats(),

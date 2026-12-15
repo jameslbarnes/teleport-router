@@ -122,6 +122,16 @@ export class FakeRouter {
       if (!user) return this.json(400, { error: "Invalid identity key" });
       for (const dest of body.to ?? []) if (dest.startsWith("#") && !this.groups.find(group => group.id === dest.slice(1))?.subscribers.some(s => s.handle === user.handle)) return this.json(403, { error: "You must be a current group member to post there. Nothing was posted." });
       if (body.inReplyTo && !this.notes.some(note => note.id === body.inReplyTo)) return this.json(404, { error: "Parent entry not found" });
+      if (body.benchmark?.kind === "quest") {
+        const slug = String(body.benchmark.quest ?? "");
+        const qGroups = (this.questsResponse?.groups ?? []) as Array<{ quests?: Array<{ name?: string }> }>;
+        const exists = qGroups.some(g => (g.quests ?? []).some(q => q.name === slug))
+          || this.notes.some(n => n.benchmark?.kind === "quest" && n.benchmark?.quest === slug);
+        const priorArt = typeof body.benchmark.prior_art === "string" ? body.benchmark.prior_art.trim() : "";
+        if (!exists && priorArt.length < 10) {
+          return this.json(400, { error: "Starting a quest requires a prior-art check: summarize what you checked in benchmark.prior_art (at least 10 characters)." });
+        }
+      }
       const id = `s${this.next++}`;
       const note = this.note(user.handle, body.content, { id, to: body.to, ...(body.inReplyTo ? { inReplyTo: body.inReplyTo } : {}),
         ...(body.benchmark ? { benchmark: body.benchmark } : {}),

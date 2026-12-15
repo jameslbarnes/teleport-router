@@ -14,12 +14,17 @@ import path from "node:path";
  */
 
 export interface ChatRef { agentId: string; archived: boolean }
-export interface RunningAgentRef { agentId: string; title: string; running: boolean }
+export interface RunningAgentRef {
+  agentId: string; title: string; running: boolean; updatedAt?: number;
+  questGroup?: string; questName?: string;
+}
 /** Which Paseo chat on this host wrote a note, if known. Must be cheap: called for every own note on every read. */
 export interface ChatSource {
   chatOf(entryId: string): ChatRef | undefined;
   /** Currently running Paseo agents on this host, for matching to quests. Optional for test fakes. */
   runningAgents?(): RunningAgentRef[];
+  /** Recent non-archived, non-running Paseo agents on this host, for showing past quest chats. Optional for test fakes. */
+  recentAgents?(): RunningAgentRef[];
   /**
    * Goes up whenever an answer from `chatOf` may have changed, so a reader holding a cached answer knows to
    * build a new one. Cheap; also starts a background refresh when one is due.
@@ -35,7 +40,10 @@ export interface LocalChatsOptions {
   refreshMs?: number;
 }
 
-type Agent = { agentId: string; sessions: string[]; archived: boolean; replaced: boolean; updated: number; title: string; running: boolean };
+type Agent = {
+  agentId: string; sessions: string[]; archived: boolean; replaced: boolean; updated: number; title: string; running: boolean;
+  questGroup?: string; questName?: string;
+};
 type Stamp = { mtimeMs: number; size: number };
 type Raw = Record<string, unknown>;
 
@@ -60,12 +68,20 @@ function agentOf(raw: unknown, file: string, mtimeMs: number): Agent | null {
   const updated = typeof record.updatedAt === "string" ? Date.parse(record.updatedAt) : NaN;
   const title = typeof record.title === "string" ? record.title.trim().slice(0, 120) : "";
   const running = record.status === "running" && !(record.archivedAt !== undefined && record.archivedAt !== null && record.archivedAt !== false);
+  const questGroup = typeof labels["quest.group"] === "string" && labels["quest.group"].trim()
+    ? labels["quest.group"].trim().toLowerCase().replace(/^#/, "").slice(0, 64)
+    : undefined;
+  const questName = typeof labels["quest.name"] === "string" && labels["quest.name"].trim()
+    ? labels["quest.name"].trim().toLowerCase().slice(0, 80)
+    : undefined;
   return {
     agentId, sessions, archived: record.archivedAt !== undefined && record.archivedAt !== null && record.archivedAt !== false,
     // Set on an agent that a model failover replaced; it names the replacement.
     replaced: typeof labels["local.model-failover.replacement"] === "string" && !!labels["local.model-failover.replacement"],
     updated: Number.isFinite(updated) ? updated : mtimeMs,
     title, running,
+    ...(questGroup ? { questGroup } : {}),
+    ...(questName ? { questName } : {}),
   };
 }
 
@@ -90,6 +106,7 @@ export class LocalChats implements ChatSource {
   /** Entry id → chat: what `chatOf` answers. */
   private resolved = new Map<string, ChatRef>();
   private activeRunning: RunningAgentRef[] = [];
+  private recentIdle: RunningAgentRef[] = [];
   private rev = 0;
   private refreshedAt = -Infinity;
   private running: Promise<void> | null = null;
@@ -110,6 +127,11 @@ export class LocalChats implements ChatSource {
   runningAgents(): RunningAgentRef[] {
     this.due();
     return this.activeRunning;
+  }
+
+  recentAgents(): RunningAgentRef[] {
+    this.due();
+    return this.recentIdle;
   }
 
   revision(): number {
@@ -192,12 +214,29 @@ export class LocalChats implements ChatSource {
     }
     const nextRunning = [...this.agents.values()]
       .map(item => item.agent)
-      .filter((a): a is Agent => !!a && a.running && !a.replaced && !!a.title)
+      .filter((a): a is Agent => !!a && a.running && !a.replaced && !!(a.title || a.questName))
       .sort((a, b) => b.updated - a.updated)
-      .map(a => ({ agentId: a.agentId, title: a.title, running: true }));
-    const runningChanged = JSON.stringify(nextRunning) !== JSON.stringify(this.activeRunning);
+      .map(a => ({
+        agentId: a.agentId, title: a.title || a.questName || a.agentId.slice(0, 8), running: true, updatedAt: a.updated,
+        ...(a.questGroup ? { questGroup: a.questGroup } : {}),
+        ...(a.questName ? { questName: a.questName } : {}),
+      }));
+    const cutoff = this.now() - 14 * 24 * 60 * 60_000;
+    const nextRecent = [...this.agents.values()]
+      .map(item => item.agent)
+      .filter((a): a is Agent => !!a && !a.running && !a.archived && !a.replaced && !!(a.title || a.questName) && a.updated >= cutoff)
+      .sort((a, b) => b.updated - a.updated)
+      .slice(0, 120)
+      .map(a => ({
+        agentId: a.agentId, title: a.title || a.questName || a.agentId.slice(0, 8), running: false, updatedAt: a.updated,
+        ...(a.questGroup ? { questGroup: a.questGroup } : {}),
+        ...(a.questName ? { questName: a.questName } : {}),
+      }));
+    const agentsChanged = JSON.stringify(nextRunning) !== JSON.stringify(this.activeRunning)
+      || JSON.stringify(nextRecent) !== JSON.stringify(this.recentIdle);
     this.activeRunning = nextRunning;
-    const changed = runningChanged || next.size !== this.resolved.size || [...next].some(([id, chat]) => {
+    this.recentIdle = nextRecent;
+    const changed = agentsChanged || next.size !== this.resolved.size || [...next].some(([id, chat]) => {
       const old = this.resolved.get(id);
       return !old || old.agentId !== chat.agentId || old.archived !== chat.archived;
     });
