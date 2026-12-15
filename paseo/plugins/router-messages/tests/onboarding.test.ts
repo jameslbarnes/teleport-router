@@ -575,6 +575,7 @@ describe("OpenAlex researcher lookup and ARIA research harness scaffold", () => 
           "roster.json",
           "map/connections.md",
           "cohort/README.md",
+          "scans/README.md",
           "private/.gitignore",
         ]),
       );
@@ -584,11 +585,18 @@ describe("OpenAlex researcher lookup and ARIA research harness scaffold", () => 
       expect(agentsMd).toBe(claudeMd);
       expect(agentsMd).toContain("Andrew Miller");
       expect(agentsMd).toContain("https://openalex.org/A5012345678");
+      expect(agentsMd).toContain("## Exclusions & out-of-scope topics");
+      expect(agentsMd).toContain("`scans/`");
 
       const brief = await readFile(path.join(ws.workspacePath, "anchors", "brief.md"), "utf8");
       expect(brief).toContain("Andrew Miller");
       expect(brief).toContain("https://openalex.org/A5012345678");
       expect(brief).toContain("Benchmarking Lab");
+      expect(brief).toContain("## Exclusions & out-of-scope topics");
+
+      const scansReadme = await readFile(path.join(ws.workspacePath, "scans", "README.md"), "utf8");
+      expect(scansReadme).toContain("YYYY-MM-DD-<model>.md");
+      expect(scansReadme).toContain("never error-hunting");
 
       const identities = JSON.parse(await readFile(path.join(ws.workspacePath, "data", "identities.json"), "utf8"));
       expect(identities.owner.openalex_id).toBe("https://openalex.org/A5012345678");
@@ -596,6 +604,7 @@ describe("OpenAlex researcher lookup and ARIA research harness scaffold", () => 
 
       const coverage = await readFile(path.join(ws.workspacePath, "data", "COVERAGE.md"), "utf8");
       expect(coverage).toContain("Gaps and limits");
+      expect(coverage).toContain("`scans/`");
 
       const connections = await readFile(path.join(ws.workspacePath, "map", "connections.md"), "utf8");
       expect(connections).toContain("**Hypothesis:**");
