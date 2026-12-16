@@ -33,7 +33,7 @@ teleport-router/
 │   └── scripts/            # Smoke tests, link and export tools
 ├── web/                    # Production home page (Astro): src/pages/index.astro, public/scripts/
 ├── browser/                # Sources for the guided setup page; builds onboarding-assets/
-├── plugins/teleport-router/      # Plugin for Claude Code, the Claude app and Codex
+├── plugins/teleport-router/      # Plugin for Claude Code, the Claude app, Codex and Antigravity
 ├── adapters/paseo-sharing-card/  # Optional host adapter that shows sharing notices as cards
 ├── agent/                  # Router agent image, and the Discord bot (discord-phala, discord-test)
 ├── docs/                   # Design and operations notes; superseded ones in docs/archive/

@@ -50,7 +50,7 @@ Every push to `master` builds, pushes and deploys through `.github/workflows/bui
 | `server/` | The Router server: MCP, web API and static pages. `src/http.ts` is the main file |
 | `web/` | The production home page (Astro) |
 | `browser/` | Sources for the guided setup page |
-| `plugins/teleport-router/` | The plugin for Claude Code, the Claude app and Codex |
+| `plugins/teleport-router/` | The plugin for Claude Code, the Claude app, Codex and Antigravity |
 | `adapters/` | Optional host adapters, such as sharing cards in Paseo |
 | `paseo/` | Apache-2.0 source fork of [Paseo](https://github.com/getpaseo/paseo) (`v0.19.3` base) for the Router client; sync instructions in [docs/UPSTREAM_SYNC.md](docs/UPSTREAM_SYNC.md) |
 | `agent/` | The Router agent and the Discord bot images |

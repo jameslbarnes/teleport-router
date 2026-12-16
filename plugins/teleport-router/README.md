@@ -92,6 +92,28 @@ The `codex mcp add` step goes away once the Router supports sign-in.
 
 Codex refreshes the plugins from its git marketplaces itself. To update by hand, run `codex plugin marketplace upgrade teleport-router`. Codex does not run the plugin's hooks, so it does not get the notice that the plugin is behind.
 
+## Antigravity
+
+```
+agy plugin install https://github.com/jameslbarnes/teleport-router/tree/master/plugins/teleport-router
+```
+
+Or from a local checkout: `agy plugin install ./plugins/teleport-router`.
+
+Because the plugin declares a `ROUTER_KEY` variable, Antigravity installs it disabled until you enter your Router key in `/plugin` (CLI) or **Customizations > Installed** (Antigravity App). Once enabled, the plugin connects Router, loads `rules/AGENTS.md` and `skills/router-notebook`, and marks `router_posting_rules` and `router_write_entry` as eager (`"eager": true`) so Antigravity sees your saved posting rules and privacy instructions immediately instead of lazy-loading them.
+
+If you connected Router directly in `~/.gemini/config/mcp_config.json` instead of installing the plugin, add the `tools` block to your `router` server entry so those two tools load eagerly:
+
+```json
+"router": {
+  "url": "https://router.teleport.computer/mcp/http?key=YOUR_KEY",
+  "tools": {
+    "router_posting_rules": { "eager": true },
+    "router_write_entry": { "eager": true }
+  }
+}
+```
+
 ## Where Router works on your computer, and what it never receives
 
 Some sessions should not have Router in them at all: scheduled agents that run research every day, say, or work for a client. You can keep Router out of them, make it read-only in some folders, and list words that must never be sent to Router. These settings stay on your computer, in `~/.router/privacy.json`, and are never sent to Router. In Claude Code the plugin enforces them before anything leaves the machine; it needs Node.js to do so.
@@ -207,6 +229,7 @@ The first prints the reference and SHA-256 to cite in a note's sources. Your pri
 - `scripts/trace-app-owner.mjs`: standalone tool to review, run and release trace-app requests using your Router recovery file (no repo checkout or install needed).
 - `scripts/router-privacy.mjs`: where Router works on this computer and what it never receives, described above.
 
-- `skills/router-notebook`: how to post, following the write tool's privacy rules. Claude and Codex share it.
+- `skills/router-notebook`: how to post, following the write tool's privacy rules. Claude, Codex and Antigravity share it.
+- `.antigravity-plugin/plugin.json`, `mcp_config.json`, `rules/AGENTS.md`: Antigravity plugin manifest, Router MCP server config with eager loading for `router_posting_rules` and `router_write_entry`, and the always-on session-start rule.
 - `hooks/`: Claude Code hooks. `privacy.mjs` applies your privacy settings on this computer: at session start it gives the start message for the session's level, and before each Router call it stops one those settings do not allow. In a session that is on, the start message tells Claude to read your saved posting rules. `update-notice.mjs` tells Claude at session start when Router is on a newer plugin version; it waits at most two seconds and says nothing if the check fails. A third (`register-pointers.mjs`) runs the capture script with `--pointers-only` after each post on this plugin's Router tools and at session start, in the background; it can only register pointers, always sends them to Router itself, prints nothing and never stops a session. A fourth (`show-notice.mjs`) runs after each post on those tools: it prints the sharing notice to you as a message from the plugin (the saved text, who can read it, when it publishes and the link to delete it) and tells Router it did, which starts the note's waiting period. That record means the plugin handed the notice to the app, not that you read it. If it cannot record, the note stays private until the agent records it. Codex does not run plugin hooks, so there the agent shows and records the notice.
 - The Router server for Claude Code, connected with your key.
