@@ -7628,7 +7628,12 @@ const server = createServer(async (req, res) => {
         rootSha256: manifest.root_sha256,
       }, ttlMs);
       const isHttps = BASE_URL.startsWith('https://') || req.headers['x-forwarded-proto'] === 'https';
-      const cookieFlags = `HttpOnly; SameSite=Lax; Max-Age=${Math.floor(ttlMs / 1000)}${isHttps ? '; Secure' : ''}`;
+      // Sandboxed bundle HTML runs in an opaque origin (CSP sandbox without allow-same-origin),
+      // so browsers treat <video>/<img>/fetch subresource requests as cross-site and omit SameSite=Lax cookies.
+      // Use SameSite=None; Secure on HTTPS (strictly scoped to this single read-only bundle Path).
+      const cookieFlags = isHttps
+        ? `HttpOnly; SameSite=None; Secure; Max-Age=${Math.floor(ttlMs / 1000)}`
+        : `HttpOnly; SameSite=Lax; Max-Age=${Math.floor(ttlMs / 1000)}`;
       res.setHeader('Set-Cookie', [
         `router_bundle_view=${token}; Path=/api/bundles/${manifest.handle}/${manifest.root_sha256}/; ${cookieFlags}`,
         `router_bundle_view=${token}; Path=/bundles/${manifest.handle}/${manifest.root_sha256}/; ${cookieFlags}`,

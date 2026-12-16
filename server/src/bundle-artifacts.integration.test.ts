@@ -323,7 +323,20 @@ describe('multi-file artifact bundles end-to-end (REST + Range + CSP + ACL + MCP
     const vtJson = await vtRes.json() as { token: string };
     const setCookie = vtRes.headers.get('set-cookie') || '';
     expect(setCookie).toContain('HttpOnly');
+    expect(setCookie).toContain('SameSite=Lax');
     expect(setCookie).toContain(`Path=/api/bundles/${alice.handle}/${rootSha}/`);
+
+    // Under HTTPS reverse proxy (e.g. Phala), mint SameSite=None; Secure so sandboxed opaque-origin HTML can load <video> subresources
+    const vtHttpsRes = await api(`/api/bundles/${alice.handle}/${rootSha}/view-token`, {
+      method: 'POST',
+      key: bob.key,
+      headers: { 'X-Forwarded-Proto': 'https' },
+    });
+    expect(vtHttpsRes.status).toBe(200);
+    const setCookieHttps = vtHttpsRes.headers.get('set-cookie') || '';
+    expect(setCookieHttps).toContain('HttpOnly');
+    expect(setCookieHttps).toContain('SameSite=None; Secure');
+    expect(setCookieHttps).toContain(`Path=/api/bundles/${alice.handle}/${rootSha}/`);
 
     const bobViaCookie = await api(`/api/bundles/${alice.handle}/${rootSha}/media/clip.mp4`, {
       headers: { Cookie: `router_bundle_view=${vtJson.token}`, Range: 'bytes=0-63' },
