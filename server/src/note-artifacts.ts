@@ -412,7 +412,7 @@ export async function validateArtifactGroupDestinations(
  * Enforces live private-group membership and strict room-session boundaries.
  */
 export async function canViewArtifact(
-  artifact: NoteArtifact,
+  artifact: Pick<NoteArtifact, 'to'>,
   viewer: { handle?: string; email?: string; isAuthor: boolean; room?: Room | null },
   storage: Storage,
 ): Promise<boolean> {

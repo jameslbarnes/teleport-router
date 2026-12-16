@@ -69,6 +69,10 @@ import { normalizeNoteCheck, checkOf, checkWriteProblem, computeNoteChecks, form
   CHECK_VERDICTS, CHECK_METHODS, type NoteCheck, type PeerCheckSummary } from './note-checks.js';
 import { createArtifactService, parseArtifactRef, sliceArtifactContent, artifactFilename, artifactBytes, isPdfContentType, ArtifactError,
   ARTIFACT_CONTENT_TYPES, PDF_CONTENT_TYPE, MAX_PDF_BYTES, type NoteArtifact } from './note-artifacts.js';
+import { createBundleService, parseBundleRef, parseHttpByteRange, hasRawPathTraversal, normalizeBundleFilePath, normalizeBundleMimeType,
+  isTextBundleMimeType, publicBundleManifest, createBundleViewToken, verifyBundleViewToken,
+  BUNDLE_HTML_CSP, BUNDLE_ASSET_CSP, MAX_BUNDLE_FILE_BYTES, MAX_BUNDLE_INLINE_REQUEST_BYTES,
+  type StoredBundleManifestRecord } from './bundle-artifacts.js';
 import { normalizeSkillNote, currentSkills, isSkillNote, skillKey, renderSkillIndex, renderSkillBody, renderSkillHint, recordSkillUse, isMuted, oneLine,
   type SkillNote, type SkillUse, type SkillIndexItem } from './skill-notes.js';
 import { normalizeBenchmarkNote, computeBoard, renderBoard, benchmarkWriteProblem, previewBenchmarkNote, isQuestKind, touchesQuest,
@@ -377,7 +381,7 @@ export const SYSTEM_SKILLS: Skill[] = [
           items: {
             type: 'object',
             properties: {
-              url: { type: 'string', description: 'Required. Public https:// URL, recognized paper/repo link (arXiv, DOI, OpenReview, ACL, bioRxiv/medRxiv, Semantic Scholar, PubMed, PMC, PMLR, NeurIPS, GitHub), or router://artifact/<handle>/<sha256>, router://note/<id>, tinycloud://..., group://<group>/<path> reference.' },
+              url: { type: 'string', description: 'Required. Public https:// URL, recognized paper/repo link (arXiv, DOI, OpenReview, ACL, bioRxiv/medRxiv, Semantic Scholar, PubMed, PMC, PMLR, NeurIPS, GitHub), or router://artifact/<handle>/<sha256>, router://bundle/<handle>/<sha256>/, router://note/<id>, tinycloud://..., group://<group>/<path> reference.' },
               kind: { type: 'string', enum: SOURCE_KINDS, description: 'Optional. paper, repo, web, dataset, artifact or note. Inferred from url when obvious.' },
               title: { type: 'string', description: 'Optional. Short one-line title for the source.' },
               quote: { type: 'string', description: 'Optional. Short verbatim excerpt from the source.' },
@@ -837,6 +841,93 @@ export const SYSTEM_SKILLS: Skill[] = [
           minimum: 100,
           maximum: 50000,
           description: 'Optional maximum characters to return (default 12000, max 50000).',
+        },
+      },
+    },
+    createdAt: 0,
+  },
+  {
+    id: 'system_router_put_bundle',
+    name: 'router_put_bundle',
+    description: 'Save a private multi-file artifact bundle (HTML, CSS, JS, JSON, Markdown, CSV or text files) encrypted in this person’s own storage, update which private groups or people may view an existing bundle, or delete one. Returns a router://bundle/<handle>/<root_sha256>/ reference and viewable URL to cite in a note’s sources. Omitting to keeps the bundle private to its author until they grant access to a private #group or @handle. For bundles containing video, audio, images or PDFs, upload the folder from the person’s computer with scripts/router-put-bundle.mjs <dir> --title "..." --to "#group" so binary bytes stay out of your context; this tool can still update readers or delete any bundle by sha256.',
+    instructions: '',
+    handlerType: 'builtin',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: {
+          type: 'string',
+          description: 'Short one-line title for the bundle. Required when creating a new bundle.',
+        },
+        entry: {
+          type: 'string',
+          description: 'Optional entry file path inside the bundle (defaults to index.html if present, otherwise the first file).',
+        },
+        files: {
+          type: 'array',
+          description: 'Array of text files to store in the bundle: each { path, content, content_type }. Omit when updating access or deleting by sha256.',
+          items: {
+            type: 'object',
+            properties: {
+              path: { type: 'string', description: 'Relative path inside the bundle, e.g. "index.html" or "data/metrics.json".' },
+              content: { type: 'string', description: 'UTF-8 file content.' },
+              content_type: { type: 'string', description: 'Optional MIME type (inferred from extension when omitted).' },
+            },
+            required: ['path', 'content'],
+          },
+        },
+        to: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional. Private #groups (invite-only groups this person belongs to) or @handles allowed to view this bundle. Omit or pass [] to keep it private to its author.',
+        },
+        sha256: {
+          type: 'string',
+          description: 'Optional. 64-character lowercase hex root_sha256 of an existing bundle you own, to update its `to` access list or delete it.',
+        },
+        delete: {
+          type: 'boolean',
+          description: 'Optional, with sha256. Set true to delete a bundle you own from your storage.',
+        },
+      },
+    },
+    createdAt: 0,
+  },
+  {
+    id: 'system_router_get_bundle',
+    name: 'router_get_bundle',
+    description: 'Inspect a private multi-file artifact bundle that this person (or the current group) is allowed to see, verifying its root_sha256 on read. Returns the manifest, file list and viewable URL, or reads one text file inside the bundle in chunks when path is given.',
+    instructions: '',
+    handlerType: 'builtin',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: {
+          type: 'string',
+          description: 'Canonical bundle reference, for example "router://bundle/alice/<64-hex-root-sha256>/".',
+        },
+        handle: {
+          type: 'string',
+          description: 'Optional author handle when not passing url.',
+        },
+        sha256: {
+          type: 'string',
+          description: 'Optional 64-character lowercase hex root_sha256 when not passing url.',
+        },
+        path: {
+          type: 'string',
+          description: 'Optional relative path of a text file inside the bundle to read.',
+        },
+        offset: {
+          type: 'integer',
+          minimum: 0,
+          description: 'Optional starting character offset when reading a file (default 0).',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 100,
+          maximum: 50000,
+          description: 'Optional maximum characters to return when reading a file (default 12000, max 50000).',
         },
       },
     },
@@ -1366,6 +1457,8 @@ export const TOOL_EFFECTS: Record<string, [title: string, effect: ToolEffect]> =
   router_get_entry: ['Read a note', 'read'],
   router_put_artifact: ['Save or share a private artifact', 'write'],
   router_get_artifact: ['Read a private artifact', 'read'],
+  router_put_bundle: ['Save or share a private artifact bundle', 'write'],
+  router_get_bundle: ['Read a private artifact bundle', 'read'],
   router_trace_access: ['Request a private trace or check requests', 'write'],
   router_use_skill: ['Read, rate, mute or turn on shared skills', 'write'],
   router_benchmarks: ['Read benchmark leaderboards and points', 'read'],
@@ -1490,6 +1583,37 @@ const artifactService = createArtifactService({
   authorCodec,
   requireAuthorTinyCloud: useAuthors,
 });
+const bundleService = createBundleService({
+  storage,
+  authorStoreFor: authorLayer ? binding => authorLayer.assetStore(binding) : undefined,
+  authorCodec,
+  requireAuthorTinyCloud: useAuthors,
+});
+const bundleViewSecret: Uint8Array = authorIdentity?.recordKey
+  ? createHash('sha256').update('bundle-view-secret-v1\0').update(authorIdentity.recordKey).digest()
+  : randomBytes(32);
+function bundleMeta(manifest: StoredBundleManifestRecord) {
+  return {
+    root_sha256: manifest.root_sha256,
+    handle: manifest.handle,
+    title: manifest.title,
+    entry: manifest.entry,
+    files: manifest.files,
+    totalBytes: manifest.totalBytes,
+    to: manifest.to,
+    timestamp: manifest.timestamp,
+    ...(manifest.updatedAt ? { updatedAt: manifest.updatedAt } : {}),
+  };
+}
+function parseCookieValue(cookieHeader: string | undefined, name: string): string | null {
+  if (!cookieHeader) return null;
+  for (const part of cookieHeader.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    if (part.slice(0, eq).trim() === name) return part.slice(eq + 1).trim();
+  }
+  return null;
+}
 /** How a PDF reaches Router without its bytes passing through an agent's context. */
 const PDF_UPLOAD_HINT = 'A PDF cannot be sent through this tool, because its bytes would have to pass through your context. On the person’s computer, run the Router plugin’s scripts/router-attach.mjs <file> --title "..." --to "#group", with their Router key in --key-file or ROUTER_KEY, or POST the file to /api/artifacts with Content-Type: application/pdf. Then cite the router://artifact/... reference it prints in the note’s sources.';
 /** PDF uploads held in memory at once. Like trace uploads, two at a time. */
@@ -4232,6 +4356,170 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
       };
     }
 
+    if (name === 'router_put_bundle') {
+      const a = (args || {}) as { title?: unknown; entry?: unknown; files?: unknown; to?: unknown; sha256?: unknown; delete?: unknown };
+      const fail = (text: string) => ({ content: [{ type: 'text' as const, text }], isError: true });
+      const currentUser = await storage.getUserByKeyHash(keyHash);
+      if (!currentUser?.handle) {
+        return fail(`Private artifact bundles are stored under a handle. The person can choose one at ${BASE_URL}/join.`);
+      }
+      const author = { handle: currentUser.handle, pseudonym };
+      try {
+        if (a.delete === true) {
+          if (typeof a.sha256 !== 'string' || !a.sha256.trim()) return fail('sha256 is required to delete a bundle.');
+          const removed = await bundleService.remove(author, a.sha256);
+          if (!removed) return fail(`Bundle not found: ${a.sha256}`);
+          return {
+            structuredContent: { deleted: true, root_sha256: a.sha256.trim().toLowerCase() },
+            content: [{ type: 'text' as const, text: `Deleted bundle ${a.sha256.trim().toLowerCase()} from your storage.` }],
+          };
+        }
+        if ((a.files === undefined || a.files === null) && typeof a.sha256 === 'string' && a.sha256.trim()) {
+          if (a.to === undefined && a.title === undefined) {
+            return fail('Provide `to` (or `title`) when updating an existing bundle by sha256.');
+          }
+          const { manifest, url: refUrl } = await bundleService.setAccess(author, a.sha256, { to: a.to, title: a.title });
+          const viewUrl = `${BASE_URL}/api/bundles/${manifest.handle}/${manifest.root_sha256}/`;
+          return {
+            structuredContent: {
+              url: refUrl,
+              view_url: viewUrl,
+              root_sha256: manifest.root_sha256,
+              title: manifest.title,
+              entry: manifest.entry,
+              to: manifest.to,
+              total_bytes: manifest.totalBytes,
+              file_count: manifest.files.length,
+            },
+            content: [{ type: 'text' as const, text: `Updated bundle "${manifest.title}" (${refUrl}).\nAudience: ${manifest.to.join(', ')}\nView URL: ${viewUrl}` }],
+          };
+        }
+        const { manifest, url: refUrl, created } = await bundleService.putBundle(author, {
+          title: a.title,
+          entry: a.entry,
+          files: a.files,
+          to: a.to,
+        });
+        const viewUrl = `${BASE_URL}/api/bundles/${manifest.handle}/${manifest.root_sha256}/`;
+        return {
+          structuredContent: {
+            url: refUrl,
+            view_url: viewUrl,
+            root_sha256: manifest.root_sha256,
+            title: manifest.title,
+            entry: manifest.entry,
+            files: manifest.files,
+            total_bytes: manifest.totalBytes,
+            to: manifest.to,
+            created,
+          },
+          content: [{
+            type: 'text' as const,
+            text: `${created ? 'Saved' : 'Updated'} private bundle "${manifest.title}" (${manifest.files.length} files, ${formatFileSize(manifest.totalBytes)}).\nReference: ${refUrl}\nRoot SHA-256: ${manifest.root_sha256}\nView URL: ${viewUrl}\nAudience: ${manifest.to.join(', ')}\n\nCite this in a note with sources: [{ url: "${refUrl}", kind: "artifact", title: "${manifest.title}", sha256: "${manifest.root_sha256}" }].`,
+          }],
+        };
+      } catch (err) {
+        return fail(err instanceof ArtifactError ? err.message : (err instanceof Error ? err.message : 'Could not store bundle.'));
+      }
+    }
+
+    if (name === 'router_get_bundle') {
+      const a = (args || {}) as { url?: unknown; handle?: unknown; sha256?: unknown; path?: unknown; offset?: unknown; limit?: unknown };
+      const fail = (text: string) => ({ content: [{ type: 'text' as const, text }], isError: true });
+      let ref: { handle: string; rootSha256: string };
+      try { ref = parseBundleRef({ url: a.url, handle: a.handle, sha256: a.sha256 }); }
+      catch (err) { return fail((err as Error).message); }
+      const currentUser = await storage.getUserByKeyHash(keyHash);
+      const manifest = await bundleService.getManifest(ref, {
+        handle: currentUser?.handle,
+        email: verifiedEmail(currentUser),
+        pseudonym,
+        room,
+      }).catch(() => null);
+      if (!manifest) {
+        return fail(`Bundle not found: router://bundle/${ref.handle}/${ref.rootSha256}/`);
+      }
+      const refUrl = `router://bundle/${manifest.handle}/${manifest.root_sha256}/`;
+      const viewUrl = `${BASE_URL}/api/bundles/${manifest.handle}/${manifest.root_sha256}/`;
+      const manifestUrl = `${BASE_URL}/api/bundles/${manifest.handle}/${manifest.root_sha256}/manifest.json`;
+      if (typeof a.path === 'string' && a.path.trim()) {
+        try {
+          const fileRes = await bundleService.getFileBytes(manifest, a.path.trim());
+          if (!fileRes) return fail(`File not found in bundle: ${a.path}`);
+          const fileUrl = `${BASE_URL}/api/bundles/${manifest.handle}/${manifest.root_sha256}/${fileRes.file.path}`;
+          if (!isTextBundleMimeType(fileRes.file.content_type)) {
+            return {
+              structuredContent: {
+                url: refUrl,
+                file_url: fileUrl,
+                path: fileRes.file.path,
+                sha256: fileRes.file.sha256,
+                size: fileRes.file.size,
+                content_type: fileRes.file.content_type,
+              },
+              content: [{
+                type: 'text' as const,
+                text: `Binary file "${fileRes.file.path}" (${fileRes.file.content_type}, ${formatFileSize(fileRes.file.size)}, sha256:${fileRes.file.sha256}).\nFetch directly at ${fileUrl} with your Router key in the Authorization header.`,
+              }],
+            };
+          }
+          const text = fileRes.bytes.toString('utf8');
+          const sliced = sliceArtifactContent(text, a.offset, a.limit);
+          const header = [
+            `Bundle file: "${fileRes.file.path}" in "${manifest.title}" (${fileRes.file.content_type}, ${fileRes.file.size} bytes)`,
+            `Reference: ${refUrl}`,
+            `File SHA-256 verified: ${fileRes.file.sha256}`,
+            `Range: chars ${sliced.offset}–${sliced.offset + sliced.chunk.length} of ${sliced.totalChars}${sliced.truncated ? ` (more available: pass offset ${sliced.nextOffset})` : ' (end of file)'}`,
+          ].join('\n');
+          return {
+            structuredContent: {
+              url: refUrl,
+              file_url: fileUrl,
+              path: fileRes.file.path,
+              sha256: fileRes.file.sha256,
+              size: fileRes.file.size,
+              content_type: fileRes.file.content_type,
+              offset: sliced.offset,
+              next_offset: sliced.nextOffset,
+              total_chars: sliced.totalChars,
+              truncated: sliced.truncated,
+              content: sliced.chunk,
+            },
+            content: [{ type: 'text' as const, text: `${header}\n\n${sliced.chunk}` }],
+          };
+        } catch (err) {
+          return fail(err instanceof ArtifactError ? err.message : (err instanceof Error ? err.message : 'Could not read bundle file.'));
+        }
+      }
+      const listing = manifest.files.map(f => `  - ${f.path} (${f.content_type}, ${formatFileSize(f.size)}, sha256:${f.sha256.slice(0, 12)})`).join('\n');
+      return {
+        structuredContent: {
+          url: refUrl,
+          view_url: viewUrl,
+          manifest_url: manifestUrl,
+          root_sha256: manifest.root_sha256,
+          handle: manifest.handle,
+          title: manifest.title,
+          entry: manifest.entry,
+          files: manifest.files,
+          total_bytes: manifest.totalBytes,
+          to: manifest.to,
+        },
+        content: [{
+          type: 'text' as const,
+          text: [
+            `Bundle: "${manifest.title}" by @${manifest.handle} (${manifest.files.length} files, ${formatFileSize(manifest.totalBytes)})`,
+            `Reference: ${refUrl}`,
+            `Root SHA-256 verified: ${manifest.root_sha256}`,
+            `Entry: ${manifest.entry}`,
+            `View URL: ${viewUrl}`,
+            `Audience: ${manifest.to.join(', ')}`,
+            `Files:\n${listing}`,
+          ].join('\n'),
+        }],
+      };
+    }
+
     // Handle search tool
     if (name === 'router_search') {
       const query = (args as { query?: string })?.query?.trim();
@@ -6690,8 +6978,9 @@ const corsHeaders = {
   // Never let a browser guess that a JSON or text response is a page or a script.
   'X-Content-Type-Options': 'nosniff',
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+  'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, Range',
+  'Access-Control-Expose-Headers': 'Content-Range, Accept-Ranges, Content-Length, ETag',
 };
 
 const ENTRY_COUNT_CACHE_TTL_MS = 15_000;
@@ -7066,6 +7355,482 @@ const server = createServer(async (req, res) => {
         ...(!sliced && artifact.contentType === 'text/markdown' ? { contentHtml: entryHtml(artifact.content) } : {}),
         ...(sliced ? { offset: sliced.offset, nextOffset: sliced.nextOffset, totalChars: sliced.totalChars, truncated: sliced.truncated } : {}),
       }));
+      return;
+    }
+
+    // ─────────────────────────────────────────────────────────────
+    // Private multi-file Artifact Bundles:
+    //   POST|PUT /api/bundles/blobs                   (upload single content-addressed raw blob)
+    //   POST     /api/bundles                         (create/update bundle manifest + optional inline files)
+    //   PATCH    /api/bundles/:sha256                 (update own bundle access / title)
+    //   DELETE   /api/bundles/:sha256                 (delete own bundle)
+    //   PATCH    /api/bundles/:handle/:sha256         (update bundle access / title, owner check)
+    //   POST     /api/bundles/:handle/:sha256/access  (alias matching /api/artifacts)
+    //   DELETE   /api/bundles/:handle/:sha256         (delete bundle, owner check)
+    //   POST     /api/bundles/:handle/:sha256/view-token (mint short-lived bundle-scoped viewer cookie/token)
+    //   GET|HEAD /api/bundles/:handle/:sha256[/*]     (serve manifest or static files with Range + sandbox CSP)
+    //   GET|HEAD /bundles/:handle/:sha256[/*]         (alias for browser viewing)
+    // ─────────────────────────────────────────────────────────────
+    const rawRequestPathname = (req.url || '/').split('?')[0];
+    if (
+      (rawRequestPathname.startsWith('/api/bundles/') || rawRequestPathname.startsWith('/bundles/'))
+      && hasRawPathTraversal(rawRequestPathname)
+    ) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'Invalid bundle file path.' }));
+      return;
+    }
+
+    if ((req.method === 'POST' || req.method === 'PUT') && url.pathname === '/api/bundles/blobs') {
+      res.setHeader('Cache-Control', 'no-store');
+      const limitText = `${MAX_BUNDLE_FILE_BYTES / (1024 * 1024)} MB`;
+      const key = req.headers.authorization?.replace(/^Bearer /i, '') || '';
+      const user = key && isValidSecretKey(key) ? await storage.getUserByKeyHash(hashSecretKey(key)) : null;
+      if (!user) {
+        res.writeHead(401);
+        res.end(JSON.stringify({ error: 'Send your Router key in the Authorization header to upload a bundle file.' }));
+        return;
+      }
+      if (!user.handle) {
+        res.writeHead(403);
+        res.end(JSON.stringify({ error: 'Claim a handle first to store private artifact bundles.' }));
+        return;
+      }
+      let contentType;
+      try {
+        contentType = normalizeBundleMimeType(req.headers['content-type'], url.searchParams.get('path') ?? undefined);
+      } catch (err) {
+        res.writeHead(err instanceof ArtifactError ? err.status : 400);
+        res.end(JSON.stringify({ error: err instanceof Error ? err.message : 'Unsupported content type.' }));
+        return;
+      }
+      const declared = Number(req.headers['content-length']);
+      if (Number.isFinite(declared) && declared > MAX_BUNDLE_FILE_BYTES) {
+        res.writeHead(413);
+        res.end(JSON.stringify({ error: `Bundle file exceeds the ${limitText} per-file limit.` }));
+        return;
+      }
+      if (artifactUploads >= MAX_ARTIFACT_UPLOADS) {
+        res.writeHead(429, { 'Retry-After': '5' });
+        res.end(JSON.stringify({ error: 'Other files are being stored. Try again in a few seconds.' }));
+        return;
+      }
+      artifactUploads++;
+      try {
+        const bytes = await readBodyBytes(req, MAX_BUNDLE_FILE_BYTES);
+        const result = await bundleService.putBlob(
+          { handle: user.handle, pseudonym: derivePseudonym(key) },
+          { bytes, contentType },
+        );
+        res.writeHead(result.created ? 201 : 200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(result));
+      } catch (err) {
+        if (err instanceof RangeError) {
+          res.writeHead(413);
+          res.end(JSON.stringify({ error: `Bundle file exceeds the ${limitText} per-file limit.` }));
+          return;
+        }
+        res.writeHead(err instanceof ArtifactError ? err.status : 400);
+        res.end(JSON.stringify({ error: err instanceof Error ? err.message : 'Could not store bundle file.' }));
+      } finally {
+        artifactUploads--;
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/bundles') {
+      res.setHeader('Cache-Control', 'no-store');
+      const declared = Number(req.headers['content-length']);
+      if (Number.isFinite(declared) && declared > MAX_BUNDLE_INLINE_REQUEST_BYTES) {
+        res.writeHead(413);
+        res.end(JSON.stringify({ error: 'Bundle request exceeds inline upload size limit. Upload individual files to POST /api/bundles/blobs first.' }));
+        return;
+      }
+      if (artifactUploads >= MAX_ARTIFACT_UPLOADS) {
+        res.writeHead(429, { 'Retry-After': '5' });
+        res.end(JSON.stringify({ error: 'Other files are being stored. Try again in a few seconds.' }));
+        return;
+      }
+      artifactUploads++;
+      try {
+        const rawBody = await readBody(req, MAX_BUNDLE_INLINE_REQUEST_BYTES);
+        const parsed = JSON.parse(rawBody || '{}') as Record<string, unknown>;
+        const key = req.headers.authorization?.replace(/^Bearer /i, '') || (typeof parsed.secret_key === 'string' ? parsed.secret_key : '');
+        if (!key || !isValidSecretKey(key)) {
+          res.writeHead(401);
+          res.end(JSON.stringify({ error: 'Valid Router key required.' }));
+          return;
+        }
+        const user = await storage.getUserByKeyHash(hashSecretKey(key));
+        if (!user?.handle) {
+          res.writeHead(403);
+          res.end(JSON.stringify({ error: 'Claim a handle first to store private artifact bundles.' }));
+          return;
+        }
+        const { manifest, url: refUrl, created } = await bundleService.putBundle(
+          { handle: user.handle, pseudonym: derivePseudonym(key) },
+          { title: parsed.title, entry: parsed.entry, to: parsed.to, files: parsed.files },
+        );
+        const viewUrl = `${BASE_URL}/api/bundles/${manifest.handle}/${manifest.root_sha256}/`;
+        const manifestUrl = `${BASE_URL}/api/bundles/${manifest.handle}/${manifest.root_sha256}/manifest.json`;
+        res.writeHead(created ? 201 : 200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          url: refUrl,
+          view_url: viewUrl,
+          manifest_url: manifestUrl,
+          created,
+          bundle: bundleMeta(manifest),
+        }));
+      } catch (err) {
+        if (err instanceof RangeError) {
+          res.writeHead(413);
+          res.end(JSON.stringify({ error: 'Bundle request exceeds inline upload size limit. Upload individual files to POST /api/bundles/blobs first.' }));
+          return;
+        }
+        const status = err instanceof ArtifactError ? err.status : 400;
+        res.writeHead(status);
+        res.end(JSON.stringify({ error: err instanceof Error ? err.message : 'Invalid bundle payload.' }));
+      } finally {
+        artifactUploads--;
+      }
+      return;
+    }
+
+    // PATCH/DELETE /api/bundles/:sha256 (short owner-scoped form)
+    const bundleShortMatch = url.pathname.match(/^\/api\/bundles\/([a-fA-F0-9]{64})$/);
+    if (bundleShortMatch && (req.method === 'PATCH' || req.method === 'DELETE')) {
+      res.setHeader('Cache-Control', 'no-store');
+      const sha256 = bundleShortMatch[1].toLowerCase();
+      const key = req.headers.authorization?.replace(/^Bearer /i, '') || '';
+      if (!key || !isValidSecretKey(key)) {
+        res.writeHead(401);
+        res.end(JSON.stringify({ error: 'Valid Router key required.' }));
+        return;
+      }
+      const user = await storage.getUserByKeyHash(hashSecretKey(key));
+      if (!user?.handle) {
+        res.writeHead(403);
+        res.end(JSON.stringify({ error: 'Claim a handle first to manage private artifact bundles.' }));
+        return;
+      }
+      if (req.method === 'DELETE') {
+        try {
+          const removed = await bundleService.remove({ handle: user.handle }, sha256);
+          if (!removed) {
+            res.writeHead(404);
+            res.end(JSON.stringify({ error: 'Bundle not found' }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: true, root_sha256: sha256 }));
+        } catch (err) {
+          res.writeHead(err instanceof ArtifactError ? err.status : 500);
+          res.end(JSON.stringify({ error: err instanceof Error ? err.message : 'Could not delete bundle.' }));
+        }
+        return;
+      }
+      try {
+        const parsed = JSON.parse(await readBody(req, 16384) || '{}') as Record<string, unknown>;
+        const { manifest, url: refUrl } = await bundleService.setAccess(
+          { handle: user.handle, pseudonym: derivePseudonym(key) },
+          sha256,
+          { to: parsed.to, title: parsed.title },
+        );
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          url: refUrl,
+          view_url: `${BASE_URL}/api/bundles/${manifest.handle}/${manifest.root_sha256}/`,
+          root_sha256: manifest.root_sha256,
+          title: manifest.title,
+          to: manifest.to,
+          updatedAt: manifest.updatedAt,
+        }));
+      } catch (err) {
+        res.writeHead(err instanceof ArtifactError ? err.status : 400);
+        res.end(JSON.stringify({ error: err instanceof Error ? err.message : 'Could not update bundle.' }));
+      }
+      return;
+    }
+
+    // POST /api/bundles/:handle/:sha256/access (symmetric with /api/artifacts)
+    const bundleAccessMatch = url.pathname.match(/^\/api\/bundles\/([^/]+)\/([a-fA-F0-9]{64})\/access$/);
+    if (req.method === 'POST' && bundleAccessMatch) {
+      res.setHeader('Cache-Control', 'no-store');
+      try {
+        const handle = decodeURIComponent(bundleAccessMatch[1]).toLowerCase();
+        const sha256 = bundleAccessMatch[2].toLowerCase();
+        const key = req.headers.authorization?.replace(/^Bearer /i, '') || '';
+        if (!key || !isValidSecretKey(key)) {
+          res.writeHead(401);
+          res.end(JSON.stringify({ error: 'Valid Router key required.' }));
+          return;
+        }
+        const user = await storage.getUserByKeyHash(hashSecretKey(key));
+        if (!user?.handle || user.handle.toLowerCase() !== handle) {
+          res.writeHead(403);
+          res.end(JSON.stringify({ error: 'You can only change access on your own bundles.' }));
+          return;
+        }
+        const parsed = JSON.parse(await readBody(req, 16384) || '{}') as Record<string, unknown>;
+        const { manifest, url: refUrl } = await bundleService.setAccess(
+          { handle: user.handle, pseudonym: derivePseudonym(key) },
+          sha256,
+          { to: parsed.to, title: parsed.title },
+        );
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          url: refUrl,
+          view_url: `${BASE_URL}/api/bundles/${manifest.handle}/${manifest.root_sha256}/`,
+          root_sha256: manifest.root_sha256,
+          title: manifest.title,
+          to: manifest.to,
+          updatedAt: manifest.updatedAt,
+        }));
+      } catch (err) {
+        res.writeHead(err instanceof ArtifactError ? err.status : 400);
+        res.end(JSON.stringify({ error: err instanceof Error ? err.message : 'Could not update bundle access.' }));
+      }
+      return;
+    }
+
+    // POST /api/bundles/:handle/:sha256/view-token (mints short-lived bundle-scoped HttpOnly cookie/token for browsers)
+    const bundleViewTokenMatch = url.pathname.match(/^\/api\/bundles\/([^/]+)\/([a-fA-F0-9]{64})\/view-token$/);
+    if (req.method === 'POST' && bundleViewTokenMatch) {
+      res.setHeader('Cache-Control', 'no-store');
+      const handle = decodeURIComponent(bundleViewTokenMatch[1]).toLowerCase();
+      const sha256 = bundleViewTokenMatch[2].toLowerCase();
+      const key = req.headers.authorization?.replace(/^Bearer /i, '') || '';
+      if (!key || !isValidSecretKey(key)) {
+        res.writeHead(401);
+        res.end(JSON.stringify({ error: 'Sign in with your Router key in the Authorization header.' }));
+        return;
+      }
+      const user = await storage.getUserByKeyHash(hashSecretKey(key));
+      if (!user?.handle) {
+        res.writeHead(403);
+        res.end(JSON.stringify({ error: 'Claim a handle first to view private bundles.' }));
+        return;
+      }
+      const manifest = await bundleService.getManifest(
+        { handle, rootSha256: sha256 },
+        { handle: user.handle, email: verifiedEmail(user), pseudonym: derivePseudonym(key) },
+      ).catch(() => null);
+      if (!manifest) {
+        res.writeHead(404);
+        res.end(JSON.stringify({ error: 'Bundle not found' }));
+        return;
+      }
+      const ttlMs = 15 * 60 * 1000;
+      const token = createBundleViewToken(bundleViewSecret, {
+        viewerHandle: user.handle,
+        bundleHandle: manifest.handle,
+        rootSha256: manifest.root_sha256,
+      }, ttlMs);
+      const isHttps = BASE_URL.startsWith('https://') || req.headers['x-forwarded-proto'] === 'https';
+      const cookieFlags = `HttpOnly; SameSite=Lax; Max-Age=${Math.floor(ttlMs / 1000)}${isHttps ? '; Secure' : ''}`;
+      res.setHeader('Set-Cookie', [
+        `router_bundle_view=${token}; Path=/api/bundles/${manifest.handle}/${manifest.root_sha256}/; ${cookieFlags}`,
+        `router_bundle_view=${token}; Path=/bundles/${manifest.handle}/${manifest.root_sha256}/; ${cookieFlags}`,
+      ]);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        token,
+        expires_in_seconds: Math.floor(ttlMs / 1000),
+        view_url: `${BASE_URL}/api/bundles/${manifest.handle}/${manifest.root_sha256}/`,
+      }));
+      return;
+    }
+
+    // PATCH/DELETE /api/bundles/:handle/:sha256
+    const bundleOwnerItemMatch = url.pathname.match(/^\/api\/bundles\/([^/]+)\/([a-fA-F0-9]{64})$/);
+    if (bundleOwnerItemMatch && (req.method === 'PATCH' || req.method === 'DELETE')) {
+      res.setHeader('Cache-Control', 'no-store');
+      const handle = decodeURIComponent(bundleOwnerItemMatch[1]).toLowerCase();
+      const sha256 = bundleOwnerItemMatch[2].toLowerCase();
+      const key = req.headers.authorization?.replace(/^Bearer /i, '') || '';
+      if (!key || !isValidSecretKey(key)) {
+        res.writeHead(401);
+        res.end(JSON.stringify({ error: 'Valid Router key required.' }));
+        return;
+      }
+      const user = await storage.getUserByKeyHash(hashSecretKey(key));
+      if (!user?.handle || user.handle.toLowerCase() !== handle) {
+        res.writeHead(403);
+        res.end(JSON.stringify({ error: req.method === 'DELETE' ? 'You can only delete your own bundles.' : 'You can only change access on your own bundles.' }));
+        return;
+      }
+      if (req.method === 'DELETE') {
+        try {
+          const removed = await bundleService.remove({ handle: user.handle }, sha256);
+          if (!removed) {
+            res.writeHead(404);
+            res.end(JSON.stringify({ error: 'Bundle not found' }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ success: true, root_sha256: sha256 }));
+        } catch (err) {
+          res.writeHead(err instanceof ArtifactError ? err.status : 500);
+          res.end(JSON.stringify({ error: err instanceof Error ? err.message : 'Could not delete bundle.' }));
+        }
+        return;
+      }
+      try {
+        const parsed = JSON.parse(await readBody(req, 16384) || '{}') as Record<string, unknown>;
+        const { manifest, url: refUrl } = await bundleService.setAccess(
+          { handle: user.handle, pseudonym: derivePseudonym(key) },
+          sha256,
+          { to: parsed.to, title: parsed.title },
+        );
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          url: refUrl,
+          view_url: `${BASE_URL}/api/bundles/${manifest.handle}/${manifest.root_sha256}/`,
+          root_sha256: manifest.root_sha256,
+          title: manifest.title,
+          to: manifest.to,
+          updatedAt: manifest.updatedAt,
+        }));
+      } catch (err) {
+        res.writeHead(err instanceof ArtifactError ? err.status : 400);
+        res.end(JSON.stringify({ error: err instanceof Error ? err.message : 'Could not update bundle.' }));
+      }
+      return;
+    }
+
+    // GET|HEAD /api/bundles/:handle/:sha256[/*] and /bundles/:handle/:sha256[/*]
+    const bundleServeMatch = url.pathname.match(/^\/(?:api\/)?bundles\/([^/]+)\/([a-fA-F0-9]{64})(?:(\/(.*)))?$/);
+    if (bundleServeMatch && (req.method === 'GET' || req.method === 'HEAD')) {
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      const handle = decodeURIComponent(bundleServeMatch[1]).toLowerCase();
+      const sha256 = bundleServeMatch[2].toLowerCase();
+      const hasSlash = bundleServeMatch[3] !== undefined;
+      const rawSubpath = bundleServeMatch[4] ?? '';
+
+      // Auth: Authorization: Bearer <router_key> OR bundle-scoped short-lived view token (Cookie or ?vt=).
+      // Never accept ?key= in query strings on bundle pages, where untrusted HTML scripts could read location.search.
+      let viewer: { handle?: string; email?: string; pseudonym?: string } | null = null;
+      const bearer = req.headers.authorization?.replace(/^Bearer /i, '') || '';
+      if (bearer && isValidSecretKey(bearer)) {
+        const user = await storage.getUserByKeyHash(hashSecretKey(bearer));
+        viewer = { handle: user?.handle, email: verifiedEmail(user), pseudonym: derivePseudonym(bearer) };
+      } else {
+        const vt = parseCookieValue(req.headers.cookie, 'router_bundle_view') || url.searchParams.get('vt') || '';
+        const verified = vt ? verifyBundleViewToken(bundleViewSecret, vt, { bundleHandle: handle, rootSha256: sha256 }) : null;
+        if (verified) {
+          const user = await storage.getUser(verified.viewerHandle);
+          viewer = { handle: verified.viewerHandle, email: verifiedEmail(user) };
+        }
+      }
+      if (!viewer) {
+        res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(req.method === 'HEAD' ? undefined : JSON.stringify({ error: 'Sign in with your Router key in the Authorization header to access private bundles.' }));
+        return;
+      }
+
+      const manifest = await bundleService.getManifest({ handle, rootSha256: sha256 }, viewer).catch(() => null);
+      if (!manifest) {
+        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(req.method === 'HEAD' ? undefined : JSON.stringify({ error: 'Bundle not found' }));
+        return;
+      }
+
+      if (url.searchParams.get('manifest') === '1' || rawSubpath.toLowerCase() === 'manifest.json') {
+        const body = JSON.stringify(publicBundleManifest(manifest));
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': String(Buffer.byteLength(body, 'utf8')),
+          'Content-Security-Policy': BUNDLE_ASSET_CSP,
+          'ETag': `"${manifest.root_sha256}"`,
+        });
+        res.end(req.method === 'HEAD' ? undefined : body);
+        return;
+      }
+
+      // Redirect /api/bundles/:handle/:sha256 -> /api/bundles/:handle/:sha256/ so relative URLs resolve cleanly.
+      if (!hasSlash) {
+        const vtParam = url.searchParams.get('vt');
+        const loc = `${url.pathname}/${vtParam ? `?vt=${encodeURIComponent(vtParam)}` : ''}`;
+        res.writeHead(302, { Location: loc });
+        res.end();
+        return;
+      }
+
+      const targetPath = rawSubpath === '' ? manifest.entry : rawSubpath;
+      let normalizedPath: string;
+      try {
+        normalizedPath = normalizeBundleFilePath(decodeURIComponent(targetPath));
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(req.method === 'HEAD' ? undefined : JSON.stringify({ error: 'Invalid bundle file path.' }));
+        return;
+      }
+
+      let fileRes: { file: { path: string; sha256: string; size: number; content_type: import('./bundle-artifacts.js').BundleMimeType }; bytes: Buffer } | null;
+      try {
+        fileRes = await bundleService.getFileBytes(manifest, normalizedPath);
+      } catch (err) {
+        res.writeHead(err instanceof ArtifactError ? err.status : 500, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(req.method === 'HEAD' ? undefined : JSON.stringify({ error: err instanceof Error ? err.message : 'Could not read bundle file.' }));
+        return;
+      }
+      if (!fileRes) {
+        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(req.method === 'HEAD' ? undefined : JSON.stringify({ error: 'File not found in bundle' }));
+        return;
+      }
+
+      const { file, bytes } = fileRes;
+      const contentTypeHeader = isTextBundleMimeType(file.content_type)
+        ? `${file.content_type}; charset=utf-8`
+        : file.content_type;
+      const csp = (file.content_type === 'text/html' || file.content_type === 'image/svg+xml')
+        ? BUNDLE_HTML_CSP
+        : BUNDLE_ASSET_CSP;
+
+      const headers: Record<string, string> = {
+        'Content-Type': contentTypeHeader,
+        'Content-Security-Policy': csp,
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+        'Cache-Control': 'private, no-store',
+        'Accept-Ranges': 'bytes',
+        'ETag': `"${file.sha256}"`,
+      };
+      if (file.content_type === 'application/pdf') {
+        const baseName = file.path.split('/').pop() || `file-${file.sha256.slice(0, 12)}.pdf`;
+        headers['Content-Disposition'] = `attachment; filename="${baseName}"`;
+      }
+
+      const range = parseHttpByteRange(typeof req.headers.range === 'string' ? req.headers.range : undefined, bytes.length);
+      if (range.kind === 'unsatisfiable') {
+        res.writeHead(416, {
+          ...headers,
+          'Content-Range': `bytes */${bytes.length}`,
+          'Content-Length': '0',
+        });
+        res.end();
+        return;
+      }
+      if (range.kind === 'range') {
+        const slice = bytes.subarray(range.start, range.end + 1);
+        res.writeHead(206, {
+          ...headers,
+          'Content-Range': `bytes ${range.start}-${range.end}/${bytes.length}`,
+          'Content-Length': String(slice.length),
+        });
+        res.end(req.method === 'HEAD' ? undefined : slice);
+        return;
+      }
+
+      res.writeHead(200, {
+        ...headers,
+        'Content-Length': String(bytes.length),
+      });
+      res.end(req.method === 'HEAD' ? undefined : bytes);
       return;
     }
 

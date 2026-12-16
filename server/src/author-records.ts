@@ -3,9 +3,10 @@ import { computeAddress, SigningKey } from 'ethers';
 import type { NetworkRecovery } from './openkey-recovery.js';
 import type { JournalEntry, Conversation, Summary } from './storage.js';
 import type { NoteArtifact } from './note-artifacts.js';
+import type { BundleStoredRecord } from './bundle-artifacts.js';
 
-export type RecordKind = 'posts' | 'conversations' | 'summaries' | 'artifacts';
-export type RecordValue = JournalEntry | Conversation | Summary | NoteArtifact;
+export type RecordKind = 'posts' | 'conversations' | 'summaries' | 'artifacts' | 'bundles';
+export type RecordValue = JournalEntry | Conversation | Summary | NoteArtifact | BundleStoredRecord;
 export interface RecordContext { ownerDid: string; space: string; prefix: string; networkRecovery?: NetworkRecovery }
 export const RECOVERY_KEY = 'recovery-v1';
 export const canonical = (v: unknown): string => JSON.stringify(v, (_key, value) => value && typeof value === 'object' && !Array.isArray(value)
