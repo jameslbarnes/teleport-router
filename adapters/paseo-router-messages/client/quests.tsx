@@ -824,11 +824,17 @@ export function QuestDetailView({
               <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.statusWarning }}>{adoptingId === targetCand.id ? "Adopting…" : "Adopt solo"}</Text>
             </Pressable>}
           </>}
-          {next.kind === "adopt-solo-ready" && isAdmin && targetCand && <Pressable testID="router-quest-next-adopt-solo" accessibilityRole="button"
-            disabled={adoptingId === targetCand.id} onPress={() => { void handleAdopt(targetCand, true); }}
-            style={(s) => ({ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, backgroundColor: colors.accent, opacity: s.pressed ? 0.85 : 1 })}>
-            <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.accentForeground }}>{adoptingId === targetCand.id ? "Adopting…" : "Adopt solo & climb"}</Text>
-          </Pressable>}
+          {next.kind === "adopt-solo-ready" && isAdmin && targetCand && <>
+            <Pressable testID="router-quest-next-adopt-solo" accessibilityRole="button"
+              disabled={adoptingId === targetCand.id} onPress={() => { void handleAdopt(targetCand, true); }}
+              style={(s) => ({ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, backgroundColor: colors.accent, opacity: s.pressed ? 0.85 : 1 })}>
+              <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.accentForeground }}>{adoptingId === targetCand.id ? "Adopting…" : "Adopt solo & climb"}</Text>
+            </Pressable>
+            {store.handoffAvailable && <Pressable testID="router-quest-propose-another-btn" accessibilityRole="button"
+              onPress={() => store.handOffQuest(proposeBenchmarkHandoff(groupId, quest))}>
+              <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.accent }}>Propose another</Text>
+            </Pressable>}
+          </>}
           {next.kind === "reproduce" && store.handoffAvailable && targetCand && <Pressable testID="router-quest-next-reproduce" accessibilityRole="button"
             onPress={() => store.handOffQuest(reproduceCandidateHandoff(groupId, quest, targetCand))}
             style={(s) => ({ paddingHorizontal: 10, paddingVertical: 5, borderRadius: 6, backgroundColor: colors.accent, opacity: s.pressed ? 0.85 : 1 })}>
@@ -1020,12 +1026,20 @@ export function QuestDetailView({
 
       {/* Candidates */}
       {(quest.stage === "searching" || quest.candidates.length > 0) && <View testID="router-quest-candidates" style={{ paddingHorizontal: 14, paddingVertical: 12, borderTopWidth: 1, borderColor: colors.border, gap: 8 }}>
-        <Pressable onPress={() => setShowCandidates(v => !v)} style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-          <Text style={{ fontSize: 11.5, fontWeight: "600", letterSpacing: 0.6, color: colors.foregroundMuted, textTransform: "uppercase" }}>
-            Candidate benchmarks{quest.candidates.length > 0 ? `  ${quest.candidates.length}` : ""}
-          </Text>
-          {quest.stage !== "searching" && <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>{candidatesOpen ? "Hide" : "Show"}</Text>}
-        </Pressable>
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <Pressable onPress={() => setShowCandidates(v => !v)} style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}>
+            <Text style={{ fontSize: 11.5, fontWeight: "600", letterSpacing: 0.6, color: colors.foregroundMuted, textTransform: "uppercase" }}>
+              Candidate benchmarks{quest.candidates.length > 0 ? `  ${quest.candidates.length}` : ""}
+            </Text>
+            {quest.stage !== "searching" && <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>{candidatesOpen ? "▾" : "▸"}</Text>}
+          </Pressable>
+          {quest.stage === "searching" && store.handoffAvailable && <Pressable testID="router-quest-candidates-propose-btn" accessibilityRole="button"
+            onPress={() => store.handOffQuest(proposeBenchmarkHandoff(groupId, quest))}>
+            <Text style={{ fontSize: 12, fontWeight: "500", color: colors.accent }}>
+              {quest.candidates.length > 0 ? "+ Propose another" : "+ Propose"}
+            </Text>
+          </Pressable>}
+        </View>
         {candidatesOpen && (quest.candidates.length === 0
           ? <Text style={{ fontSize: 13, color: colors.foregroundMuted }}>No candidates proposed yet.</Text>
           : quest.candidates.map((c, idx) => <CandidateRow key={c.id} groupId={groupId} quest={quest} candidate={c} first={idx === 0}
@@ -1168,6 +1182,7 @@ function CandidateRow({
   groupId: string; quest: QuestView; candidate: QuestCandidate; first: boolean; isAdmin: boolean; viewerHandle?: string;
   canSoloAdopt: boolean; adopting: boolean; onAdopt(c: QuestCandidate, solo: boolean): void; onOpenNote(id: string): void; store: Store; colors: Colors;
 }) {
+  const [showScoring, setShowScoring] = useState(false);
   const f = candidate.fields;
   const currentVersion = quest.versions.find(v => v.current) ?? quest.versions[0];
   const isAdoptedSelfChecked = candidate.status === "adopted" && !!quest.benchmark?.selfChecked && currentVersion?.candidate === candidate.id;
@@ -1183,37 +1198,85 @@ function CandidateRow({
   const needsAgreement = candidateNeedsAgreement(f);
   const canAdoptPeer = isAdmin && candidate.status === "reproduced" && !needsAgreement;
   const canAdoptSolo = isAdmin && canSoloAdopt && candidate.status === "waiting" && !needsAgreement;
+  const objectives = f.metrics?.filter(m => m.role === "objective") ?? [];
+  const guards = f.metrics?.filter(m => m.role === "guard") ?? [];
 
-  return <View testID={`router-quest-candidate-${candidate.id}`} style={{ ...(first ? {} : { paddingTop: 10, borderTopWidth: 1, borderColor: colors.border }), gap: 4 }}>
+  return <View testID={`router-quest-candidate-${candidate.id}`} style={{ ...(first ? {} : { paddingTop: 12, borderTopWidth: 1, borderColor: colors.border }), gap: 6 }}>
     <Pressable testID={`router-quest-candidate-open-${candidate.id}`} accessibilityRole="button" onPress={() => onOpenNote(candidate.id)}
-      style={(s) => ({ gap: 3, borderRadius: 6, paddingVertical: 4, paddingHorizontal: 6, marginHorizontal: -6, backgroundColor: (s as { hovered?: boolean }).hovered ? colors.surface1 : "transparent" })}>
+      style={(s) => ({ gap: 3, borderRadius: 6, paddingVertical: 3, paddingHorizontal: 6, marginHorizontal: -6, backgroundColor: (s as { hovered?: boolean }).hovered ? colors.surface1 : "transparent" })}>
       <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 6 }}>
         <Text style={{ fontSize: 14, fontWeight: "600", color: colors.foreground, flex: 1, flexShrink: 1 }}>{f.title}</Text>
         <Text style={{ fontSize: 13, color: colors.foregroundMuted }}>›</Text>
       </View>
       <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
         <Text style={{ fontWeight: "600", color: chipColor }}>{chipLabel}</Text>
-        {` · @${candidate.handle} · baseline ${formatScore(f.baseline)}${f.noise !== undefined ? ` ± ${formatScore(f.noise)}` : ""} (${f.better} is better)`}
+        {` · @${candidate.handle} · ${f.scenario}`}
       </Text>
-      {f.metrics && f.metrics.length > 0 && <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
-        Metrics: {f.metrics.map(m => m.role === "guard" ? `${m.name} (${m.better === "lower" ? "≤" : "≥"} ${formatScore(m.bar ?? m.baseline)})` : `${m.name} (${m.better})`).join(" · ")}
-      </Text>}
-      <Text numberOfLines={3} style={{ fontSize: 13, lineHeight: 18, color: colors.foreground }}>{f.howToScore}</Text>
-      {needsAgreement && <Text style={{ fontSize: 12, color: colors.statusWarning }}>
-        Needs human-agreement check before adoption
-      </Text>}
-      {candidate.reproductions.length > 0 && <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
-        Checks: {candidate.reproductions.map(r => `@${r.handle} got ${formatScore(r.score)} (${r.confirms ? "holds" : "did not hold"})`).join(", ")}
-      </Text>}
     </Pressable>
-    {(canReproduce || canAdoptPeer || canAdoptSolo) && <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 14, marginTop: 2 }}>
+
+    {/* What it measures (always shows metric label/units, or full Pareto objectives + guards) */}
+    {f.metrics && f.metrics.length > 0
+      ? <View style={{ paddingHorizontal: 9, paddingVertical: 7, borderRadius: 7, backgroundColor: colors.surface1, gap: 5 }}>
+        {objectives.length > 0 && <View style={{ gap: 2 }}>
+          <Text style={{ fontSize: 10.5, fontWeight: "600", letterSpacing: 0.4, color: colors.foregroundMuted, textTransform: "uppercase" }}>
+            {objectives.length > 1 ? "Pareto objectives" : "Objective"}
+          </Text>
+          {objectives.map(m => <Text key={m.name} style={{ fontSize: 12.5, lineHeight: 17, color: colors.foreground }}>
+            <Text style={{ fontWeight: "600" }}>{m.label}</Text>
+            {`: baseline ${formatScore(m.baseline)}`}
+            {m.aim !== undefined ? ` · aim ${m.better === "lower" ? "≤" : "≥"} ${formatScore(m.aim)}` : ""}
+            <Text style={{ color: colors.foregroundMuted }}>{` (${m.better} is better)`}</Text>
+          </Text>)}
+        </View>}
+        {guards.length > 0 && <View style={{ gap: 2, ...(objectives.length > 0 ? { paddingTop: 4, borderTopWidth: 1, borderColor: colors.border } : {}) }}>
+          <Text style={{ fontSize: 10.5, fontWeight: "600", letterSpacing: 0.4, color: colors.foregroundMuted, textTransform: "uppercase" }}>
+            Guards (every run must pass)
+          </Text>
+          {guards.map(m => <Text key={m.name} style={{ fontSize: 12.5, lineHeight: 17, color: colors.foreground }}>
+            <Text style={{ fontWeight: "600" }}>{m.label}</Text>
+            {` ${m.better === "lower" ? "≤" : "≥"} ${formatScore(m.bar ?? m.baseline)}`}
+            <Text style={{ color: colors.foregroundMuted }}>{` (baseline ${formatScore(m.baseline)})`}</Text>
+          </Text>)}
+        </View>}
+      </View>
+      : <View style={{ paddingHorizontal: 9, paddingVertical: 6, borderRadius: 7, backgroundColor: colors.surface1, gap: 2 }}>
+        <Text style={{ fontSize: 12.5, lineHeight: 17, color: colors.foreground }}>
+          <Text style={{ fontWeight: "600" }}>{f.metric}</Text>
+          {` · baseline ${formatScore(f.baseline)}${f.noise !== undefined ? ` ± ${formatScore(f.noise)}` : ""} (${f.better} is better)`}
+        </Text>
+      </View>}
+
+    {/* Plain-English rationale, cost, and caveats */}
+    {f.why
+      ? <Text style={{ fontSize: 13, lineHeight: 18, color: colors.foreground }}>{f.why}</Text>
+      : <Text numberOfLines={2} style={{ fontSize: 13, lineHeight: 18, color: colors.foreground }}>{f.howToScore}</Text>}
+    {f.cost && <Text style={{ fontSize: 12, lineHeight: 16, color: colors.foregroundMuted }}>
+      <Text style={{ fontWeight: "600" }}>Cost: </Text>{f.cost}
+    </Text>}
+    {f.couldMislead && <Text style={{ fontSize: 12, lineHeight: 16, color: colors.foregroundMuted }}>
+      <Text style={{ fontWeight: "600" }}>Watch out: </Text>{f.couldMislead}
+    </Text>}
+
+    {needsAgreement && <Text style={{ fontSize: 12, color: colors.statusWarning }}>
+      Needs human-agreement check before adoption
+    </Text>}
+    {candidate.reproductions.length > 0 && <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+      Checks: {candidate.reproductions.map(r => `@${r.handle} got ${formatScore(r.score)} (${r.confirms ? "holds" : "did not hold"})`).join(", ")}
+    </Text>}
+
+    {showScoring && f.howToScore && <View testID={`router-quest-candidate-scoring-${candidate.id}`} style={{ padding: 8, borderRadius: 6, backgroundColor: colors.surface1, gap: 4 }}>
+      <Text style={{ fontSize: 12.5, lineHeight: 18, color: colors.foreground }}>{f.howToScore}</Text>
+      {f.testSetSha256 && <Text style={{ fontSize: 11.5, color: colors.foregroundMuted }}>Test set SHA-256: {f.testSetSha256.slice(0, 16)}…</Text>}
+    </View>}
+
+    <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 14, marginTop: 1 }}>
       {canAdoptPeer && <Pressable testID={`router-quest-adopt-${candidate.id}`} accessibilityRole="button" disabled={adopting}
         onPress={() => onAdopt(candidate, false)}>
         <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.accent }}>{adopting ? "Adopting…" : "Adopt benchmark"}</Text>
       </Pressable>}
       {canAdoptSolo && <Pressable testID={`router-quest-adopt-solo-${candidate.id}`} accessibilityRole="button" disabled={adopting}
         onPress={() => onAdopt(candidate, true)}>
-        <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.statusWarning }}>{adopting ? "Adopting…" : "Adopt solo"}</Text>
+        <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.statusWarning }}>{adopting ? "Adopting…" : "Adopt solo"}</Text>
       </Pressable>}
       {canReproduce && <Pressable testID={`router-quest-reproduce-${candidate.id}`} accessibilityRole="button"
         onPress={() => store.handOffQuest(reproduceCandidateHandoff(groupId, quest, candidate))}>
@@ -1221,7 +1284,16 @@ function CandidateRow({
           {isAdoptedSelfChecked ? "Reproduce baseline" : "Reproduce"}
         </Text>
       </Pressable>}
-    </View>}
+      {f.howToScore && <Pressable testID={`router-quest-candidate-scoring-toggle-${candidate.id}`} accessibilityRole="button"
+        onPress={() => setShowScoring(v => !v)}>
+        <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.accent }}>
+          {showScoring ? "Hide how to score ▴" : "How to score ▾"}
+        </Text>
+      </Pressable>}
+      <Pressable accessibilityRole="button" onPress={() => onOpenNote(candidate.id)}>
+        <Text style={{ fontSize: 12.5, color: colors.foregroundMuted }}>Full note ›</Text>
+      </Pressable>
+    </View>
   </View>;
 }
 
