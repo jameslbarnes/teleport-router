@@ -1,8 +1,10 @@
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type {
   Alert, Conversation, ConversationKey, Home, Live, Message, MessageState, OpenConversation, QuestsPayload, QuestGroup, QuestView, Thread,
-  deleteMessage, findPeople, markConversationRead, messageShown, publishMessage, sendMessage, sendQuestNote, syncMessages, undoMessage,
+  deleteMessage, findPeople, markBadgesSeen, markConversationRead, messageShown, publishMessage, sendMessage, sendQuestNote, syncMessages, undoMessage,
 } from "../shared/contracts";
+import { computeActivity } from "./activity";
+import { ActivityState } from "./activity-state";
 import { KEY_PATTERN, KeyProblem, defaultKeyLoader, savedBaseUrl, type KeyLoader } from "./key";
 import {
   HANDLE, after, audienceOf, chronological, conversationKeys, destinations, isForMe, isMine, kindOf, peopleOf, replyTarget, snippet, targetOf, toEntries, toEntry,
@@ -75,6 +77,7 @@ export interface ServiceOptions {
   loadKey?: KeyLoader;
   baseUrl?: string;
   readState?: ReadState;
+  activityState?: ActivityState;
   settings?: () => Promise<Settings>;
   now?: () => number;
   /** How often the feed's newest notes are read while someone is looking. */
@@ -98,6 +101,7 @@ export class RouterMessages {
   private readonly fetcher: typeof fetch;
   private readonly loadKey: KeyLoader;
   private readonly reads: ReadState;
+  private readonly activityState: ActivityState;
   private readonly settings: () => Promise<Settings>;
   private readonly now: () => number;
   private readonly hotMs: number;
@@ -173,6 +177,7 @@ export class RouterMessages {
     this.loadKey = options.loadKey ?? defaultKeyLoader();
     this.now = options.now ?? Date.now;
     this.reads = options.readState ?? new ReadState(undefined, this.now);
+    this.activityState = options.activityState ?? new ActivityState(undefined, this.now);
     this.settings = options.settings ?? (async () => ({ sendNow: true, undoSeconds: 5 }));
     this.hotMs = options.hotMs ?? 8 * SECOND;
     this.warmMs = options.warmMs ?? 20 * SECOND;
@@ -210,13 +215,21 @@ export class RouterMessages {
       const chats = this.chatRevisionNow();
       if (chats !== this.chatRevision) { this.chatRevision = chats; this.bump(); }
       // A changed setting (such as counting public notes) changes the answer without a new note.
-      const signature = JSON.stringify([input.open ?? null, input.thread ?? null, input.limit, !!input.home, input.quest ?? null, await this.settings()]);
+      const signature = JSON.stringify([input.open ?? null, input.thread ?? null, input.limit, !!input.home, input.quest ?? null, input.activity ?? null, await this.settings()]);
       if (this.answer && this.answer.version === this.version && this.answer.signature === signature && "conversations" in this.answer.value) {
         return input.known === this.version ? { ok: true, unchanged: true, version: this.version, live } : { ...this.answer.value, live };
       }
       const value = await this.build(input);
       this.answer = { version: this.version, signature, value };
       return value;
+    } catch (error) { return failed(error); }
+  }
+
+  async markBadgesSeen(input: RpcInput<typeof markBadgesSeen>): Promise<RpcOutput<typeof markBadgesSeen>> {
+    try {
+      const changed = await this.activityState.markSeen(input.badgeIds);
+      if (changed) this.bump();
+      return { ok: true };
     } catch (error) { return failed(error); }
   }
 
@@ -230,7 +243,39 @@ export class RouterMessages {
     const thread = input.thread ? this.thread(input.thread) : undefined;
     const home = input.home ? this.home(buckets, conversations, !!settings.publicInBadge) : undefined;
     const quests = this.questsForClient();
-    return { ...base, ...(open ? { open } : {}), ...(thread ? { thread } : {}), ...(home ? { home } : {}), ...(quests ? { quests } : {}) };
+    const activityBundle = this.computeActivityBundle(input.activity);
+    return {
+      ...base,
+      ...(open ? { open } : {}),
+      ...(thread ? { thread } : {}),
+      ...(home ? { home } : {}),
+      ...(quests ? { quests } : {}),
+      activitySummary: activityBundle.summary,
+      ...(activityBundle.view ? { activity: activityBundle.view } : {}),
+    };
+  }
+
+  private computeActivityBundle(request?: RpcInput<typeof syncMessages>["activity"]) {
+    const me = this.me!;
+    const buildWithState = () => computeActivity({
+      me,
+      entries: this.entries.values(),
+      groups: this.groups,
+      openGroupIds: this.openGroupIds,
+      quests: this.questsState,
+      names: this.names,
+      isPublished: entry => this.stateOf(entry) === "sent",
+      now: this.now(),
+      historyDays: this.historyDays,
+      seenBadges: this.activityState.seenBadges(),
+      earnedAt: this.activityState.earnedAtMap(),
+    }, request);
+
+    let bundle = buildWithState();
+    // Seed initial earned badges once data is loaded so existing users aren't spammed with "new" dots.
+    const recorded = this.activityState.recordEarned(bundle.earnedIds, this.loaded);
+    if (recorded) bundle = buildWithState();
+    return bundle;
   }
 
   /** Quests with local running and recent Paseo agents matched onto each quest. */

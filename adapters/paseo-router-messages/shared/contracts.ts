@@ -437,6 +437,132 @@ export const questsPayloadSchema = z.object({
 });
 export type QuestsPayload = z.infer<typeof questsPayloadSchema>;
 
+// ── Activity, leaderboards, and milestone badges ─────────────────────────────
+
+export const activityScopeSchema = z.enum(["all", "groups", "public", "quests"]);
+export type ActivityScope = z.infer<typeof activityScopeSchema>;
+export const activityWindowSchema = z.enum(["7d", "30d"]);
+export type ActivityWindow = z.infer<typeof activityWindowSchema>;
+
+export const activityScopeSummarySchema = z.object({
+  rank: z.number().int().positive(),
+  participants: z.number().int().positive(),
+  score: z.number(),
+  priorScore: z.number(),
+  deltaAbs: z.number(),
+  deltaPct: z.number().nullable(),
+  notes: z.number().int().nonnegative(),
+  readLikes: z.number().int().nonnegative(),
+  questPoints: z.number().nonnegative().optional(),
+});
+export type ActivityScopeSummary = z.infer<typeof activityScopeSummarySchema>;
+
+export const activitySummarySchema = z.object({
+  overall: activityScopeSummarySchema,
+  public: activityScopeSummarySchema,
+  groups: activityScopeSummarySchema,
+  quests: activityScopeSummarySchema,
+  byGroup: z.record(z.string(), activityScopeSummarySchema),
+  streakDays: z.number().int().nonnegative(),
+  bestStreakDays: z.number().int().nonnegative(),
+  badgesEarned: z.number().int().nonnegative(),
+  badgesTotal: z.number().int().positive(),
+  newBadges: z.array(z.object({ id: z.string(), name: z.string(), glyph: z.string() })),
+});
+export type ActivitySummary = z.infer<typeof activitySummarySchema>;
+
+export const activityLeaderRowSchema = z.object({
+  handle: z.string(),
+  label: z.string(),
+  me: z.boolean(),
+  rank: z.number().int().positive(),
+  score: z.number(),
+  priorScore: z.number(),
+  notes: z.number().int().nonnegative(),
+  humanNotes: z.number().int().nonnegative(),
+  agentNotes: z.number().int().nonnegative(),
+  replies: z.number().int().nonnegative(),
+  readLikes: z.number().int().nonnegative(),
+  activeDays: z.number().int().nonnegative(),
+  questPoints: z.number().nonnegative(),
+  questMoves: z.number().int().nonnegative(),
+  questRuns: z.number().int().nonnegative(),
+  questChecks: z.number().int().nonnegative(),
+});
+export type ActivityLeaderRow = z.infer<typeof activityLeaderRowSchema>;
+
+export const activityDayBucketSchema = z.object({
+  day: z.string(),
+  label: z.string(),
+  score: z.number(),
+  notes: z.number().int().nonnegative(),
+  questActions: z.number().int().nonnegative(),
+  isToday: z.boolean(),
+});
+export type ActivityDayBucket = z.infer<typeof activityDayBucketSchema>;
+
+export const activityBadgeSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  glyph: z.string(),
+  category: z.enum(["consistency", "groups", "public", "quests", "impact"]),
+  tier: z.enum(["bronze", "silver", "gold"]),
+  description: z.string(),
+  earned: z.boolean(),
+  isNew: z.boolean(),
+  earnedAt: z.number().optional(),
+  progress: z.number().nonnegative(),
+  target: z.number().positive(),
+  progressLabel: z.string(),
+});
+export type ActivityBadge = z.infer<typeof activityBadgeSchema>;
+
+export const activityViewSchema = z.object({
+  scope: activityScopeSchema,
+  groupId: z.string().optional(),
+  scopeLabel: z.string(),
+  window: activityWindowSchema,
+  compareLabel: z.string(),
+  groups: z.array(z.object({ id: z.string(), name: z.string(), private: z.boolean(), notes: z.number().int().nonnegative() })),
+  me: z.object({
+    handle: z.string(),
+    label: z.string(),
+    rank: z.number().int().positive(),
+    participants: z.number().int().positive(),
+    percentile: z.number().int().min(0).max(100),
+    score: z.number(),
+    selfScore: z.number(),
+    priorScore: z.number(),
+    deltaAbs: z.number(),
+    deltaPct: z.number().nullable(),
+    peerComparison: z.string(),
+    notes: z.number().int().nonnegative(),
+    humanNotes: z.number().int().nonnegative(),
+    agentNotes: z.number().int().nonnegative(),
+    replies: z.number().int().nonnegative(),
+    readLikes: z.number().int().nonnegative(),
+    activeDays: z.number().int().nonnegative(),
+    questPoints: z.number().nonnegative(),
+    questMoves: z.number().int().nonnegative(),
+    questRuns: z.number().int().nonnegative(),
+    questChecks: z.number().int().nonnegative(),
+    streakDays: z.number().int().nonnegative(),
+    bestStreakDays: z.number().int().nonnegative(),
+    bestDay: z.object({ day: z.string(), label: z.string(), score: z.number(), notes: z.number().int().nonnegative() }).nullable(),
+  }),
+  pillars: z.object({
+    groups: z.object({ notes: z.number().int().nonnegative(), score: z.number(), readLikes: z.number().int().nonnegative() }),
+    public: z.object({ notes: z.number().int().nonnegative(), score: z.number(), readLikes: z.number().int().nonnegative() }),
+    quests: z.object({ actions: z.number().int().nonnegative(), points: z.number().nonnegative(), moves: z.number().int().nonnegative() }),
+  }),
+  daily: z.array(activityDayBucketSchema),
+  leaderboard: z.array(activityLeaderRowSchema),
+  formulaNote: z.string(),
+  badges: z.array(activityBadgeSchema),
+  historyDays: z.number().int().positive(),
+});
+export type ActivityView = z.infer<typeof activityViewSchema>;
+
 export const syncMessages = defineRpc({
   name: "router-messages.sync",
   input: z.object({
@@ -452,6 +578,12 @@ export const syncMessages = defineRpc({
     home: z.boolean().optional(),
     /** A quest view is open: refresh quests on demand if due. */
     quest: z.object({ groupId: z.string().min(1).max(64), name: z.string().min(1).max(64) }).optional(),
+    /** The activity/leaderboard/badges view is open: return detailed telemetry for this scope and window. */
+    activity: z.object({
+      scope: activityScopeSchema.default("all"),
+      groupId: z.string().min(2).max(64).optional(),
+      window: activityWindowSchema.default("7d"),
+    }).optional(),
   }).strict(),
   output: z.union([
     z.object({ ok, unchanged: z.literal(true), version: z.number(), live: liveSchema }),
@@ -460,6 +592,8 @@ export const syncMessages = defineRpc({
       me: meSchema, conversations: z.array(conversationSchema),
       open: openSchema.optional(), thread: threadSchema.optional(), home: homeSchema.optional(),
       quests: questsPayloadSchema.optional(),
+      activitySummary: activitySummarySchema.optional(),
+      activity: activityViewSchema.optional(),
       settings: z.object({ sendNow: z.boolean(), undoSeconds: z.number(), publicInBadge: z.boolean().optional() }),
       /** Things worth knowing that aren't errors, such as a group that can't be read. */
       notices: z.array(z.string()).optional(),
@@ -565,6 +699,13 @@ export const sendQuestNote = defineRpc({
     }),
     failureSchema,
   ]),
+});
+
+/** Marks newly unlocked milestone badges as seen on this host so the top-right dot clears. */
+export const markBadgesSeen = defineRpc({
+  name: "router-messages.badges.seen",
+  input: z.object({ badgeIds: z.array(z.string().min(1).max(64)).max(64) }).strict(),
+  output: z.discriminatedUnion("ok", [z.object({ ok }), failureSchema]),
 });
 
 export const messagesSettings = defineSettings({

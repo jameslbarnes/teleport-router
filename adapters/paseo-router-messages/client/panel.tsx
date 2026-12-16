@@ -9,6 +9,7 @@ import { DEFAULT_ASK, handoffPrompt, handoffTitle, type AgentBridge, type ChatCh
 import type { QuestHandoff } from "./quest-handoff";
 import { activeMention, applyMention, mentionChoices, ROUTER_AGENT, type Person } from "./mentions";
 import { NewQuestView, QuestDetailView, QuestNeedRows, QuestNoticeBanner, QuestsSection } from "./quests";
+import { ActivityHeaderPill, ActivityViewPanel } from "./activity";
 import { conversationUnder, newElsewhere, type Full, type Outgoing, type ReplyRef, type Route, type State, type Store } from "./store";
 
 /**
@@ -136,6 +137,7 @@ export function RouterPanel({ store, colors, compact, openUrl, openChat, agents 
     {route.view === "new" && <NewMessageView store={store} colors={colors} />}
     {route.view === "quest" && <QuestDetailView key={`${route.groupId}:${route.name}`} groupId={route.groupId} questName={route.name} state={state} store={store} colors={colors} openChat={openChat} />}
     {route.view === "new-quest" && <NewQuestView initialGroupId={route.groupId} state={state} store={store} colors={colors} />}
+    {route.view === "activity" && <ActivityViewPanel route={route} state={state} store={store} colors={colors} />}
     {state.handoff && agents && <View testID="router-handoff" style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, backgroundColor: colors.surface0 }}>
       <HandoffSheet key={state.handoff.id} message={state.handoff} where={whereOf(state.handoff, state.data)} store={store} agents={agents} colors={colors} />
     </View>}
@@ -185,6 +187,7 @@ function ListView({ state, store, colors }: { state: State; store: Store; colors
       <Text accessibilityRole="header" style={{ fontSize: 16, fontWeight: "600", color: colors.foreground }}>Router</Text>
       {data?.me.handle ? <Text numberOfLines={1} style={{ fontSize: 13, color: colors.foregroundMuted, flexShrink: 1 }}>@{data.me.handle}</Text> : null}
       <View style={{ flex: 1 }} />
+      <ActivityHeaderPill summary={data?.activitySummary} scope="all" onPress={() => store.openActivity("all")} colors={colors} compact />
       <LiveBadge state={state} colors={colors} />
       <IconButton testID="router-new" name="SquarePen" fallback="✎" label="New message" onPress={() => store.go({ view: "new" })} colors={colors} />
     </Header>
@@ -561,6 +564,14 @@ function ConversationView({ state, store, colors, compact, openUrl, openChat, co
         <Text testID="router-title" numberOfLines={1} style={{ fontSize: 15, fontWeight: "600", color: colors.foreground }}>{conversation?.title ?? titleOfKey(conversationKey)}</Text>
         {conversation?.subtitle ? <Text numberOfLines={1} style={{ fontSize: 12.5, color: colors.foregroundMuted }}>{conversation.subtitle}</Text> : null}
       </View>
+      {(conversationKey.startsWith("group:") || conversationKey === "public") && <ActivityHeaderPill
+        summary={state.data?.activitySummary}
+        scope={conversationKey === "public" ? "public" : "groups"}
+        groupId={conversationKey.startsWith("group:") ? conversationKey.slice(6) : undefined}
+        onPress={() => store.openActivity(conversationKey === "public" ? "public" : "groups", conversationKey.startsWith("group:") ? conversationKey.slice(6) : undefined)}
+        colors={colors}
+        compact
+      />}
       <LiveBadge state={state} colors={colors} />
     </Header>
     <MessageStream key={conversationKey} state={state} store={store} colors={colors} compact={compact} openUrl={openUrl} openChat={openChat}

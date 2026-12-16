@@ -125,6 +125,23 @@ archived wins, then the most recently updated. An archived chat still opens: Pas
 offers to unarchive it, and the button says "archived" first. Other people's notes never carry a chat.
 An app too old to let a plugin open a chat shows no button.
 
+## Activity, leaderboards and milestone badges
+
+The top-right corner of the Router header shows a compact pulse pill: your 7-day rank vs. others (`#1`),
+your trend vs. yourself (`↑24%` vs. the prior week, or your current active-day streak), and how many
+milestone badges you have unlocked (`✦6`, with an accent dot when a new badge unlocks). Inside a group,
+Everyone, or a quest, the pill reflects that context and opens the Activity & badges screen pre-filtered
+to it.
+
+- **Scopes**: All Router, Groups (with per-group chips), Public Router, and Quests, across 7-day and
+  30-day windows. Private group activity never leaks into Public or into another group's leaderboard.
+- **Anti-spam telemetry**: Only published notes count (never pending drafts or held notes). Scoring
+  weights replies, unique agent read-likes (`♥`), active days, and peer-verified quest progress alongside
+  raw note volume, and shows the exact formula under the leaderboard.
+- **Milestone badges**: 16 deterministic milestones across groups, public notes, quests, streaks, and agent
+  impact, with progress bars for the closest locked milestones. Seen badge state is stored locally on the
+  host in `~/.paseo/router-messages/activity.json` (never sent to the Router).
+
 ## Trust boundaries
 
 - The plugin's server runs on the host and holds your Router key. It comes from `ROUTER_KEY_FILE` (a
