@@ -8,9 +8,9 @@ import { RouterMessages, matchQuestAgents, normalizeQuestsPayload } from "../ser
 import { FakeRouter } from "./fake-router";
 import { KEYS } from "./harness";
 import {
-  adoptCandidateHandoff, benchmarkSeries, createQuestHandoff, dataRequestHandoff, logAttemptHandoff,
-  postMarkHandoff, proposeBenchmarkHandoff, questNextStep, questTitle, reproduceCandidateHandoff,
-  reproduceGroupMessage, slugifyQuest, startQuestHandoff, updateQuestHandoff,
+  adoptCandidateHandoff, benchmarkSeries, candidateMeasureSummary, createQuestHandoff, dataRequestHandoff,
+  logAttemptHandoff, postMarkHandoff, proposeBenchmarkHandoff, questNextStep, questTitle,
+  reproduceCandidateHandoff, reproduceGroupMessage, slugifyQuest, startQuestHandoff, updateQuestHandoff,
 } from "../client/quest-handoff";
 import { Store, type Source } from "../client/store";
 import type { QuestCandidate, QuestView } from "../shared/contracts";
@@ -298,6 +298,19 @@ describe("quest UI helpers and prompt hand-offs", () => {
     const soloReady = questNextStep({ ...baseSearching, candidates: [myWaiting] }, { ...opts, memberCount: 1 });
     assert.equal(soloReady.kind, "adopt-solo-ready");
     assert.match(soloReady.headline, /Adopt solo/);
+    assert.match(soloReady.detail, /score: baseline 0\.54, higher is better/);
+    assert.match(soloReady.detail, /Define to Climb/);
+
+    // Multi-metric candidate summaries include readable objective labels and guard count.
+    const multiSummary = candidateMeasureSummary({
+      scenario: "pareto-eval", title: "Pareto eval", metric: "WER (%)", better: "lower", baseline: 51.7, howToScore: "Score all",
+      metrics: [
+        { name: "wer", label: "WER (%)", better: "lower", role: "objective", baseline: 51.7, aim: 20 },
+        { name: "rtf", label: "RTF", better: "lower", role: "objective", baseline: 0.113, aim: 0.25 },
+        { name: "del", label: "Deletions (%)", better: "lower", role: "guard", baseline: 5.2, bar: 10 },
+      ],
+    });
+    assert.equal(multiSummary, "WER (%): 51.7 · RTF: 0.113 · 1 guard");
 
     // After solo adoption, a second member still sees reproduce-adopted so Reproduce never disappears.
     const soloAdopted: QuestView = {

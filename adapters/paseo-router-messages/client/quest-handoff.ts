@@ -25,6 +25,19 @@ export function formatScoresLine(metrics: QuestMetricSpec[] | undefined, scores:
   return fallback !== undefined ? formatScore(fallback) : "";
 }
 
+/** Human-readable summary of what a candidate benchmark measures (always includes metric labels/units). */
+export function candidateMeasureSummary(fields: QuestCandidate["fields"]): string {
+  if (fields.metrics?.length) {
+    const objectives = fields.metrics.filter(m => m.role === "objective");
+    const guards = fields.metrics.filter(m => m.role === "guard");
+    const objPart = objectives.map(m => `${m.label}: ${formatScore(m.baseline)}`).join(" · ");
+    const guardPart = guards.length ? ` · ${guards.length} guard${guards.length === 1 ? "" : "s"}` : "";
+    return `${objPart || `${fields.metric}: ${formatScore(fields.baseline)}`}${guardPart}`;
+  }
+  const noisePart = fields.noise !== undefined ? ` ± ${formatScore(fields.noise)}` : "";
+  return `${fields.metric}: baseline ${formatScore(fields.baseline)}${noisePart}, ${fields.better} is better`;
+}
+
 /**
  * Prompt builders for handing quest work to a Paseo agent.
  *
@@ -253,7 +266,7 @@ export function questNextStep(
         ? `Ready to adopt · ${reproduced.length} reproduced`
         : `Searching · ${candidates.length} candidate${candidates.length === 1 ? "" : "s"}, ${reproduced.length} reproduced`,
       headline: opts.isAdmin ? "Ready to adopt a benchmark" : "Waiting for a group admin to adopt",
-      detail: `${checker ? `@${checker.handle}` : "Another member"} reproduced "${cand.fields.title}" (baseline ${formatScore(cand.fields.baseline)}). ${opts.isAdmin ? "Adopt it to lock version 1 and start climbing." : "An admin can adopt it to start climbing."}`,
+      detail: `${checker ? `@${checker.handle}` : "Another member"} reproduced "${cand.fields.title}" (${candidateMeasureSummary(cand.fields)}). ${opts.isAdmin ? "Adopt it to lock version 1 and move from Define to Climb." : "An admin can adopt it to start climbing."}`,
       tone: "success",
       targetCandidate: cand,
     };
@@ -265,7 +278,7 @@ export function questNextStep(
       kind: "reproduce",
       cardSubtitle: `Needs reproduction · @${waitingFromOther.handle}'s candidate`,
       headline: "Reproduce a teammate's candidate",
-      detail: `@${waitingFromOther.handle} proposed "${waitingFromOther.fields.title}" (baseline ${formatScore(waitingFromOther.fields.baseline)}). Re-measure it independently so the group can adopt it.`,
+      detail: `@${waitingFromOther.handle} proposed "${waitingFromOther.fields.title}" (${candidateMeasureSummary(waitingFromOther.fields)}). Re-measure it independently so the group can adopt it.`,
       tone: "accent",
       targetCandidate: waitingFromOther,
     };
@@ -279,19 +292,19 @@ export function questNextStep(
         kind: "adopt-solo-ready",
         cardSubtitle: "Ready to adopt solo · start climbing",
         headline: "Adopt solo to start climbing",
-        detail: `"${mine.fields.title}" (baseline ${formatScore(mine.fields.baseline)}) is ready to lock as a self-checked benchmark so you can start hill-climbing now. Anyone you invite later can still reproduce it.`,
+        detail: `"${mine.fields.title}" (${candidateMeasureSummary(mine.fields)}) is ready to lock as a self-checked benchmark. Adopting moves this quest from Define to Climb so you can log runs and track progress; anyone you invite later can still reproduce it.`,
         tone: "accent",
         targetCandidate: mine,
       };
     }
     const soloHint = opts.isAdmin && opts.canSoloAdopt
-      ? " Or adopt solo (self-checked, 0 pts) to start climbing now."
+      ? " Or adopt solo (self-checked, 0 pts) to move to Climb now."
       : "";
     return {
       kind: "waiting-reproduction",
       cardSubtitle: `Waiting on reproduction · ${waiting.length} candidate${waiting.length === 1 ? "" : "s"}`,
       headline: "Waiting for another member to reproduce",
-      detail: `"${mine.fields.title}" (baseline ${formatScore(mine.fields.baseline)}) needs another #${opts.groupId} member to re-measure it.${soloHint}`,
+      detail: `"${mine.fields.title}" (${candidateMeasureSummary(mine.fields)}) needs another #${opts.groupId} member to re-measure it.${soloHint}`,
       tone: "warning",
       targetCandidate: mine,
     };
