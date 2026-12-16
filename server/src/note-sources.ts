@@ -265,13 +265,25 @@ function normalizeNoteRef(raw: string): string | null {
   return null;
 }
 
-/** Normalizes a Router, TinyCloud, or group artifact reference (`router://artifact/<handle>/<sha256>`, `tinycloud://...`, or `group://<channel>/<path>`). */
+/** Normalizes a Router, TinyCloud, or group artifact reference (`router://artifact/<handle>/<sha256>`, `router://bundle/<handle>/<sha256>/`, `tinycloud://...`, or `group://<channel>/<path>`). */
 function normalizeArtifactRef(raw: string): string | null {
   const trimmed = raw.trim();
   if (trimmed.length > MAX_SOURCE_URL || UNSAFE_URL_CHARS.test(trimmed)) return null;
   const routerArtifact = /^router:\/\/artifact\/([a-z][a-z0-9_]{2,14})\/([a-f0-9]{64})$/i.exec(trimmed);
   if (routerArtifact) {
     return `router://artifact/${routerArtifact[1].toLowerCase()}/${routerArtifact[2].toLowerCase()}`;
+  }
+  const routerBundle = /^router:\/\/bundle\/([a-z][a-z0-9_]{2,14})\/([a-f0-9]{64})(?:\/(.*))?$/i.exec(trimmed);
+  if (routerBundle) {
+    const handle = routerBundle[1].toLowerCase();
+    const sha = routerBundle[2].toLowerCase();
+    const sub = routerBundle[3] ?? '';
+    if (!sub) return `router://bundle/${handle}/${sha}/`;
+    const cleanSub = sub.replace(/\/+$/, '');
+    if (!cleanSub) return `router://bundle/${handle}/${sha}/`;
+    const segments = cleanSub.split('/');
+    if (segments.some(s => !s || s === '.' || s === '..' || !/^[A-Za-z0-9_][A-Za-z0-9._-]{0,119}$/.test(s))) return null;
+    return `router://bundle/${handle}/${sha}/${segments.join('/')}`;
   }
   if (/^tinycloud:\/\//i.test(trimmed)) {
     const rest = trimmed.slice('tinycloud://'.length).replace(/\/+$/, '');
@@ -368,7 +380,7 @@ export function normalizeSourceUrl(raw: unknown, explicitKind?: SourceKind): Nor
     if (scheme === 'http') {
       throw new Error('source.url must use https:// (plain http:// is only upgraded for recognized paper hosts and GitHub).');
     }
-    throw new Error('source.url must be a public https:// URL, a recognized paper/repo link, or a router://artifact/, router://note/, tinycloud://, or group:// reference.');
+    throw new Error('source.url must be a public https:// URL, a recognized paper/repo link, or a router://artifact/, router://bundle/, router://note/, tinycloud://, or group:// reference.');
   }
 
   const general = normalizePublicHttpsUrl(trimmed);
