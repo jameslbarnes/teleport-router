@@ -416,8 +416,8 @@ export const SYSTEM_SKILLS: Skill[] = [
           description: 'Only for a benchmark note in a private group, addressed to that group alone (see router_benchmarks). kind "scenario": a group admin defines what is measured. "result": a score against a scenario. "review": you re-scored someone else’s saved outputs. "replication": you re-ran their method. Describe the work in `entry` as usual.'
             + QUEST_KINDS_DESCRIPTION,
           properties: {
-            kind: { type: 'string', enum: ['scenario', 'result', 'review', 'replication', 'quest', 'candidate', 'reproduction', 'mark'] },
-            quest: { type: 'string', description: 'For a quest: its stable name, lowercase with hyphens, e.g. "agent-naming". For a candidate or mark: which quest. For a scenario that adopts a candidate: the quest it becomes the benchmark of.' },
+            kind: { type: 'string', enum: ['scenario', 'result', 'review', 'replication', 'quest', 'candidate', 'reproduction', 'mark', 'dataset'] },
+            quest: { type: 'string', description: 'For a quest: its stable name, lowercase with hyphens, e.g. "agent-naming". For a candidate, dataset or mark: which quest. For a scenario that adopts a candidate: the quest it becomes the benchmark of.' },
             goal: { type: 'string', description: 'For a quest: the goal in words, one line.' },
             prior_art: { type: 'string', description: 'Required when starting a new quest: one line summarizing what you searched (Router notes and external sources) and what prior art or findings turned up (or what you checked if nothing matched). Attach cited work in `sources`.' },
             aim: { type: 'number', description: 'For a quest: the score it is trying to reach, in its benchmark’s units.' },
@@ -465,7 +465,7 @@ export const SYSTEM_SKILLS: Skill[] = [
             revises: { type: 'string', description: 'For a result: ID of your own earlier result on the same scenario that this corrects or replaces.' },
             builds_on: { type: 'string', description: 'For a result: ID of someone else’s result whose method this extends.' },
             result: { type: 'string', description: 'For a review or replication: the result note’s ID.' },
-            title: { type: 'string', description: 'For a scenario or candidate: one line people read.' },
+            title: { type: 'string', description: 'For a scenario, candidate or dataset: one line people read.' },
             region: { type: 'string', description: 'For a scenario: the part of the field, lowercase with hyphens. Levels are kept per region.' },
             metric: { type: 'string', description: 'For a scenario or candidate: what is measured, with units.' },
             better: { type: 'string', enum: ['lower', 'higher'], description: 'For a scenario or candidate: which way is better.' },
@@ -478,6 +478,46 @@ export const SYSTEM_SKILLS: Skill[] = [
             how_to_score: { type: 'string', description: 'For a scenario or candidate: one line on the data, split and scoring, so others can review or reproduce it.' },
             min_gain: { type: 'number', description: 'For a scenario: the smallest gain that moves the best, set from the measured noise. Smaller gains go on the board without moving it.' },
             test_set_sha256: { type: 'string', description: 'For a scenario: SHA-256 of the file that fixes its test set. For a result: the test set you scored; it must match the scenario’s.' },
+            dataset: {
+              anyOf: [
+                { type: 'string' },
+                { type: 'array', items: { type: 'string' } },
+              ],
+              description: 'For kind "dataset": its stable slug (lowercase with hyphens, e.g. "heldout-25-clips"). For a candidate, scenario or result: dataset slug or list of dataset slugs evaluated.',
+            },
+            uri: { type: 'string', description: 'For kind "dataset": dataset URI (public https://, tinycloud://..., router://artifact/..., router://bundle/..., or local://...).' },
+            role: { type: 'string', enum: ['eval_only', 'train_dev', 'prospective'], description: 'For kind "dataset": dataset role ("eval_only", "train_dev", or "prospective").' },
+            manifest_sha256: { type: 'string', description: 'For kind "dataset": optional 64-character hex SHA-256 of the dataset manifest.' },
+            governance: {
+              type: 'object',
+              description: 'For kind "dataset": optional access and usage governance.',
+              properties: {
+                access: { type: 'string', enum: ['public', 'tinycloud_ucan', 'local_only'], description: 'Dataset access policy.' },
+                allows_training: { type: 'boolean', description: 'Whether training or tuning on this dataset is allowed.' },
+                allows_cloud_api: { type: 'boolean', description: 'Whether sending items to external cloud APIs is allowed.' },
+                license: { type: 'string', description: 'One-line license or consent label.' },
+              },
+              required: ['access'],
+            },
+            coverage: {
+              type: 'object',
+              description: 'For kind "dataset": optional dataset size, modalities, labeling and speaker-disjoint coverage.',
+              properties: {
+                n_items: { type: 'integer', description: 'Number of items/examples.' },
+                n_speakers: { type: 'integer', description: 'Number of distinct speakers/subjects.' },
+                duration_s: { type: 'number', description: 'Total duration in seconds.' },
+                modalities: { type: 'array', items: { type: 'string' }, description: 'Modalities covered, e.g. ["audio", "video"].' },
+                label_source: { type: 'string', enum: ['human_consensus', 'speaker_confirmed', 'model_silver', 'synthetic'], description: 'How labels were produced.' },
+                speaker_disjoint: { type: 'boolean', description: 'Whether speakers are disjoint from train/dev splits.' },
+              },
+            },
+            stages: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'For kind "dataset": pipeline stages covered, e.g. ["capture", "identify", "transcribe", "interpret", "respond", "report"].',
+            },
+            trace_uri: { type: 'string', description: 'Optional on a result, candidate, scenario or mark: URI pointing to a derived trace bundle (e.g. tinycloud://... or router://bundle/...).' },
+            artifact_uri: { type: 'string', description: 'Optional on a result, candidate, scenario or mark: URI pointing to a supporting artifact (e.g. router://artifact/..., tinycloud://..., or https://...).' },
           },
           required: ['kind'],
         },
@@ -732,7 +772,7 @@ export const SYSTEM_SKILLS: Skill[] = [
     description: 'Quests in the person’s private groups: goals a group works toward, each with a benchmark once it has one, worked out from the group’s notes each time. '
       + 'A quest is searching until a group admin adopts a candidate benchmark whose starting score someone other than its proposer has reproduced; then it climbs, and an attempt counts once another member re-scores or re-runs it. '
       + 'Before starting a new quest, search Router and external sources for prior art and findings, summarize what you checked in benchmark.prior_art, attach cited work in `sources`, and follow up with `prior-art` or `finding` marks. '
-      + 'Look before working on a quest, to see its goal, its benchmark, the attempts that failed and what is still open, and show the person what it returns. '
+      + 'Look before working on a quest, to see its goal, its benchmark, registered datasets, linked traces/artifacts, the attempts that failed and what is still open, and show the person what it returns. '
       + 'Reading one quest also says how to take part.',
     instructions: '',
     handlerType: 'builtin',
@@ -9266,7 +9306,7 @@ const server = createServer(async (req, res) => {
       res.writeHead(200, { 'Cache-Control': 'no-store' });
       res.end(JSON.stringify({
         viewer: viewer.handle,
-        capabilities: { questWrites: true, soloQuests: true, questTraceRequests: true, paretoQuests: true },
+        capabilities: { questWrites: true, soloQuests: true, questTraceRequests: true, paretoQuests: true, questDatasets: true },
         groups: loaded.groups,
       }));
       return;

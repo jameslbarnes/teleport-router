@@ -178,7 +178,7 @@ describe('quests in chosen groups', () => {
     expect((await api('/api/quests')).status).toBe(401);
     const all = await (await api('/api/quests', undefined, member.key)).json() as any;
     expect(all.viewer).toBe(member.handle);
-    expect(all.capabilities).toEqual({ questWrites: true, soloQuests: true, questTraceRequests: true, paretoQuests: true });
+    expect(all.capabilities).toEqual({ questWrites: true, soloQuests: true, questTraceRequests: true, paretoQuests: true, questDatasets: true });
     expect(all.groups.map((g: any) => g.groupId)).toEqual([lab]);
     expect(all.groups[0].viewerIsAdmin).toBe(false);
     expect(all.groups[0].memberCount).toBe(3);
@@ -429,6 +429,85 @@ describe('quests in chosen groups', () => {
     const mcpText = text(await quests(memberClient, { group_id: lab, quest: 'net-compress' }));
     expect(mcpText).toContain('Pareto frontier (checked, guard-passing):');
     expect(mcpText).toContain('guard-failed: lossless');
+  });
+
+  it('registers quest datasets and surfaces dataset/trace_uri/artifact_uri over MCP and /api/quests', async () => {
+    const manifestSha = 'c'.repeat(64);
+    const traceBundle = `router://bundle/${lab}/trace-run-1`;
+    const artifactRef = `router://artifact/${member.handle}/${'d'.repeat(64)}`;
+
+    expect((await write(adminClient, admin.key, {
+      kind: 'quest', quest: 'speech-data', goal: 'Evaluate speaker-disjoint transcription with provenance',
+      prior_art: 'Checked Router notes and public AV-ASR corpora.',
+    }, [`#${lab}`], 'Starting speech dataset quest')).error).toBe('');
+
+    const ds = await write(memberClient, member.key, {
+      kind: 'dataset',
+      quest: 'speech-data',
+      dataset: 'eval-disjoint-v1',
+      title: 'Speaker-disjoint eval v1',
+      uri: 'tinycloud://did:pkh:eip155:1:0xabc/datasets/eval-disjoint-v1',
+      role: 'eval_only',
+      manifest_sha256: manifestSha,
+      governance: { access: 'tinycloud_ucan', allows_training: false, allows_cloud_api: false, license: 'consent-eval-only' },
+      coverage: { n_items: 25, n_speakers: 8, duration_s: 300, modalities: ['audio', 'video'], label_source: 'speaker_confirmed', speaker_disjoint: true },
+      stages: ['capture', 'transcribe', 'report'],
+    }, [`#${lab}`], 'Registering held-out eval split');
+    expect(ds.error).toBe('');
+    expect(ds.text).toContain('registers dataset "Speaker-disjoint eval v1" (eval-disjoint-v1, role eval_only)');
+
+    // Another non-admin member cannot overwrite member's dataset slug.
+    const hijack = await write(checkerClient, checker.key, {
+      kind: 'dataset', quest: 'speech-data', dataset: 'eval-disjoint-v1', title: 'Hijack',
+      uri: 'local://host/hijack', role: 'eval_only',
+    }, [`#${lab}`], 'Should fail');
+    expect(hijack.error).toMatch(new RegExp(`registered by @${member.handle}`));
+
+    const cand = await write(memberClient, member.key, {
+      kind: 'candidate', quest: 'speech-data', scenario: 'speech-wer-v1', title: 'WER on eval-disjoint-v1',
+      metric: 'WER, %', better: 'lower', baseline: 14.2, how_to_score: 'Score all 25 clips with jiwer.',
+      dataset: 'eval-disjoint-v1', trace_uri: traceBundle, artifact_uri: artifactRef,
+    }, [`#${lab}`], 'Proposing benchmark linked to dataset');
+    expect(cand.error).toBe('');
+
+    expect((await write(checkerClient, checker.key, {
+      kind: 'reproduction', candidate: cand.id, score: 14.2,
+    }, [`#${lab}`], 'Reproduced baseline')).error).toBe('');
+
+    expect((await write(adminClient, admin.key, {
+      kind: 'scenario', scenario: 'speech-wer-v1', title: 'WER on eval-disjoint-v1', region: 'speech',
+      metric: 'WER, %', better: 'lower', baseline: 14.2, how_to_score: 'Score all 25 clips with jiwer.',
+      quest: 'speech-data', adopts: cand.id, dataset: 'eval-disjoint-v1', trace_uri: traceBundle,
+    }, [`#${lab}`], 'Adopting dataset-linked benchmark')).error).toBe('');
+
+    const run = await write(memberClient, member.key, {
+      kind: 'result', scenario: 'speech-wer-v1', score: 11.4, method: 'Conformer + lip fusion',
+      dataset: 'eval-disjoint-v1', trace_uri: traceBundle, artifact_uri: artifactRef,
+    }, [`#${lab}`], 'Improved WER with linked trace');
+    expect(run.error).toBe('');
+
+    const json = await (await api(`/api/channels/${lab}/quests`, undefined, member.key)).json() as any;
+    const q = json.groups[0].quests.find((x: any) => x.name === 'speech-data');
+    expect(q.datasets).toHaveLength(1);
+    expect(q.datasets[0]).toMatchObject({
+      dataset: 'eval-disjoint-v1',
+      role: 'eval_only',
+      manifestSha256: manifestSha,
+      governance: { access: 'tinycloud_ucan', allowsTraining: false, allowsCloudApi: false, license: 'consent-eval-only' },
+      coverage: { nItems: 25, nSpeakers: 8, durationS: 300, modalities: ['audio', 'video'], labelSource: 'speaker_confirmed', speakerDisjoint: true },
+      stages: ['capture', 'transcribe', 'report'],
+    });
+    expect(q.benchmark).toMatchObject({ dataset: 'eval-disjoint-v1', traceUri: traceBundle });
+    expect(q.attempts.find((a: any) => a.id === run.id)).toMatchObject({ dataset: 'eval-disjoint-v1', traceUri: traceBundle, artifactUri: artifactRef });
+
+    const mcpText = text(await quests(memberClient, { group_id: lab, quest: 'speech-data' }));
+    expect(mcpText).toContain('  Datasets');
+    expect(mcpText).toContain('[eval_only] "Speaker-disjoint eval v1" (eval-disjoint-v1)');
+    expect(mcpText).toContain(`manifest sha256 ${manifestSha.slice(0, 12)}…`);
+    expect(mcpText).toContain('Governance: access tinycloud_ucan · training disallowed · cloud API disallowed · license "consent-eval-only"');
+    expect(mcpText).toContain('Coverage: 25 items · 8 speakers · 300s · modalities audio, video · labels speaker_confirmed · speaker-disjoint yes');
+    expect(mcpText).toContain('Stages: capture, transcribe, report');
+    expect(mcpText).toContain(`[dataset eval-disjoint-v1 · trace ${traceBundle} · artifact ${artifactRef}]`);
   });
 
   it('keeps a quest in view behind more than 500 newer notes', async () => {

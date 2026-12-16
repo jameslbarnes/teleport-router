@@ -23,10 +23,11 @@ import { oneLine } from './skill-notes.js';
 import { sourcesOf, type NoteSource } from './note-sources.js';
 import { computeNoteChecks, formatPeerCheckSummary, type PeerCheckSummary } from './note-checks.js';
 import {
-  atLeastAsGood, benchmarkOf, clearsNoiseOver, computeBoard, formatScore, formatScoreVector, guardMetrics,
+  atLeastAsGood, benchmarkOf, clearsNoiseOver, computeBoard, datasetSlugs, formatScore, formatScoreVector, guardMetrics,
   isQuestKind, metricScoresProblem, objectiveMetrics, primaryObjective, DEFAULT_TOLERANCE,
-  type BenchmarkNote, type Better, type Board, type CandidateFields, type MetricSpec, type PointsEvent,
-  type QuestFields, type QuestMarkKind, type QuestStatus, type ScenarioFields,
+  type BenchmarkNote, type Better, type Board, type CandidateFields, type DatasetCoverage, type DatasetGovernance,
+  type DatasetRole, type MetricSpec, type PointsEvent, type QuestFields, type QuestMarkKind, type QuestStatus,
+  type ScenarioFields,
 } from './benchmarks.js';
 
 export const QUEST_POINTS = {
@@ -82,6 +83,35 @@ export interface QuestFrontierPoint {
   scores: Record<string, number>;
   replicated: boolean;
   method: string;
+  dataset?: string | string[];
+  traceUri?: string;
+  artifactUri?: string;
+}
+
+export interface QuestDataset {
+  /** Stable dataset slug (unique per quest). */
+  dataset: string;
+  /** Latest note ID that registered or updated this dataset. */
+  id: string;
+  /** Handle of the latest author who registered or updated this dataset. */
+  handle: string;
+  /** Original registrar handle. */
+  registeredBy: string;
+  /** Timestamp of initial registration. */
+  registeredAt: number;
+  /** Timestamp of latest update. */
+  at: number;
+  title: string;
+  uri: string;
+  role: DatasetRole;
+  manifestSha256?: string;
+  governance?: DatasetGovernance;
+  coverage?: DatasetCoverage;
+  stages?: string[];
+  /** The first line of the note, as its author wrote it. */
+  text: string;
+  sources?: NoteSource[];
+  peerChecks?: PeerCheckSummary;
 }
 
 export interface QuestBenchmark {
@@ -93,6 +123,9 @@ export interface QuestBenchmark {
   minGain?: number;
   testSetSha256?: string;
   howToScore?: string;
+  dataset?: string | string[];
+  traceUri?: string;
+  artifactUri?: string;
   /** True while the adopted candidate has not yet been reproduced by a second member. */
   selfChecked?: boolean;
   /** Multi-metric specification when adopted from a multi-metric candidate. */
@@ -136,6 +169,9 @@ export interface QuestAttempt {
   failedGuards?: string[];
   onFrontier?: boolean;
   movedFrontier?: boolean;
+  dataset?: string | string[];
+  traceUri?: string;
+  artifactUri?: string;
   sources?: NoteSource[];
   peerChecks?: PeerCheckSummary;
 }
@@ -146,6 +182,8 @@ export interface QuestMark {
   at: number;
   mark: QuestMarkKind;
   text: string;
+  traceUri?: string;
+  artifactUri?: string;
   sources?: NoteSource[];
   peerChecks?: PeerCheckSummary;
 }
@@ -196,6 +234,8 @@ export interface QuestView {
   versions: QuestVersion[];
   /** Newest first. */
   candidates: QuestCandidate[];
+  /** Datasets registered for this quest, newest first. */
+  datasets: QuestDataset[];
   guards: QuestGuard[];
   /** Newest first. */
   attempts: QuestAttempt[];
@@ -254,6 +294,12 @@ function missingJudgmentAgreement(candidate: CandidateFields): string | undefine
   return missing?.name;
 }
 
+function datasetsMatch(a: string | string[] | undefined, b: string | string[] | undefined): boolean {
+  const la = [...datasetSlugs(a)].sort();
+  const lb = [...datasetSlugs(b)].sort();
+  return la.length === lb.length && la.every((v, i) => v === lb[i]);
+}
+
 /**
  * The fields of an adopting scenario that differ from the candidate's: the board must score exactly
  * what was reproduced. The title and region may differ.
@@ -265,6 +311,7 @@ export function adoptionMismatch(scenario: ScenarioFields, candidate: CandidateF
   if (scenario.baseline === undefined || Math.abs(scenario.baseline - candidate.baseline) > EPS) differs.push('baseline');
   if ((scenario.howToScore ?? '') !== candidate.howToScore) differs.push('how_to_score');
   if ((scenario.testSetSha256 ?? '') !== (candidate.testSetSha256 ?? '')) differs.push('test_set_sha256');
+  if (!datasetsMatch(scenario.dataset, candidate.dataset)) differs.push('dataset');
   if (!metricsMatch(scenario.metrics, candidate.metrics)) differs.push('metrics');
   return differs;
 }
@@ -321,6 +368,37 @@ export function computeQuests(entries: JournalEntry[], admins: Iterable<string>,
       id: entry.id, handle: entry.handle!, at: entry.timestamp, fields: note, text: oneLine(entry.content, 200),
       reproductions: [], status: 'waiting', quest: note.quest, ...attachMeta(entry.id),
     });
+  }
+
+  // Datasets registered per quest: any member may register a new slug; only its registrar or an admin may update it.
+  const datasetsByQuest = new Map<string, Map<string, QuestDataset>>();
+  const datasetActivity = new Map<string, Array<{ handle: string; at: number }>>();
+  for (const { entry, note } of notes) {
+    if (note.kind !== 'dataset' || !defs.has(note.quest)) continue;
+    let qMap = datasetsByQuest.get(note.quest);
+    if (!qMap) { qMap = new Map(); datasetsByQuest.set(note.quest, qMap); }
+    const prev = qMap.get(note.dataset);
+    if (prev && entry.handle!.toLowerCase() !== prev.registeredBy.toLowerCase() && !isAdmin(entry)) continue;
+    qMap.set(note.dataset, {
+      dataset: note.dataset,
+      id: entry.id,
+      handle: entry.handle!,
+      registeredBy: prev?.registeredBy ?? entry.handle!,
+      registeredAt: prev?.registeredAt ?? entry.timestamp,
+      at: entry.timestamp,
+      title: note.title,
+      uri: note.uri,
+      role: note.role,
+      ...(note.manifestSha256 ? { manifestSha256: note.manifestSha256 } : {}),
+      ...(note.governance ? { governance: note.governance } : {}),
+      ...(note.coverage ? { coverage: note.coverage } : {}),
+      ...(note.stages?.length ? { stages: note.stages } : {}),
+      text: oneLine(entry.content, 200),
+      ...attachMeta(entry.id),
+    });
+    const act = datasetActivity.get(note.quest) ?? [];
+    act.push({ handle: entry.handle!, at: entry.timestamp });
+    datasetActivity.set(note.quest, act);
   }
 
   // Every measurement of a candidate by someone other than its proposer, oldest first. Adoption is
@@ -389,12 +467,18 @@ export function computeQuests(entries: JournalEntry[], admins: Iterable<string>,
       const topWaiting = eligibleWaiting[0];
       const selfBeatsChecked = topWaiting && (!scenario.best
         || (s.better === 'lower' ? topWaiting.score < scenario.best.score - EPS : topWaiting.score > scenario.best.score + EPS));
-      const toFrontierPoint = (r: { id: string; handle: string; score: number; scores?: Record<string, number>; replicated: boolean; method: string }): QuestFrontierPoint => ({
+      const toFrontierPoint = (r: { id: string; handle: string; score: number; scores?: Record<string, number>; replicated: boolean; method: string; dataset?: string | string[]; traceUri?: string; artifactUri?: string }): QuestFrontierPoint => ({
         noteId: r.id, handle: r.handle, score: r.score, scores: r.scores!, replicated: r.replicated, method: r.method,
+        ...(r.dataset ? { dataset: r.dataset } : {}),
+        ...(r.traceUri ? { traceUri: r.traceUri } : {}),
+        ...(r.artifactUri ? { artifactUri: r.artifactUri } : {}),
       });
       benchmark = {
         scenario: s.name, title: s.title, metric: s.metric, better: s.better, baseline: s.baseline, minGain: s.minGain,
         testSetSha256: s.testSetSha256, howToScore: s.howToScore,
+        ...(s.dataset ? { dataset: s.dataset } : {}),
+        ...(s.traceUri ? { traceUri: s.traceUri } : {}),
+        ...(s.artifactUri ? { artifactUri: s.artifactUri } : {}),
         ...(versions[0]?.selfChecked ? { selfChecked: true } : {}),
         ...(s.metrics ? { metrics: s.metrics } : {}),
         best: scenario.best ? { score: scenario.best.score, handle: scenario.best.handle, replicated: scenario.best.replicated, noteId: scenario.best.id } : undefined,
@@ -424,9 +508,13 @@ export function computeQuests(entries: JournalEntry[], admins: Iterable<string>,
 
     const adopted = new Set(versions.map(v => v.scenario));
     const questCandidates = [...candidates.values()].filter(c => c.quest === name).map(({ quest: _quest, ...c }) => c);
+    const questDatasets = [...(datasetsByQuest.get(name)?.values() ?? [])].sort((a, b) => b.at - a.at || a.dataset.localeCompare(b.dataset));
     const attempts: QuestAttempt[] = [];
     const marks: QuestMark[] = [];
-    const related: Array<{ handle: string; at: number }> = def.versions.map(e => ({ handle: e.handle!, at: e.timestamp }));
+    const related: Array<{ handle: string; at: number }> = [
+      ...def.versions.map(e => ({ handle: e.handle!, at: e.timestamp })),
+      ...(datasetActivity.get(name) ?? []),
+    ];
 
     for (const result of board.results.values()) {
       if (!adopted.has(result.scenario) || result.replaced) continue;
@@ -440,6 +528,9 @@ export function computeQuests(entries: JournalEntry[], admins: Iterable<string>,
         ...(result.failedGuards?.length ? { failedGuards: result.failedGuards } : {}),
         ...(result.onFrontier ? { onFrontier: true } : {}),
         ...(result.movedFrontier ? { movedFrontier: true } : {}),
+        ...(result.dataset ? { dataset: result.dataset } : {}),
+        ...(result.traceUri ? { traceUri: result.traceUri } : {}),
+        ...(result.artifactUri ? { artifactUri: result.artifactUri } : {}),
         ...attachMeta(result.id),
       });
       related.push({ handle: result.handle, at: result.timestamp }, ...result.checks.map(c => ({ handle: c.handle, at: c.at })));
@@ -447,10 +538,14 @@ export function computeQuests(entries: JournalEntry[], admins: Iterable<string>,
     for (const { entry, note } of notes) {
       if (note.kind !== 'mark' || note.quest !== name) continue;
       const meta = attachMeta(entry.id);
-      const mark: QuestMark = { id: entry.id, handle: entry.handle!, at: entry.timestamp, mark: note.mark, text: oneLine(entry.content, 200), ...meta };
+      const links = {
+        ...(note.traceUri ? { traceUri: note.traceUri } : {}),
+        ...(note.artifactUri ? { artifactUri: note.artifactUri } : {}),
+      };
+      const mark: QuestMark = { id: entry.id, handle: entry.handle!, at: entry.timestamp, mark: note.mark, text: oneLine(entry.content, 200), ...links, ...meta };
       marks.push(mark);
       related.push({ handle: mark.handle, at: mark.at });
-      if (note.mark === 'failed-attempt') attempts.push({ id: mark.id, handle: mark.handle, at: mark.at, kind: 'failed-attempt', text: mark.text, ...meta });
+      if (note.mark === 'failed-attempt') attempts.push({ id: mark.id, handle: mark.handle, at: mark.at, kind: 'failed-attempt', text: mark.text, ...links, ...meta });
     }
     for (const candidate of questCandidates) {
       related.push({ handle: candidate.handle, at: candidate.at }, ...candidate.reproductions.map(r => ({ handle: r.handle, at: r.at })));
@@ -542,7 +637,7 @@ export function computeQuests(entries: JournalEntry[], admins: Iterable<string>,
       ...(fields.priorArt ? { priorArt: fields.priorArt } : {}),
       ...(defSources.length ? { sources: defSources } : {}),
       ...(benchmark ? { benchmark } : {}),
-      versions, candidates: questCandidates, guards, attempts, marks,
+      versions, candidates: questCandidates, datasets: questDatasets, guards, attempts, marks,
       people: [...people.values()].sort((a, b) => b.points - a.points || b.lastAt - a.lastAt || a.handle.localeCompare(b.handle)),
       events,
     });
@@ -613,13 +708,21 @@ export function questWriteProblem(
 
   const quest = quests.find(q => q.name === note.quest);
   if (!quest) {
-    if (note.kind === 'mark' && (note.mark === 'prior-art' || note.mark === 'finding')
+    if (((note.kind === 'mark' && (note.mark === 'prior-art' || note.mark === 'finding')) || note.kind === 'dataset')
       && hasOwnPendingQuest(note.quest, author, ownPending, admins)) {
       return undefined;
     }
     return `No quest "${note.quest}" in this group yet. An admin starts one first; router_quests lists them.`;
   }
   if (note.kind === 'mark') return undefined;
+  if (note.kind === 'dataset') {
+    if (quest.status !== 'open') return `The quest "${quest.name}" is ${quest.status}. An admin can reopen it.`;
+    const existing = quest.datasets.find(d => d.dataset === note.dataset);
+    if (existing && existing.registeredBy.toLowerCase() !== author.toLowerCase() && !isAdmin) {
+      return `Dataset "${note.dataset}" on quest "${quest.name}" was registered by @${existing.registeredBy}. Only @${existing.registeredBy} or a group admin can update it; use a new dataset slug for a distinct version.`;
+    }
+    return undefined;
+  }
   if (note.kind === 'candidate') return quest.status === 'open' ? undefined : `The quest "${quest.name}" is ${quest.status}. An admin can reopen it.`;
 
   // A scenario that adopts a candidate.
@@ -681,6 +784,12 @@ export function previewQuestNote(
     const waitingQuest = !quests.some(q => q.name === note.quest) && hasOwnPendingQuest(note.quest, author, ownPending, admins);
     return `Quest "${note.quest}": a ${note.mark.replace('-', ' ')}, shown on the quest once ${waitingQuest ? 'both publish' : 'it publishes'}.`;
   }
+  if (note.kind === 'dataset') {
+    const quest = quests.find(q => q.name === note.quest);
+    const waitingQuest = !quest && hasOwnPendingQuest(note.quest, author, ownPending, admins);
+    const existing = quest?.datasets.find(d => d.dataset === note.dataset);
+    return `Quest "${note.quest}": ${existing ? 'updates' : 'registers'} dataset "${note.title}" (${note.dataset}, role ${note.role}), shown on the quest once ${waitingQuest ? 'both publish' : 'it publishes'}.`;
+  }
   if (note.kind === 'scenario' && note.quest) {
     const quest = quests.find(q => q.name === note.quest);
     const candidate = quest?.candidates.find(c => c.id === note.adopts);
@@ -734,7 +843,36 @@ function benchmarkLine(quest: QuestView): string {
     else if (b.selfFrontier?.length) facts.push(`self-checked frontier ${b.selfFrontier.length} point${b.selfFrontier.length === 1 ? '' : 's'} (unverified)`);
   }
   if (b.waiting) facts.push(`${b.waiting} waiting for a check`);
+  if (b.dataset) facts.push(`dataset ${datasetSlugs(b.dataset).join(', ')}`);
   return `Benchmark${quest.versions.length > 1 ? ` (version ${quest.versions.length})` : ''}: "${b.title}" (${b.scenario}): ${facts.join(' · ')}`;
+}
+
+function formatLinkTags(links: { dataset?: string | string[]; traceUri?: string; artifactUri?: string }): string[] {
+  const parts: string[] = [];
+  const ds = datasetSlugs(links.dataset);
+  if (ds.length) parts.push(`dataset ${ds.join(', ')}`);
+  if (links.traceUri) parts.push(`trace ${links.traceUri}`);
+  if (links.artifactUri) parts.push(`artifact ${links.artifactUri}`);
+  return parts;
+}
+
+function formatDatasetGovernance(g: DatasetGovernance): string {
+  const parts = [`access ${g.access}`];
+  if (g.allowsTraining !== undefined) parts.push(`training ${g.allowsTraining ? 'allowed' : 'disallowed'}`);
+  if (g.allowsCloudApi !== undefined) parts.push(`cloud API ${g.allowsCloudApi ? 'allowed' : 'disallowed'}`);
+  if (g.license) parts.push(`license "${g.license}"`);
+  return parts.join(' · ');
+}
+
+function formatDatasetCoverage(c: DatasetCoverage): string {
+  const parts: string[] = [];
+  if (c.nItems !== undefined) parts.push(`${c.nItems} ${c.nItems === 1 ? 'item' : 'items'}`);
+  if (c.nSpeakers !== undefined) parts.push(`${c.nSpeakers} ${c.nSpeakers === 1 ? 'speaker' : 'speakers'}`);
+  if (c.durationS !== undefined) parts.push(`${formatScore(c.durationS)}s`);
+  if (c.modalities?.length) parts.push(`modalities ${c.modalities.join(', ')}`);
+  if (c.labelSource) parts.push(`labels ${c.labelSource}`);
+  if (c.speakerDisjoint !== undefined) parts.push(`speaker-disjoint ${c.speakerDisjoint ? 'yes' : 'no'}`);
+  return parts.join(' · ');
 }
 
 function guardLine(quest: QuestView): string | undefined {
@@ -755,7 +893,8 @@ export function questHowTo(group: string, quest?: QuestView): string {
   const current = quest?.benchmark ? `"${quest.benchmark.scenario}"` : '"<its benchmark>"';
   return [
     `To take part, write with router_write_entry to #${group} alone, with \`benchmark\`:`,
-    `- kind "mark", quest ${q}, mark finding, failed-attempt, direction, question or prior-art: the note's text says what you found, tried or read.`,
+    `- kind "mark", quest ${q}, mark finding, failed-attempt, direction, question or prior-art: the note's text says what you found, tried or read (optional trace_uri and artifact_uri).`,
+    `- kind "dataset", quest ${q}, dataset "<slug>", title, uri (https://, tinycloud://, router://artifact/, router://bundle/, or local://), role ("eval_only", "train_dev", or "prospective"): register a dataset for the quest; add optional manifest_sha256, governance, coverage and stages. Cite datasets via \`dataset\` on candidates, scenarios and results, and link derived trace bundles or artifacts via \`trace_uri\` and \`artifact_uri\`.`,
     `- kind "candidate", quest ${q}: a proposed benchmark with scenario, title, metric, better, baseline (your starting score) and how_to_score; add why, cost, noise, tolerance and could_mislead. For multi-metric Pareto climbing or per-attempt countermetrics, add \`metrics\` (array of { name, label, better, role: "objective"|"guard", baseline, bar?, aim?, min_gain?, tolerance? }). When a score stands in for a person's judgment, set stands_in_for_judgment and give its measured agreement with members' own calls on cases it has not seen.`,
     '- kind "reproduction", candidate "<note id>", score (and `scores` for multi-metric candidates): your own measurement of someone else\'s candidate.',
     `- kind "result", scenario ${current}, score (and \`scores\` with all declared objectives and guards on multi-metric scenarios), method: an attempt on the quest's benchmark. It counts once another member posts a "review" (re-scores your saved outputs) or a "replication" (re-runs your method).`,
@@ -789,8 +928,12 @@ export function renderQuests(quests: QuestView[], opts: { group: string; quest?:
     const people = peopleLine(quest);
     if (people) lines.push(`  ${people}`);
     if (!opts.quest) {
+      if (quest.datasets.length) {
+        lines.push(`  Datasets: ${quest.datasets.slice(0, maxRows).map(d => `${d.dataset} (${d.role})`).join(', ')}${quest.datasets.length > maxRows ? `, and ${quest.datasets.length - maxRows} more` : ''}`);
+      }
       const latest = [
         ...quest.marks.map(m => ({ at: m.at, text: `@${m.handle} ${m.mark.replace('-', ' ')}: "${m.text}"` })),
+        ...quest.datasets.map(d => ({ at: d.at, text: `@${d.handle} registered dataset "${d.title}" (${d.dataset}, ${d.role})` })),
         ...quest.attempts.filter(a => a.kind === 'result').map(a => ({ at: a.at, text: `@${a.handle} result ${formatScore(a.score!)} (${a.status}): "${a.text}"` })),
         ...quest.candidates.map(c => ({ at: c.at, text: `@${c.handle} proposed candidate "${c.fields.title}" (baseline ${formatScore(c.fields.baseline)})` })),
         ...quest.candidates.flatMap(c => c.reproductions.map(r => ({
@@ -818,20 +961,46 @@ export function renderQuests(quests: QuestView[], opts: { group: string; quest?:
       if (quest.benchmark.frontier?.length) {
         lines.push('  Pareto frontier (checked, guard-passing):');
         for (const p of quest.benchmark.frontier.slice(0, maxRows)) {
-          lines.push(`    ${formatScoreVector(mList, p.scores)}  @${p.handle}${p.replicated ? ' · replicated' : ''}  "${p.method}"  (note ${p.noteId})`);
+          const lp = formatLinkTags(p);
+          const linkSuffix = lp.length ? `  [${lp.join(' · ')}]` : '';
+          lines.push(`    ${formatScoreVector(mList, p.scores)}  @${p.handle}${p.replicated ? ' · replicated' : ''}  "${p.method}"${linkSuffix}  (note ${p.noteId})`);
         }
       }
       if (quest.benchmark.selfFrontier?.length) {
         lines.push('  Self-checked frontier (unverified, 0 pts):');
         for (const p of quest.benchmark.selfFrontier.slice(0, maxRows)) {
-          lines.push(`    ${formatScoreVector(mList, p.scores)}  @${p.handle}  "${p.method}"  (note ${p.noteId})`);
+          const lp = formatLinkTags(p);
+          const linkSuffix = lp.length ? `  [${lp.join(' · ')}]` : '';
+          lines.push(`    ${formatScoreVector(mList, p.scores)}  @${p.handle}  "${p.method}"${linkSuffix}  (note ${p.noteId})`);
         }
       }
     }
     if (quest.benchmark?.howToScore) lines.push(`  How to score: ${quest.benchmark.howToScore}`);
+    if (quest.benchmark?.traceUri || quest.benchmark?.artifactUri) {
+      const bLinks = formatLinkTags({ traceUri: quest.benchmark.traceUri, artifactUri: quest.benchmark.artifactUri });
+      lines.push(`  Benchmark links: ${bLinks.join(' · ')}`);
+    }
     if (quest.versions.length > 1) {
       lines.push('  Earlier versions of the benchmark, each with its own board:');
       for (const v of quest.versions.slice(1)) lines.push(`    ${v.scenario}, adopted ${day(v.at)} by @${v.adoptedBy}`);
+    }
+
+    if (quest.datasets.length) {
+      lines.push('', '  Datasets');
+      for (const d of quest.datasets.slice(0, maxRows)) {
+        const meta: string[] = [];
+        if (d.sources?.length) meta.push(`${d.sources.length} ${d.sources.length === 1 ? 'source' : 'sources'}`);
+        if (d.peerChecks) meta.push(formatPeerCheckSummary(d.peerChecks));
+        const metaSuffix = meta.length ? `  [${meta.join(' · ')}]` : '';
+        lines.push(`    [${d.role}] "${d.title}" (${d.dataset}) by @${d.handle}, ${day(d.at)}${metaSuffix}  (note ${d.id})`);
+        lines.push(`      URI: ${d.uri}${d.manifestSha256 ? ` · manifest sha256 ${d.manifestSha256.slice(0, 12)}…` : ''}`);
+        if (d.governance) lines.push(`      Governance: ${formatDatasetGovernance(d.governance)}`);
+        if (d.coverage) {
+          const cov = formatDatasetCoverage(d.coverage);
+          if (cov) lines.push(`      Coverage: ${cov}`);
+        }
+        if (d.stages?.length) lines.push(`      Stages: ${d.stages.join(', ')}`);
+      }
     }
 
     lines.push('', '  Candidate benchmarks');
@@ -848,16 +1017,23 @@ export function renderQuests(quests: QuestView[], opts: { group: string; quest?:
         lines.push(`      Metrics: objectives [${objs.join(', ')}]${gs.length ? `; guards [${gs.join(', ')}]` : ''}`);
       }
       lines.push(`      How to score: ${f.howToScore}`);
-      const extras = [f.why ? `why: ${f.why}` : '', f.cost ? `cost: ${f.cost}` : '', f.noise !== undefined ? `noise ${formatScore(f.noise)}` : '',
+      const extras = [
+        f.dataset ? `dataset: ${datasetSlugs(f.dataset).join(', ')}` : '',
+        f.traceUri ? `trace: ${f.traceUri}` : '',
+        f.artifactUri ? `artifact: ${f.artifactUri}` : '',
+        f.why ? `why: ${f.why}` : '', f.cost ? `cost: ${f.cost}` : '', f.noise !== undefined ? `noise ${formatScore(f.noise)}` : '',
         f.couldMislead ? `could mislead: ${f.couldMislead}` : '',
-        f.standsInForJudgment ? `stands in for a person's judgment; agreement: ${f.agreement ?? 'not stated yet'}` : ''].filter(Boolean);
+        f.standsInForJudgment ? `stands in for a person's judgment; agreement: ${f.agreement ?? 'not stated yet'}` : '',
+      ].filter(Boolean);
       if (extras.length) lines.push(`      ${extras.join(' · ')}`);
     }
 
     lines.push('', '  Attempts, newest first');
     if (quest.attempts.length === 0) lines.push('    None yet.');
     for (const a of quest.attempts.slice(0, maxRows)) {
-      const checkTag = a.peerChecks ? `  [${formatPeerCheckSummary(a.peerChecks)}]` : '';
+      const linkParts = formatLinkTags(a);
+      const metaParts = [...linkParts, ...(a.peerChecks ? [formatPeerCheckSummary(a.peerChecks)] : [])];
+      const metaTag = metaParts.length ? `  [${metaParts.join(' · ')}]` : '';
       if (a.kind === 'result') {
         const scoreText = a.scores && quest.benchmark?.metrics && a.scenario === quest.benchmark.scenario
           ? formatScoreVector(quest.benchmark.metrics, a.scores)
@@ -868,9 +1044,9 @@ export function renderQuests(quests: QuestView[], opts: { group: string; quest?:
           a.onFrontier ? 'frontier' : '',
           a.movedFrontier ? 'moved frontier' : a.movedBest ? 'moved the best' : '',
         ].filter(Boolean).join(', ');
-        lines.push(`    ${day(a.at)}  @${a.handle}  ${scoreText} on ${a.scenario} (${flags})  "${a.text}"${checkTag}  (note ${a.id})`);
+        lines.push(`    ${day(a.at)}  @${a.handle}  ${scoreText} on ${a.scenario} (${flags})  "${a.text}"${metaTag}  (note ${a.id})`);
       } else {
-        lines.push(`    ${day(a.at)}  @${a.handle}  failed attempt: "${a.text}"${checkTag}  (note ${a.id})`);
+        lines.push(`    ${day(a.at)}  @${a.handle}  failed attempt: "${a.text}"${metaTag}  (note ${a.id})`);
       }
     }
 
@@ -878,7 +1054,7 @@ export function renderQuests(quests: QuestView[], opts: { group: string; quest?:
     lines.push('', '  Findings, directions, questions and prior art, newest first');
     if (others.length === 0) lines.push('    None yet.');
     for (const m of others.slice(0, maxRows)) {
-      const meta: string[] = [];
+      const meta: string[] = [...formatLinkTags(m)];
       if (m.sources?.length) meta.push(`${m.sources.length} ${m.sources.length === 1 ? 'source' : 'sources'}`);
       if (m.peerChecks) meta.push(formatPeerCheckSummary(m.peerChecks));
       const metaSuffix = meta.length ? `  [${meta.join(' · ')}]` : '';
