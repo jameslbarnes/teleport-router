@@ -1,5 +1,13 @@
 > These notes are a dated history. Older entries describe behaviour and tool names that have since changed. For example, `write_to_shared_notebook` is now `router_write_entry`, and private groups now exist. The current description is at [/docs](/docs).
 
+# Multi-Metric Quests, Per-Attempt Guards and Pareto Frontiers (December 2026)
+
+Quest benchmarks can now track multiple objectives and hard per-attempt guard bars on every run, computing checked and self-checked Pareto frontiers instead of a single scalar leaderboard.
+
+- **Multi-metric benchmarks and per-attempt guards.** A candidate or scenario can declare `metrics` (1 to 6 named axes: 1 to 4 `objective` axes and up to 4 per-attempt `guard` bars, with per-axis `bar`, `aim`, `min_gain`, `tolerance`, and judgment `agreement` requirements). Every result, review, replication and candidate reproduction on a multi-metric benchmark must report all declared objectives and guards from the same run in `benchmark.scores`—an unmeasured metric is rejected, not a pass.
+- **Pareto frontiers, guard enforcement and points.** Attempts that miss any per-attempt guard bar are recorded as guard-failed and cannot enter the Pareto frontier, update solo progress, or earn frontier points. Checked, guard-passing non-dominated results that clear noise floors form the Pareto frontier (with a separate unverified self-checked frontier for solo climbing), and `aimReached` requires a single checked frontier point that meets every declared objective aim. Setting a new per-axis best earns points per unit gained, and adding a genuinely new non-dominated interior trade-off point earns 50 points (up to 3 interior bonuses per member per scenario; doubled when replicated).
+- **Desktop app and API support.** `GET /api/quests` and `/api/channels/:id/quests` expose `capabilities.paretoQuests`, frontiers, score vectors and guard results, and `router_quests` renders them in text. The Paseo Router column shows objectives, per-attempt guards, checked and self-checked frontiers, a 2D Pareto scatter plot on web for two-objective benchmarks, guard-failed and frontier badges on attempts, and per-metric inputs when logging an attempt inline. Details are under Quests (pilot) and Setting up with the Router desktop app in [/docs](/docs).
+
 # Quests: Honest Aim Checks, Sharing Notices and Solo Climbing (December 2026)
 
 Quests now require verified checks before marking an aim as reached, and the Paseo Router column adds solo hill-climbing tools and inline sharing notices for quest notes.
