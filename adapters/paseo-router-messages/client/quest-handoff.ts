@@ -1,4 +1,29 @@
-import type { QuestCandidate, QuestDataRequest, QuestMarkKind, QuestView } from "../shared/contracts";
+import type { QuestCandidate, QuestDataRequest, QuestMarkKind, QuestMetricSpec, QuestView } from "../shared/contracts";
+
+export function candidateNeedsAgreement(fields: QuestCandidate["fields"]): boolean {
+  if (fields.standsInForJudgment && !fields.agreement) return true;
+  return !!fields.metrics?.some(m => m.standsInForJudgment && !m.agreement);
+}
+
+export function serializeMetricSpecs(metrics: QuestMetricSpec[]): Array<Record<string, unknown>> {
+  return metrics.map(m => ({
+    name: m.name, label: m.label, better: m.better, role: m.role, baseline: m.baseline,
+    ...(m.bar !== undefined ? { bar: m.bar } : {}),
+    ...(m.aim !== undefined ? { aim: m.aim } : {}),
+    ...(m.minGain !== undefined ? { min_gain: m.minGain } : {}),
+    ...(m.tolerance !== undefined ? { tolerance: m.tolerance } : {}),
+    ...(m.pointsPerUnit !== undefined ? { points_per_unit: m.pointsPerUnit } : {}),
+    ...(m.standsInForJudgment ? { stands_in_for_judgment: true } : {}),
+    ...(m.agreement ? { agreement: m.agreement } : {}),
+  }));
+}
+
+export function formatScoresLine(metrics: QuestMetricSpec[] | undefined, scores: Record<string, number> | undefined, fallback?: number): string {
+  if (metrics?.length && scores) {
+    return metrics.filter(m => m.name in scores).map(m => `${m.name}=${formatScore(scores[m.name]!)}`).join(" · ");
+  }
+  return fallback !== undefined ? formatScore(fallback) : "";
+}
 
 /**
  * Prompt builders for handing quest work to a Paseo agent.
@@ -211,7 +236,7 @@ export function questNextStep(
   if (reproduced.length > 0) {
     const cand = reproduced[0]!;
     const checker = cand.reproductions.find(r => r.confirms);
-    const needsAgreement = !!cand.fields.standsInForJudgment && !cand.fields.agreement;
+    const needsAgreement = candidateNeedsAgreement(cand.fields);
     if (needsAgreement) {
       return {
         kind: "retry-candidate",
@@ -248,7 +273,7 @@ export function questNextStep(
 
   if (waiting.length > 0) {
     const mine = waiting[0]!;
-    const needsAgreement = !!mine.fields.standsInForJudgment && !mine.fields.agreement;
+    const needsAgreement = candidateNeedsAgreement(mine.fields);
     if (isSoloGroup && opts.isAdmin && opts.canSoloAdopt && !needsAgreement) {
       return {
         kind: "adopt-solo-ready",
@@ -344,7 +369,7 @@ export function benchmarkSeries(quest: QuestView): Array<{ score: number; at: nu
   const b = quest.benchmark;
   if (!b) return [];
   const results = quest.attempts
-    .filter(a => a.kind === "result" && a.scenario === b.scenario && typeof a.score === "number" && a.status !== "disputed")
+    .filter(a => a.kind === "result" && a.scenario === b.scenario && typeof a.score === "number" && a.status !== "disputed" && a.guardsPassed !== false)
     .sort((a, b2) => a.at - b2.at)
     .map(a => ({ score: a.score!, at: a.at, checked: a.status === "checked", handle: a.handle }));
   if (b.baseline !== undefined) {
@@ -378,6 +403,16 @@ function questContextBlock(groupId: string, quest: QuestView): string {
       ? ` · aim ${quest.aim}${quest.aimReached ? " (reached)" : quest.aimChecksPending ? " (score met, checks pending)" : quest.selfAimReached ? " (self-checked met)" : ""}`
       : "";
     lines.push(`Active benchmark: "${b.title}" (${b.scenario}) · ${b.metric} (${b.better} is better) · ${score}${b.baseline !== undefined ? ` · baseline ${b.baseline}` : ""}${aimTag}${b.selfChecked ? " · self-checked" : ""}`);
+    if (b.metrics?.length) {
+      const objs = b.metrics.filter(m => m.role === "objective").map(m => `${m.name} (${m.better}, base ${m.baseline}${m.aim !== undefined ? `, aim ${m.aim}` : ""})`);
+      const gs = b.metrics.filter(m => m.role === "guard").map(m => `${m.name} (${m.better === "lower" ? "≤" : "≥"} ${m.bar ?? m.baseline})`);
+      lines.push(`Objectives: ${objs.join("; ")}${gs.length ? ` | Per-attempt guards: ${gs.join("; ")}` : ""}`);
+      if (b.frontier?.length) {
+        lines.push(`Pareto frontier (${b.frontier.length} checked): ${b.frontier.slice(0, 5).map(p => `[${formatScoresLine(b.metrics, p.scores, p.score)}] by @${p.handle}`).join(" ; ")}`);
+      } else if (b.selfFrontier?.length) {
+        lines.push(`Self-checked frontier (${b.selfFrontier.length} unverified): ${b.selfFrontier.slice(0, 5).map(p => `[${formatScoresLine(b.metrics, p.scores, p.score)}] by @${p.handle}`).join(" ; ")}`);
+      }
+    }
     if (b.howToScore) lines.push(`How to score: ${b.howToScore}`);
     if (b.testSetSha256) lines.push(`Fixed test set SHA-256: ${b.testSetSha256}`);
   }
@@ -398,7 +433,14 @@ function questContextBlock(groupId: string, quest: QuestView): string {
   if (scored.length) {
     lines.push("Recent scored attempts (newest first):");
     for (const a of scored.slice(0, 8)) {
-      lines.push(`  - ${a.score} (${a.status}${a.movedBest ? ", moved best" : ""}) by @${a.handle}: ${a.text} (note ${a.id})`);
+      const val = a.scores && quest.benchmark?.metrics ? formatScoresLine(quest.benchmark.metrics, a.scores, a.score) : String(a.score);
+      const flags = [
+        a.status,
+        a.guardsPassed === false ? `guard-failed: ${a.failedGuards?.join(", ")}` : "",
+        a.onFrontier ? "frontier" : "",
+        a.movedFrontier ? "moved frontier" : a.movedBest ? "moved best" : "",
+      ].filter(Boolean).join(", ");
+      lines.push(`  - ${val} (${flags}) by @${a.handle}: ${a.text} (note ${a.id})`);
     }
   }
   if (failed.length) {
@@ -437,7 +479,7 @@ export function startQuestHandoff(groupId: string, quest: QuestView): QuestHando
 /** Guides the agent to propose a candidate benchmark for a searching quest. */
 export function proposeBenchmarkHandoff(groupId: string, quest: QuestView): QuestHandoff {
   const defaultAsk = `Propose a concrete candidate benchmark for quest "${quest.name}" in #${groupId}: define what it measures, measure a real starting score and run-to-run noise, note how it could mislead, and post it as a benchmark candidate.`;
-  const defaultAction = `Post your candidate with router_write_entry to ["#${groupId}"] with benchmark: { kind: "candidate", quest: "${quest.name}", scenario: "<slug>", title, metric, better: "lower"|"higher", baseline, how_to_score, why, cost, noise, could_mislead }. Attach frozen inputs or scorer scripts via router_put_artifact and cite them in \`sources\` when portable. If the score stands in for human judgment, set stands_in_for_judgment: true and measure its agreement with human calls on unseen cases.`;
+  const defaultAction = `Post your candidate with router_write_entry to ["#${groupId}"] with benchmark: { kind: "candidate", quest: "${quest.name}", scenario: "<slug>", title, metric, better: "lower"|"higher", baseline, how_to_score, why, cost, noise, could_mislead }. For multi-metric Pareto climbing or per-attempt countermetrics, include metrics: [{ name, label, better, role: "objective"|"guard", baseline, bar?, aim?, min_gain?, tolerance? }]. Attach frozen inputs or scorer scripts via router_put_artifact and cite them in \`sources\` when portable. If a score stands in for human judgment, set stands_in_for_judgment: true and measure its agreement with human calls on unseen cases.`;
   const passiveRef = `Reference: group "#${groupId}", quest "${quest.name}". Candidate schema uses benchmark.kind = "candidate".`;
   return {
     heading: `Propose benchmark for ${quest.name}`,
@@ -454,7 +496,8 @@ export function reproduceCandidateHandoff(groupId: string, quest: QuestView, can
   const f = candidate.fields;
   const defaultAsk = `Reproduce @${candidate.handle}'s candidate benchmark "${f.title}" (${f.scenario}, baseline ${f.baseline}) for quest "${quest.name}" and post your reproduction score to #${groupId}.`;
   const refLine = `Target candidate note ID: ${candidate.id} (scenario "${f.scenario}", baseline ${f.baseline}, tolerance ${f.tolerance ?? f.noise ?? 0.01}${f.testSetSha256 ? `, test_set_sha256 ${f.testSetSha256}` : ""}${f.cost ? `, est. cost ${f.cost}` : ""}).`;
-  const defaultAction = `${refLine}\nOnce you measure it independently, post to ["#${groupId}"] with router_write_entry and benchmark: { kind: "reproduction", candidate: "${candidate.id}", score: <your score> }.`;
+  const scoresHint = f.metrics?.length ? `, scores: { ${f.metrics.map(m => `"${m.name}": <number>`).join(", ")} }` : "";
+  const defaultAction = `${refLine}\nOnce you measure it independently, post to ["#${groupId}"] with router_write_entry and benchmark: { kind: "reproduction", candidate: "${candidate.id}", score: <your score>${scoresHint} }.`;
   const passiveRef = `${refLine} Only post a reproduction note if the instruction above asks you to.`;
   return {
     heading: `Reproduce "${f.title}"`,
@@ -475,6 +518,7 @@ export function adoptCandidateHandoff(groupId: string, quest: QuestView, candida
   const payload = {
     kind: "scenario", scenario: f.scenario, title: f.title, region: quest.name,
     metric: f.metric, better: f.better, baseline: f.baseline, how_to_score: f.howToScore,
+    ...(f.metrics?.length ? { metrics: serializeMetricSpecs(f.metrics) } : {}),
     ...(f.testSetSha256 ? { test_set_sha256: f.testSetSha256 } : {}),
     quest: quest.name, adopts: candidate.id, ...(solo ? { self_checked: true } : {}),
   };
@@ -494,7 +538,8 @@ export function adoptCandidateHandoff(groupId: string, quest: QuestView, candida
 export function logAttemptHandoff(groupId: string, quest: QuestView): QuestHandoff {
   const b = quest.benchmark!;
   const defaultAsk = `Run an experiment on "${b.title}" (${b.scenario}) for quest "${quest.name}" in #${groupId} and post the scored result (or a failed-attempt mark if it doesn't improve).`;
-  const defaultAction = `Post your scored attempt to ["#${groupId}"] with router_write_entry and benchmark: { kind: "result", scenario: "${b.scenario}", score: <number>, method: "<one line>", run: "<command/model/version>"${b.testSetSha256 ? `, test_set_sha256: "${b.testSetSha256}"` : ""} }. If the approach fails cleanly, post benchmark: { kind: "mark", quest: "${quest.name}", mark: "failed-attempt" } so nobody repeats it.`;
+  const scoresHint = b.metrics?.length ? `, scores: { ${b.metrics.map(m => `"${m.name}": <number>`).join(", ")} }` : "";
+  const defaultAction = `Post your scored attempt to ["#${groupId}"] with router_write_entry and benchmark: { kind: "result", scenario: "${b.scenario}", score: <number>${scoresHint}, method: "<one line>", run: "<command/model/version>"${b.testSetSha256 ? `, test_set_sha256: "${b.testSetSha256}"` : ""} }. If the approach fails cleanly, post benchmark: { kind: "mark", quest: "${quest.name}", mark: "failed-attempt" } so nobody repeats it.`;
   const passiveRef = `Reference: active scenario "${b.scenario}" in "#${groupId}"${b.testSetSha256 ? ` (test_set_sha256 "${b.testSetSha256}")` : ""}.`;
   return {
     heading: `Log attempt on ${b.scenario}`,

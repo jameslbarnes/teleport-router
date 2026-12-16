@@ -435,7 +435,30 @@ export const SYSTEM_SKILLS: Skill[] = [
             candidate: { type: 'string', description: 'For a reproduction: the candidate note’s ID.' },
             mark: { type: 'string', enum: ['finding', 'failed-attempt', 'direction', 'question', 'prior-art'], description: 'For a mark: what the note is.' },
             scenario: { type: 'string', description: 'For a scenario, its stable name; for a candidate, the name it would take; for a result, which scenario. Lowercase with hyphens, e.g. "held-out-sentences".' },
-            score: { type: 'number', description: 'For a result: the score. For a review, replication or reproduction: the score you got.' },
+            score: { type: 'number', description: 'For a result: the score (or primary objective score on multi-metric scenarios). For a review, replication or reproduction: the score you got.' },
+            scores: { type: 'object', additionalProperties: { type: 'number' }, description: 'For a multi-metric scenario (or candidate): map of every declared metric name to its measured number on this run (both objectives and per-attempt guards). Every declared metric must be present.' },
+            metrics: {
+              type: 'array',
+              description: 'Optional on a candidate or scenario: 1-6 named axes (objectives form a Pareto frontier; guards are hard per-attempt bars). When set, top-level metric/better/baseline match the first objective.',
+              items: {
+                type: 'object',
+                properties: {
+                  name: { type: 'string', description: 'Metric key slug (lowercase letters, digits, underscores or hyphens), e.g. "latency_p50_ms".' },
+                  label: { type: 'string', description: 'Human-readable label with units, e.g. "p50 latency (ms)".' },
+                  better: { type: 'string', enum: ['lower', 'higher'] },
+                  role: { type: 'string', enum: ['objective', 'guard'], description: '"objective" (Pareto frontier axis) or "guard" (hard per-attempt bar).' },
+                  baseline: { type: 'number', description: 'Starting baseline score on this axis.' },
+                  bar: { type: 'number', description: 'For role="guard": required threshold (defaults to baseline, "must not get worse").' },
+                  aim: { type: 'number', description: 'For role="objective": optional target score for aimReached.' },
+                  min_gain: { type: 'number', description: 'Smallest gain that counts as real progress on this axis (noise floor).' },
+                  tolerance: { type: 'number', description: 'Match tolerance for review, replication and reproduction on this axis.' },
+                  points_per_unit: { type: 'number', description: 'Optional points per unit gained when this objective sets a new axis best.' },
+                  stands_in_for_judgment: { type: 'boolean', description: 'True if this axis stands in for human judgment (requires agreement before adopting).' },
+                  agreement: { type: 'string', description: 'Measured agreement with members’ own calls on unseen cases.' },
+                },
+                required: ['name', 'label', 'better', 'baseline'],
+              },
+            },
             method: { type: 'string', description: 'For a result: one line on what was done.' },
             run: { type: 'string', description: 'For a result: one line on how to re-run it (command, model, code version).' },
             outputs_sha256: { type: 'string', description: 'For a result or review: SHA-256 of the saved outputs that were scored.' },
@@ -9243,7 +9266,7 @@ const server = createServer(async (req, res) => {
       res.writeHead(200, { 'Cache-Control': 'no-store' });
       res.end(JSON.stringify({
         viewer: viewer.handle,
-        capabilities: { questWrites: true, soloQuests: true, questTraceRequests: true },
+        capabilities: { questWrites: true, soloQuests: true, questTraceRequests: true, paretoQuests: true },
         groups: loaded.groups,
       }));
       return;

@@ -267,3 +267,158 @@ describe('the board an agent shows', () => {
     expect(renderBoard(computeBoard([], ADMINS), { group: 'speech', viewer: 'james' })).toContain('No scenarios yet');
   });
 });
+
+describe('multi-metric guards and Pareto frontiers', () => {
+  const MULTI_METRICS = [
+    { name: 'fidelity', label: 'picture fidelity, %', better: 'higher', role: 'objective', baseline: 58, aim: 75, min_gain: 2, tolerance: 0.5, points_per_unit: 10 },
+    { name: 'beauty', label: 'beautiful rate, %', better: 'higher', role: 'objective', baseline: 40, aim: 55, min_gain: 2, tolerance: 0.5, points_per_unit: 10 },
+    { name: 'latency_p50_ms', label: 'p50 latency, ms', better: 'lower', role: 'guard', baseline: 3700, bar: 3500, tolerance: 50 },
+    { name: 'slop', label: 'slop rate, %', better: 'lower', role: 'guard', baseline: 20, bar: 20, tolerance: 0.5 },
+  ];
+
+  const MULTI_SCENARIO = {
+    kind: 'scenario',
+    scenario: 'live-show-3num',
+    title: 'Live show three numbers',
+    region: 'show',
+    metrics: MULTI_METRICS,
+    how_to_score: 'Score 25+ matched moments for fidelity, human beauty/slop, and p50 latency.',
+  };
+
+  const mResult = (scores: Record<string, number>, extra: Record<string, unknown> = {}) => ({
+    kind: 'result', scenario: 'live-show-3num', scores, method: 'Prompt tuning', ...extra,
+  });
+
+  const mReview = (resId: string, scores: Record<string, number>) => ({
+    kind: 'review', result: resId, scores,
+  });
+
+  const mReplicate = (resId: string, scores: Record<string, number>) => ({
+    kind: 'replication', result: resId, scores,
+  });
+
+  it('normalizes multi-metric scenarios and rejects malformed metric specs', () => {
+    const parsed = normalizeBenchmarkNote(MULTI_SCENARIO);
+    expect(parsed).toMatchObject({
+      kind: 'scenario', name: 'live-show-3num', metric: 'picture fidelity, %', better: 'higher', baseline: 58, minGain: 2,
+    });
+    expect(parsed?.kind === 'scenario' && parsed.metrics?.length).toBe(4);
+
+    // Reject missing objective, duplicate names, bar on objective, aim on guard, or contradictory baseline.
+    expect(() => normalizeBenchmarkNote({ ...MULTI_SCENARIO, metrics: [{ name: 'lat', label: 'ms', better: 'lower', role: 'guard', baseline: 3500 }] }))
+      .toThrow(/at least one metric with role "objective"/);
+    expect(() => normalizeBenchmarkNote({ ...MULTI_SCENARIO, metrics: [MULTI_METRICS[0], MULTI_METRICS[0]] }))
+      .toThrow(/duplicate metric name/);
+    expect(() => normalizeBenchmarkNote({ ...MULTI_SCENARIO, metrics: [{ ...MULTI_METRICS[0], bar: 60 }] }))
+      .toThrow(/bar is only for role "guard"/);
+    expect(() => normalizeBenchmarkNote({ ...MULTI_SCENARIO, metrics: [MULTI_METRICS[0], { ...MULTI_METRICS[2], aim: 3000 }] }))
+      .toThrow(/aim is only for role "objective"/);
+    expect(() => normalizeBenchmarkNote({ ...MULTI_SCENARIO, baseline: 99 }))
+      .toThrow(/must match primary objective/);
+  });
+
+  it('rejects incomplete or unknown scores on multi-metric results and checks ("not measured is not a pass")', () => {
+    const s = note('james', MULTI_SCENARIO);
+    const r1 = note('bob', mResult({ fidelity: 65, beauty: 42, latency_p50_ms: 3300, slop: 18 }));
+    const entries = [s, r1];
+
+    expect(benchmarkWriteProblem(normalizeBenchmarkNote({ kind: 'result', scenario: 'live-show-3num', score: 65, method: 'No guards' })!, 'bob', entries, ADMINS))
+      .toMatch(/unmeasured metric is not a pass/);
+    expect(benchmarkWriteProblem(normalizeBenchmarkNote(mResult({ fidelity: 65, beauty: 42, latency_p50_ms: 3300 }))!, 'bob', entries, ADMINS))
+      .toMatch(/Missing required metric.*slop/);
+    expect(benchmarkWriteProblem(normalizeBenchmarkNote(mResult({ fidelity: 65, beauty: 42, latency_p50_ms: 3300, slop: 18, extra: 1 }))!, 'bob', entries, ADMINS))
+      .toMatch(/Unknown metric.*extra/);
+    expect(benchmarkWriteProblem(normalizeBenchmarkNote(mResult({ fidelity: 65, beauty: 42, latency_p50_ms: 3300, slop: 18 }, { score: 99 }))!, 'bob', entries, ADMINS))
+      .toMatch(/must match benchmark\.scores\.fidelity/);
+    expect(benchmarkWriteProblem(normalizeBenchmarkNote({ kind: 'review', result: r1.id, score: 65 })!, 'ref', entries, ADMINS))
+      .toMatch(/unmeasured metric is not a pass/);
+    expect(benchmarkWriteProblem(normalizeBenchmarkNote(mResult({ fidelity: 65, beauty: 42, latency_p50_ms: 3300, slop: 18 }))!, 'bob', entries, ADMINS))
+      .toBeUndefined();
+  });
+
+  it('blocks guard-failed runs from the Pareto frontier and points, while tracking non-dominated trade-offs and Ladder noise', () => {
+    const s = note('james', MULTI_SCENARIO);
+    // Guard-failed cheat: huge fidelity/beauty, but latency blows past 3500 ms bar.
+    const cheat = note('alice', mResult({ fidelity: 90, beauty: 80, latency_p50_ms: 4900, slop: 10 }, { method: 'Slow heavy model' }));
+    // Real point 1: beats baseline on fidelity (68) and beauty (45), passes both guards.
+    const p1 = note('bob', mResult({ fidelity: 68, beauty: 45, latency_p50_ms: 3300, slop: 18 }, { method: 'Balanced v1' }));
+    // Noise-only tweak: beats p1 on fidelity by 1.5 (<= min_gain 2).
+    const noisy = note('carl', mResult({ fidelity: 69.5, beauty: 45, latency_p50_ms: 3250, slop: 18 }, { method: 'Sub-noise nudge' }));
+    // Dominated by p1 on both objectives.
+    const dom = note('carl', mResult({ fidelity: 64, beauty: 44, latency_p50_ms: 3200, slop: 17 }, { method: 'Worse on both' }));
+    // Trade-off point 2: lower fidelity (63) than p1, but sets new beauty record (56, +11 > min_gain 2).
+    const p2 = note('dana', mResult({ fidelity: 63, beauty: 56, latency_p50_ms: 3400, slop: 19 }, { method: 'Painterly style' }));
+    // Interior Pareto trade-off 3: between p1 and p2 (fidelity 66 beats p2 by 3 > 2; beauty 51 beats p1 by 6 > 2), no new axis record -> +50 interior bonus.
+    const p3 = note('erin', mResult({ fidelity: 66, beauty: 51, latency_p50_ms: 3350, slop: 19 }, { method: 'Mid-curve blend' }));
+    // Waiting solo point (passes guards, not dominated) + waiting guard-failed point.
+    const soloWin = note('james', mResult({ fidelity: 72, beauty: 48, latency_p50_ms: 3400, slop: 18 }, { method: 'Solo idea' }));
+    const soloFail = note('james', mResult({ fidelity: 95, beauty: 90, latency_p50_ms: 5000, slop: 25 }, { method: 'Solo guard fail' }));
+
+    const board = computeBoard([
+      s, cheat, p1, noisy, dom, p2, p3, soloWin, soloFail,
+      note('ref', mReview(cheat.id, { fidelity: 90, beauty: 80, latency_p50_ms: 4900, slop: 10 })),
+      note('ref', mReview(p1.id, { fidelity: 68, beauty: 45, latency_p50_ms: 3300, slop: 18 })),
+      note('ref', mReview(noisy.id, { fidelity: 69.5, beauty: 45, latency_p50_ms: 3250, slop: 18 })),
+      note('ref', mReview(dom.id, { fidelity: 64, beauty: 44, latency_p50_ms: 3200, slop: 17 })),
+      note('ref', mReview(p2.id, { fidelity: 63, beauty: 56, latency_p50_ms: 3400, slop: 19 })),
+      note('ref', mReview(p3.id, { fidelity: 66, beauty: 51, latency_p50_ms: 3350, slop: 19 })),
+    ], ADMINS);
+
+    const sc = board.scenarios[0]!;
+    // Guard-failed attempt is checked, marked guard-failed, off frontier, and earns 0 climbing points.
+    expect(board.results.get(cheat.id)).toMatchObject({ status: 'checked', guardsPassed: false, failedGuards: ['latency_p50_ms'] });
+    expect(board.results.get(cheat.id)?.onFrontier).toBeUndefined();
+    expect(points(board, 'alice')).toBe(0);
+
+    // Checked frontier has p1, p3, p2 (sorted by primary objective fidelity desc: 68, 66, 63).
+    expect(sc.frontier?.map(r => r.id)).toEqual([p1.id, p3.id, p2.id]);
+    expect(sc.best?.id).toBe(p1.id);
+    // Noisy and dominated results are off the frontier and earn 0 points.
+    expect(board.results.get(noisy.id)?.onFrontier).toBeUndefined();
+    expect(board.results.get(dom.id)?.onFrontier).toBeUndefined();
+    expect(points(board, 'carl')).toBe(0);
+
+    // Points: bob gets firstScore(25) + (68-58)*10 + (45-40)*10 = 175.
+    expect(points(board, 'bob')).toBe(POINTS.firstScore + 100 + 50);
+    // dana gets (56-45)*10 = 110 for new beauty record.
+    expect(points(board, 'dana')).toBe(110);
+    // erin gets interior frontier bonus = 50.
+    expect(points(board, 'erin')).toBe(POINTS.frontierPoint);
+
+    // Solo selfFrontier includes soloWin and excludes soloFail (guard failed).
+    expect(sc.selfFrontier?.map(r => r.id)).toEqual([soloWin.id]);
+    expect(board.results.get(soloFail.id)?.failedGuards).toEqual(['latency_p50_ms', 'slop']);
+
+    const rendered = renderBoard(board, { group: 'show', viewer: 'james' });
+    expect(rendered).toContain('Objectives:');
+    expect(rendered).toContain('Guards (per attempt):');
+    expect(rendered).toContain('guard-failed: latency_p50_ms');
+    expect(rendered).toContain('frontier');
+  });
+
+  it('requires conjunctive verification across every metric on review and replication', () => {
+    const s = note('james', MULTI_SCENARIO);
+    const r1 = note('bob', mResult({ fidelity: 68, beauty: 45, latency_p50_ms: 3300, slop: 18 }));
+    // Reviewer agrees on fidelity/beauty/slop but measures latency 3900 (outside 50ms tol) -> disputed!
+    const badRev = note('ref', mReview(r1.id, { fidelity: 68, beauty: 45, latency_p50_ms: 3900, slop: 18 }));
+    const board1 = computeBoard([s, r1, badRev], ADMINS);
+    expect(board1.results.get(r1.id)?.status).toBe('disputed');
+
+    // Replication must match/beat every metric within tolerance (worse latency fails replication).
+    const badRep = note('dana', mReplicate(r1.id, { fidelity: 70, beauty: 46, latency_p50_ms: 3600, slop: 18 }));
+    const goodRep = note('erin', mReplicate(r1.id, { fidelity: 68.5, beauty: 45, latency_p50_ms: 3280, slop: 18 }));
+    const board2 = computeBoard([s, r1, badRep, goodRep], ADMINS);
+    expect(board2.results.get(r1.id)?.checks.find(c => c.handle === 'dana')?.confirms).toBe(false);
+    expect(board2.results.get(r1.id)?.checks.find(c => c.handle === 'erin')?.confirms).toBe(true);
+    expect(board2.results.get(r1.id)?.replicated).toBe(true);
+  });
+
+  it('previews guard failures and frontier advances accurately', () => {
+    const s = note('james', MULTI_SCENARIO);
+    const entries = [s];
+    expect(previewBenchmarkNote(normalizeBenchmarkNote(mResult({ fidelity: 90, beauty: 80, latency_p50_ms: 4200, slop: 18 }))!, 'bob', entries, ADMINS))
+      .toMatch(/misses guard bar.*latency_p50_ms/);
+    expect(previewBenchmarkNote(normalizeBenchmarkNote(mResult({ fidelity: 68, beauty: 45, latency_p50_ms: 3300, slop: 18 }))!, 'bob', entries, ADMINS))
+      .toMatch(/guards pass.*advances the Pareto frontier/);
+  });
+});

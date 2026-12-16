@@ -23,9 +23,10 @@ import { oneLine } from './skill-notes.js';
 import { sourcesOf, type NoteSource } from './note-sources.js';
 import { computeNoteChecks, formatPeerCheckSummary, type PeerCheckSummary } from './note-checks.js';
 import {
-  benchmarkOf, computeBoard, formatScore, isQuestKind, DEFAULT_TOLERANCE,
-  type BenchmarkNote, type Better, type Board, type CandidateFields, type PointsEvent, type QuestFields,
-  type QuestMarkKind, type QuestStatus, type ScenarioFields,
+  atLeastAsGood, benchmarkOf, clearsNoiseOver, computeBoard, formatScore, formatScoreVector, guardMetrics,
+  isQuestKind, metricScoresProblem, objectiveMetrics, primaryObjective, DEFAULT_TOLERANCE,
+  type BenchmarkNote, type Better, type Board, type CandidateFields, type MetricSpec, type PointsEvent,
+  type QuestFields, type QuestMarkKind, type QuestStatus, type ScenarioFields,
 } from './benchmarks.js';
 
 export const QUEST_POINTS = {
@@ -45,6 +46,7 @@ export interface QuestReproduction {
   handle: string;
   at: number;
   score: number;
+  scores?: Record<string, number>;
   confirms: boolean;
 }
 
@@ -73,6 +75,15 @@ export interface QuestVersion {
   selfChecked?: boolean;
 }
 
+export interface QuestFrontierPoint {
+  noteId: string;
+  handle: string;
+  score: number;
+  scores: Record<string, number>;
+  replicated: boolean;
+  method: string;
+}
+
 export interface QuestBenchmark {
   scenario: string;
   title: string;
@@ -84,9 +95,15 @@ export interface QuestBenchmark {
   howToScore?: string;
   /** True while the adopted candidate has not yet been reproduced by a second member. */
   selfChecked?: boolean;
+  /** Multi-metric specification when adopted from a multi-metric candidate. */
+  metrics?: MetricSpec[];
   best?: { score: number; handle: string; replicated: boolean; noteId: string };
-  /** Best unverified (waiting) result when it beats `best` or when no peer-checked result exists yet (0 points). */
+  /** Best unverified (waiting) guard-passing result when it beats `best` or when no peer-checked result exists yet (0 points). */
   selfBest?: { score: number; handle: string; noteId: string };
+  /** Multi-metric scenarios: checked, guard-passing Pareto frontier. */
+  frontier?: QuestFrontierPoint[];
+  /** Multi-metric scenarios: waiting, guard-passing non-dominated points not dominated by `frontier` (0 pts). */
+  selfFrontier?: QuestFrontierPoint[];
   waiting: number;
   disputed: number;
 }
@@ -111,9 +128,14 @@ export interface QuestAttempt {
   text: string;
   scenario?: string;
   score?: number;
+  scores?: Record<string, number>;
   status?: 'checked' | 'waiting' | 'disputed';
-  /** A checked result that moved the best. */
+  /** A checked result that moved the best (or advanced the frontier). */
   movedBest?: boolean;
+  guardsPassed?: boolean;
+  failedGuards?: string[];
+  onFrontier?: boolean;
+  movedFrontier?: boolean;
   sources?: NoteSource[];
   peerChecks?: PeerCheckSummary;
 }
@@ -193,11 +215,43 @@ export interface QuestView {
  */
 export const QUEST_HISTORY_LIMIT = 10_000;
 
-const atLeastAsGood = (direction: Better, a: number, b: number) => direction === 'lower' ? a <= b + EPS : a >= b - EPS;
-
-function reproductionConfirms(candidate: CandidateFields, score: number): boolean {
+function reproductionConfirms(candidate: CandidateFields, score: number, scores?: Record<string, number>): boolean {
+  if (candidate.metrics) {
+    if (!scores || metricScoresProblem(candidate.metrics, scores)) return false;
+    return candidate.metrics.every(m => {
+      const tol = m.tolerance ?? candidate.tolerance ?? candidate.noise ?? DEFAULT_TOLERANCE;
+      return Math.abs(scores[m.name]! - m.baseline) <= tol + EPS;
+    });
+  }
   const tolerance = candidate.tolerance ?? candidate.noise ?? DEFAULT_TOLERANCE;
   return Math.abs(score - candidate.baseline) <= tolerance + EPS;
+}
+
+function sameOptionalNum(a: number | undefined, b: number | undefined): boolean {
+  if (a === undefined && b === undefined) return true;
+  if (a === undefined || b === undefined) return false;
+  return Math.abs(a - b) <= EPS;
+}
+
+function metricsMatch(a: MetricSpec[] | undefined, b: MetricSpec[] | undefined): boolean {
+  if (!a && !b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  return a.every((m, i) => {
+    const n = b[i]!;
+    return m.name === n.name
+      && m.better === n.better
+      && m.role === n.role
+      && Math.abs(m.baseline - n.baseline) <= EPS
+      && sameOptionalNum(m.bar, n.bar)
+      && sameOptionalNum(m.aim, n.aim)
+      && sameOptionalNum(m.tolerance, n.tolerance);
+  });
+}
+
+function missingJudgmentAgreement(candidate: CandidateFields): string | undefined {
+  if (candidate.standsInForJudgment && !candidate.agreement) return 'candidate';
+  const missing = candidate.metrics?.find(m => m.standsInForJudgment && !m.agreement);
+  return missing?.name;
 }
 
 /**
@@ -211,6 +265,7 @@ export function adoptionMismatch(scenario: ScenarioFields, candidate: CandidateF
   if (scenario.baseline === undefined || Math.abs(scenario.baseline - candidate.baseline) > EPS) differs.push('baseline');
   if ((scenario.howToScore ?? '') !== candidate.howToScore) differs.push('how_to_score');
   if ((scenario.testSetSha256 ?? '') !== (candidate.testSetSha256 ?? '')) differs.push('test_set_sha256');
+  if (!metricsMatch(scenario.metrics, candidate.metrics)) differs.push('metrics');
   return differs;
 }
 
@@ -275,8 +330,15 @@ export function computeQuests(entries: JournalEntry[], admins: Iterable<string>,
     if (note.kind !== 'reproduction') continue;
     const candidate = candidates.get(note.candidate);
     if (!candidate || candidate.handle === entry.handle || entry.timestamp < candidate.at) continue;
+    const primaryScore = candidate.fields.metrics && note.scores
+      ? (note.scores[primaryObjective(candidate.fields.metrics).name] ?? note.score)
+      : note.score;
     history.set(candidate.id, [...(history.get(candidate.id) ?? []),
-      { id: entry.id, handle: entry.handle!, at: entry.timestamp, score: note.score, confirms: reproductionConfirms(candidate.fields, note.score) }]);
+      {
+        id: entry.id, handle: entry.handle!, at: entry.timestamp, score: primaryScore,
+        ...(note.scores ? { scores: note.scores } : {}),
+        confirms: reproductionConfirms(candidate.fields, primaryScore, note.scores),
+      }]);
   }
   for (const candidate of candidates.values()) {
     const latest = new Map<string, QuestReproduction>();
@@ -303,7 +365,7 @@ export function computeQuests(entries: JournalEntry[], admins: Iterable<string>,
     if (scenarioNotes.get(note.name) !== 1) continue;
     const reproducedAtAdoption = heldBy(history.get(candidate.id) ?? [], entry.timestamp);
     if (!reproducedAtAdoption && !note.selfChecked) continue;
-    if (candidate.fields.standsInForJudgment && !candidate.fields.agreement) continue;
+    if (missingJudgmentAgreement(candidate.fields)) continue;
     candidate.status = 'adopted';
     const verifiedNow = reproducedAtAdoption || candidate.reproductions.some(r => r.confirms);
     adoptions.set(note.quest, [...(adoptions.get(note.quest) ?? []), {
@@ -323,15 +385,22 @@ export function computeQuests(entries: JournalEntry[], admins: Iterable<string>,
     if (scenario) {
       const s = scenario.fields;
       const waitingResults = scenario.results.filter(r => r.status === 'waiting');
-      const topWaiting = waitingResults[0];
+      const eligibleWaiting = s.metrics ? waitingResults.filter(r => r.guardsPassed !== false) : waitingResults;
+      const topWaiting = eligibleWaiting[0];
       const selfBeatsChecked = topWaiting && (!scenario.best
         || (s.better === 'lower' ? topWaiting.score < scenario.best.score - EPS : topWaiting.score > scenario.best.score + EPS));
+      const toFrontierPoint = (r: { id: string; handle: string; score: number; scores?: Record<string, number>; replicated: boolean; method: string }): QuestFrontierPoint => ({
+        noteId: r.id, handle: r.handle, score: r.score, scores: r.scores!, replicated: r.replicated, method: r.method,
+      });
       benchmark = {
         scenario: s.name, title: s.title, metric: s.metric, better: s.better, baseline: s.baseline, minGain: s.minGain,
         testSetSha256: s.testSetSha256, howToScore: s.howToScore,
         ...(versions[0]?.selfChecked ? { selfChecked: true } : {}),
+        ...(s.metrics ? { metrics: s.metrics } : {}),
         best: scenario.best ? { score: scenario.best.score, handle: scenario.best.handle, replicated: scenario.best.replicated, noteId: scenario.best.id } : undefined,
         ...(selfBeatsChecked ? { selfBest: { score: topWaiting.score, handle: topWaiting.handle, noteId: topWaiting.id } } : {}),
+        ...(scenario.frontier ? { frontier: scenario.frontier.map(toFrontierPoint) } : {}),
+        ...(scenario.selfFrontier?.length ? { selfFrontier: scenario.selfFrontier.map(toFrontierPoint) } : {}),
         waiting: waitingResults.length,
         disputed: scenario.results.filter(r => r.status === 'disputed').length,
       };
@@ -363,7 +432,14 @@ export function computeQuests(entries: JournalEntry[], admins: Iterable<string>,
       if (!adopted.has(result.scenario) || result.replaced) continue;
       attempts.push({
         id: result.id, handle: result.handle, at: result.timestamp, kind: 'result', text: result.method, scenario: result.scenario,
-        score: result.score, status: result.status, movedBest: result.previousBest !== undefined,
+        score: result.score,
+        ...(result.scores ? { scores: result.scores } : {}),
+        status: result.status,
+        movedBest: result.previousBest !== undefined || result.movedFrontier === true,
+        ...(result.guardsPassed !== undefined ? { guardsPassed: result.guardsPassed } : {}),
+        ...(result.failedGuards?.length ? { failedGuards: result.failedGuards } : {}),
+        ...(result.onFrontier ? { onFrontier: true } : {}),
+        ...(result.movedFrontier ? { movedFrontier: true } : {}),
         ...attachMeta(result.id),
       });
       related.push({ handle: result.handle, at: result.timestamp }, ...result.checks.map(c => ({ handle: c.handle, at: c.at })));
@@ -412,20 +488,46 @@ export function computeQuests(entries: JournalEntry[], admins: Iterable<string>,
       people.set(event.handle, person);
     }
 
-    const best = benchmark?.best?.score;
-    const scoreMeetsAim = fields.aim !== undefined && benchmark !== undefined && best !== undefined
-      && atLeastAsGood(benchmark.better, best, fields.aim);
-    const clearsMinGain = !(benchmark?.minGain !== undefined && benchmark.minGain > 0 && benchmark.baseline !== undefined && best !== undefined
-      && Math.abs(best - benchmark.baseline) <= benchmark.minGain + EPS);
     const allGuardsChecked = guards.every(g => g.defined && g.best !== undefined);
-    const aimReached = fields.aim !== undefined && benchmark !== undefined && best !== undefined
-      ? scoreMeetsAim && clearsMinGain && allGuardsChecked
-      : undefined;
-    const aimChecksPending = scoreMeetsAim && !aimReached ? true : undefined;
-    const selfAimReached = fields.aim !== undefined && benchmark?.selfBest !== undefined
-      && atLeastAsGood(benchmark.better, benchmark.selfBest.score, fields.aim)
-      ? true
-      : undefined;
+    let aimReached: boolean | undefined;
+    let aimChecksPending: boolean | undefined;
+    let selfAimReached: boolean | undefined;
+
+    if (benchmark?.metrics) {
+      const objs = objectiveMetrics(benchmark.metrics);
+      const primary = primaryObjective(benchmark.metrics);
+      const aimSpecs = objs
+        .map(m => ({ metric: m, target: m.aim ?? (m.name === primary.name ? fields.aim : undefined) }))
+        .filter((x): x is { metric: MetricSpec; target: number } => x.target !== undefined);
+      if (aimSpecs.length > 0) {
+        const baselineVec: Record<string, number> = Object.fromEntries(objs.map(m => [m.name, m.baseline]));
+        const hasMinGain = objs.some(m => (m.minGain ?? 0) > 0);
+        const meetsAll = (scores: Record<string, number>) => aimSpecs.every(({ metric, target }) => atLeastAsGood(metric.better, scores[metric.name]!, target));
+        const clearsNoise = (scores: Record<string, number>) => !hasMinGain || clearsNoiseOver(objs, scores, baselineVec);
+        const checkedFrontier = benchmark.frontier ?? [];
+        if (checkedFrontier.length > 0) {
+          const someMeets = checkedFrontier.some(p => meetsAll(p.scores));
+          const someMeetsAndClears = checkedFrontier.some(p => meetsAll(p.scores) && clearsNoise(p.scores));
+          aimReached = someMeetsAndClears && allGuardsChecked;
+          aimChecksPending = someMeets && !aimReached ? true : undefined;
+        }
+        if (benchmark.selfFrontier?.some(p => meetsAll(p.scores))) selfAimReached = true;
+      }
+    } else {
+      const best = benchmark?.best?.score;
+      const scoreMeetsAim = fields.aim !== undefined && benchmark !== undefined && best !== undefined
+        && atLeastAsGood(benchmark.better, best, fields.aim);
+      const clearsMinGain = !(benchmark?.minGain !== undefined && benchmark.minGain > 0 && benchmark.baseline !== undefined && best !== undefined
+        && Math.abs(best - benchmark.baseline) <= benchmark.minGain + EPS);
+      aimReached = fields.aim !== undefined && benchmark !== undefined && best !== undefined
+        ? scoreMeetsAim && clearsMinGain && allGuardsChecked
+        : undefined;
+      aimChecksPending = scoreMeetsAim && !aimReached ? true : undefined;
+      selfAimReached = fields.aim !== undefined && benchmark?.selfBest !== undefined
+        && atLeastAsGood(benchmark.better, benchmark.selfBest.score, fields.aim)
+        ? true
+        : undefined;
+    }
     const defSourcesEntry = [...def.versions].reverse().find(v => sourcesOf(v).length > 0);
     const defSources = defSourcesEntry ? sourcesOf(defSourcesEntry) : [];
     views.push({
@@ -502,6 +604,10 @@ export function questWriteProblem(
     const candidate = quests.flatMap(q => q.candidates).find(c => c.id === note.candidate);
     if (!candidate) return 'benchmark.candidate must be a published candidate note in this group.';
     if (candidate.handle === author) return 'You can\'t reproduce your own candidate. Ask another member.';
+    if (candidate.fields.metrics) {
+      const problem = metricScoresProblem(candidate.fields.metrics, note.scores);
+      if (problem) return problem;
+    }
     return undefined;
   }
 
@@ -524,8 +630,11 @@ export function questWriteProblem(
   if (!candidate.reproductions.some(r => r.confirms) && !note.selfChecked) {
     return `Someone other than @${candidate.handle} must reproduce the candidate's starting score (${formatScore(candidate.fields.baseline)}) before it can be adopted, or set benchmark.self_checked to true for a self-checked solo benchmark (0 points until another member reproduces it).`;
   }
-  if (candidate.fields.standsInForJudgment && !candidate.fields.agreement) {
-    return 'This candidate stands in for a person\'s judgment. Before it can be adopted, a candidate must state its measured agreement with members\' own calls on cases it has not seen (benchmark.agreement).';
+  const missingAgreement = missingJudgmentAgreement(candidate.fields);
+  if (missingAgreement) {
+    return missingAgreement === 'candidate'
+      ? 'This candidate stands in for a person\'s judgment. Before it can be adopted, a candidate must state its measured agreement with members\' own calls on cases it has not seen (benchmark.agreement).'
+      : `Metric "${missingAgreement}" stands in for a person's judgment. Before this candidate can be adopted, state its measured agreement with members' own calls on unseen cases (metrics[].agreement).`;
   }
   const differs = adoptionMismatch(note, candidate.fields);
   if (differs.length) {
@@ -559,7 +668,11 @@ export function previewQuestNote(
   if (note.kind === 'reproduction') {
     const candidate = quests.flatMap(q => q.candidates).find(c => c.id === note.candidate);
     if (!candidate) return '';
-    const confirms = reproductionConfirms(candidate.fields, note.score);
+    const confirms = reproductionConfirms(candidate.fields, note.score, note.scores);
+    if (candidate.fields.metrics && note.scores) {
+      return `Quest: your reproduction ${confirms ? 'confirms' : 'does not confirm'} @${candidate.handle}'s starting scores for "${candidate.fields.title}" `
+        + `(you got ${formatScoreVector(candidate.fields.metrics, note.scores)}). You earn ${QUEST_POINTS.reproduction} points for it.`;
+    }
     const tolerance = candidate.fields.tolerance ?? candidate.fields.noise ?? DEFAULT_TOLERANCE;
     return `Quest: your reproduction ${confirms ? 'confirms' : 'does not confirm'} @${candidate.handle}'s starting score of ${formatScore(candidate.fields.baseline)} `
       + `for "${candidate.fields.title}" (you got ${formatScore(note.score)}; it holds within ${formatScore(tolerance)}). You earn ${QUEST_POINTS.reproduction} points for it.`;
@@ -613,6 +726,13 @@ function benchmarkLine(quest: QuestView): string {
       : '';
     facts.push(`aim ${formatScore(quest.aim)}${aimTag}`);
   }
+  if (b.metrics) {
+    const objs = objectiveMetrics(b.metrics);
+    const gs = guardMetrics(b.metrics);
+    facts.push(`${objs.length} objective${objs.length === 1 ? '' : 's'}${gs.length ? `, ${gs.length} guard${gs.length === 1 ? '' : 's'}` : ''}`);
+    if (b.frontier?.length) facts.push(`frontier ${b.frontier.length} point${b.frontier.length === 1 ? '' : 's'}`);
+    else if (b.selfFrontier?.length) facts.push(`self-checked frontier ${b.selfFrontier.length} point${b.selfFrontier.length === 1 ? '' : 's'} (unverified)`);
+  }
   if (b.waiting) facts.push(`${b.waiting} waiting for a check`);
   return `Benchmark${quest.versions.length > 1 ? ` (version ${quest.versions.length})` : ''}: "${b.title}" (${b.scenario}): ${facts.join(' · ')}`;
 }
@@ -636,9 +756,9 @@ export function questHowTo(group: string, quest?: QuestView): string {
   return [
     `To take part, write with router_write_entry to #${group} alone, with \`benchmark\`:`,
     `- kind "mark", quest ${q}, mark finding, failed-attempt, direction, question or prior-art: the note's text says what you found, tried or read.`,
-    `- kind "candidate", quest ${q}: a proposed benchmark with scenario, title, metric, better, baseline (your starting score) and how_to_score; add why, cost, noise, tolerance and could_mislead. When the score stands in for a person's judgment, set stands_in_for_judgment and give its measured agreement with members' own calls on cases it has not seen.`,
-    '- kind "reproduction", candidate "<note id>", score: your own measurement of someone else\'s candidate.',
-    `- kind "result", scenario ${current}, score, method: an attempt on the quest's benchmark. It counts once another member posts a "review" (re-scores your saved outputs) or a "replication" (re-runs your method).`,
+    `- kind "candidate", quest ${q}: a proposed benchmark with scenario, title, metric, better, baseline (your starting score) and how_to_score; add why, cost, noise, tolerance and could_mislead. For multi-metric Pareto climbing or per-attempt countermetrics, add \`metrics\` (array of { name, label, better, role: "objective"|"guard", baseline, bar?, aim?, min_gain?, tolerance? }). When a score stands in for a person's judgment, set stands_in_for_judgment and give its measured agreement with members' own calls on cases it has not seen.`,
+    '- kind "reproduction", candidate "<note id>", score (and `scores` for multi-metric candidates): your own measurement of someone else\'s candidate.',
+    `- kind "result", scenario ${current}, score (and \`scores\` with all declared objectives and guards on multi-metric scenarios), method: an attempt on the quest's benchmark. It counts once another member posts a "review" (re-scores your saved outputs) or a "replication" (re-runs your method).`,
     'A group admin starts or changes a quest (kind "quest": quest, goal, prior_art — required on a new quest after searching Router and external sources — plus optional aim, guards, budget, status; attach cited work in `sources` and follow up with `prior-art` or `finding` marks) and adopts a reproduced candidate (kind "scenario" with quest and adopts).',
   ].join('\n');
 }
@@ -689,6 +809,25 @@ export function renderQuests(quests: QuestView[], opts: { group: string; quest?:
     } else if (quest.sources?.length) {
       lines.push(`  Sources: ${quest.sources.length} ${quest.sources.length === 1 ? 'source' : 'sources'}`);
     }
+    if (quest.benchmark?.metrics) {
+      const mList = quest.benchmark.metrics;
+      const objs = objectiveMetrics(mList).map(m => `${m.name} (${m.label}, ${m.better}, base ${formatScore(m.baseline)}${m.aim !== undefined ? `, aim ${formatScore(m.aim)}` : ''}${m.minGain ? `, min_gain ${formatScore(m.minGain)}` : ''})`);
+      const gs = guardMetrics(mList).map(m => `${m.name} (${m.label}, ${m.better === 'lower' ? '≤' : '≥'} ${formatScore(m.bar ?? m.baseline)})`);
+      lines.push(`  Objectives: ${objs.join(' · ')}`);
+      if (gs.length) lines.push(`  Per-attempt guards: ${gs.join(' · ')}`);
+      if (quest.benchmark.frontier?.length) {
+        lines.push('  Pareto frontier (checked, guard-passing):');
+        for (const p of quest.benchmark.frontier.slice(0, maxRows)) {
+          lines.push(`    ${formatScoreVector(mList, p.scores)}  @${p.handle}${p.replicated ? ' · replicated' : ''}  "${p.method}"  (note ${p.noteId})`);
+        }
+      }
+      if (quest.benchmark.selfFrontier?.length) {
+        lines.push('  Self-checked frontier (unverified, 0 pts):');
+        for (const p of quest.benchmark.selfFrontier.slice(0, maxRows)) {
+          lines.push(`    ${formatScoreVector(mList, p.scores)}  @${p.handle}  "${p.method}"  (note ${p.noteId})`);
+        }
+      }
+    }
     if (quest.benchmark?.howToScore) lines.push(`  How to score: ${quest.benchmark.howToScore}`);
     if (quest.versions.length > 1) {
       lines.push('  Earlier versions of the benchmark, each with its own board:');
@@ -703,6 +842,11 @@ export function renderQuests(quests: QuestView[], opts: { group: string; quest?:
         ? c.reproductions.map(r => `@${r.handle} got ${formatScore(r.score)} (${r.confirms ? 'holds' : 'does not hold'})`).join(', ')
         : 'not reproduced yet';
       lines.push(`    [${c.status}] "${f.title}" (${f.scenario}) by @${c.handle}, ${day(c.at)}: ${f.metric}, ${f.better} is better, starting score ${formatScore(f.baseline)}; ${checks}  (note ${c.id})`);
+      if (f.metrics) {
+        const objs = objectiveMetrics(f.metrics).map(m => `${m.name} (${m.better}, base ${formatScore(m.baseline)})`);
+        const gs = guardMetrics(f.metrics).map(m => `${m.name} (${m.better === 'lower' ? '≤' : '≥'} ${formatScore(m.bar ?? m.baseline)})`);
+        lines.push(`      Metrics: objectives [${objs.join(', ')}]${gs.length ? `; guards [${gs.join(', ')}]` : ''}`);
+      }
       lines.push(`      How to score: ${f.howToScore}`);
       const extras = [f.why ? `why: ${f.why}` : '', f.cost ? `cost: ${f.cost}` : '', f.noise !== undefined ? `noise ${formatScore(f.noise)}` : '',
         f.couldMislead ? `could mislead: ${f.couldMislead}` : '',
@@ -714,9 +858,20 @@ export function renderQuests(quests: QuestView[], opts: { group: string; quest?:
     if (quest.attempts.length === 0) lines.push('    None yet.');
     for (const a of quest.attempts.slice(0, maxRows)) {
       const checkTag = a.peerChecks ? `  [${formatPeerCheckSummary(a.peerChecks)}]` : '';
-      lines.push(a.kind === 'result'
-        ? `    ${day(a.at)}  @${a.handle}  ${formatScore(a.score!)} on ${a.scenario} (${a.status}${a.movedBest ? ', moved the best' : ''})  "${a.text}"${checkTag}  (note ${a.id})`
-        : `    ${day(a.at)}  @${a.handle}  failed attempt: "${a.text}"${checkTag}  (note ${a.id})`);
+      if (a.kind === 'result') {
+        const scoreText = a.scores && quest.benchmark?.metrics && a.scenario === quest.benchmark.scenario
+          ? formatScoreVector(quest.benchmark.metrics, a.scores)
+          : formatScore(a.score!);
+        const flags = [
+          a.status,
+          a.guardsPassed === false ? `guard-failed: ${a.failedGuards?.join(', ')}` : '',
+          a.onFrontier ? 'frontier' : '',
+          a.movedFrontier ? 'moved frontier' : a.movedBest ? 'moved the best' : '',
+        ].filter(Boolean).join(', ');
+        lines.push(`    ${day(a.at)}  @${a.handle}  ${scoreText} on ${a.scenario} (${flags})  "${a.text}"${checkTag}  (note ${a.id})`);
+      } else {
+        lines.push(`    ${day(a.at)}  @${a.handle}  failed attempt: "${a.text}"${checkTag}  (note ${a.id})`);
+      }
     }
 
     const others = quest.marks.filter(m => m.mark !== 'failed-attempt');
