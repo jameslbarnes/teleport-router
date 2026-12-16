@@ -303,8 +303,12 @@ describe('the write schema', () => {
       benchmark: {
         type: 'object', description: `Base.${QUEST_KINDS_DESCRIPTION}`,
         properties: {
-          kind: { type: 'string', enum: ['scenario', 'result', 'review', 'replication', 'quest', 'candidate', 'reproduction', 'mark'] },
-          quest: { type: 'string' }, prior_art: { type: 'string' }, candidate: { type: 'string' }, score: { type: 'number' },
+          kind: { type: 'string', enum: ['scenario', 'result', 'review', 'replication', 'quest', 'candidate', 'reproduction', 'mark', 'dataset'] },
+          quest: { type: 'string' }, prior_art: { type: 'string' }, candidate: { type: 'string' },
+          uri: { type: 'string' }, role: { type: 'string' }, manifest_sha256: { type: 'string' },
+          governance: { type: 'object' }, coverage: { type: 'object' }, stages: { type: 'array' },
+          dataset: { type: 'string' }, trace_uri: { type: 'string' }, artifact_uri: { type: 'string' },
+          score: { type: 'number' },
         },
       },
     },
@@ -314,7 +318,7 @@ describe('the write schema', () => {
     expect(writeSchemaFor(schema).properties.benchmark).toBeUndefined();
     const plain = writeSchemaFor(schema, { benchmarkAllowed: true });
     expect(plain.properties.benchmark.properties.kind.enum).toEqual(['scenario', 'result', 'review', 'replication']);
-    expect(Object.keys(plain.properties.benchmark.properties)).toEqual(['kind', 'score']);
+    expect(Object.keys(plain.properties.benchmark.properties)).toEqual(['kind', 'dataset', 'trace_uri', 'artifact_uri', 'score']);
     expect(plain.properties.benchmark.description).toBe('Base.');
     const member = writeSchemaFor(schema, { benchmarkAllowed: true, questKinds: true });
     expect(member.properties.benchmark).toEqual(schema.properties.benchmark);
@@ -574,5 +578,245 @@ describe('solo self-checked quests and quest data requests', () => {
     expect(rendered).toContain('Per-attempt guards:');
     expect(rendered).toContain('Pareto frontier (checked, guard-passing):');
     expect(rendered).toContain('guard-failed: disfluency_recall');
+  });
+});
+
+describe('quest datasets and derived trace/artifact links', () => {
+  const SHA = 'a'.repeat(64);
+  const ARTIFACT_URI = `router://artifact/kofi/${'b'.repeat(64)}`;
+  const BUNDLE_URI = 'router://bundle/lab/speech-run-42';
+  const TINYCLOUD_URI = 'tinycloud://did:pkh:eip155:1:0x1234/quests/heldout-v1';
+  const LOCAL_URI = 'local://tulip/datasets/heldout-25-clips';
+  const HTTPS_URI = 'https://huggingface.co/datasets/etherea/heldout-v1';
+
+  const FULL_DATASET = {
+    kind: 'dataset',
+    quest: 'agent-naming',
+    dataset: 'heldout-25-clips',
+    title: 'Held-out 25 clips (speaker-disjoint)',
+    uri: TINYCLOUD_URI,
+    role: 'eval_only',
+    manifest_sha256: SHA,
+    governance: {
+      access: 'tinycloud_ucan',
+      allows_training: false,
+      allows_cloud_api: false,
+      license: 'private-consent-v1',
+    },
+    coverage: {
+      n_items: 25,
+      n_speakers: 12,
+      duration_s: 412.5,
+      modalities: ['audio', 'video', 'audio'],
+      label_source: 'human_consensus',
+      speaker_disjoint: true,
+    },
+    stages: ['capture', 'identify', 'transcribe', 'interpret', 'respond', 'report'],
+  };
+
+  it('normalizes kind "dataset" with all allowed URI schemes, governance, coverage, stages and round-trips camelCase', () => {
+    const parsed = normalizeBenchmarkNote(FULL_DATASET)!;
+    expect(parsed).toEqual({
+      kind: 'dataset',
+      quest: 'agent-naming',
+      dataset: 'heldout-25-clips',
+      title: 'Held-out 25 clips (speaker-disjoint)',
+      uri: TINYCLOUD_URI,
+      role: 'eval_only',
+      manifestSha256: SHA,
+      governance: {
+        access: 'tinycloud_ucan',
+        allowsTraining: false,
+        allowsCloudApi: false,
+        license: 'private-consent-v1',
+      },
+      coverage: {
+        nItems: 25,
+        nSpeakers: 12,
+        durationS: 412.5,
+        modalities: ['audio', 'video'],
+        labelSource: 'human_consensus',
+        speakerDisjoint: true,
+      },
+      stages: ['capture', 'identify', 'transcribe', 'interpret', 'respond', 'report'],
+    });
+    expect(isQuestKind(parsed)).toBe(true);
+    expect(touchesQuest(parsed)).toBe(true);
+    // Stored camelCase round-trips identically.
+    expect(normalizeBenchmarkNote(JSON.parse(JSON.stringify(parsed)))).toEqual(parsed);
+
+    // Accepts JSON-encoded governance/coverage strings and all 5 URI schemes.
+    for (const uri of [HTTPS_URI, TINYCLOUD_URI, ARTIFACT_URI, BUNDLE_URI, LOCAL_URI]) {
+      const ds = normalizeBenchmarkNote({
+        kind: 'dataset', quest: 'agent-naming', dataset: 'ds-check', title: 'Check URI', uri, role: 'train_dev',
+        governance: JSON.stringify({ access: 'public', allows_training: true }),
+        coverage: JSON.stringify({ n_items: 10, speaker_disjoint: false }),
+      })!;
+      expect(ds.kind === 'dataset' && ds.uri).toBe(uri);
+      expect(ds.kind === 'dataset' && ds.governance).toEqual({ access: 'public', allowsTraining: true });
+      expect(ds.kind === 'dataset' && ds.coverage).toEqual({ nItems: 10, speakerDisjoint: false });
+    }
+  });
+
+  it('rejects malformed dataset notes and unsafe URIs', () => {
+    expect(() => normalizeBenchmarkNote({ ...FULL_DATASET, quest: undefined })).toThrow(/benchmark\.quest/);
+    expect(() => normalizeBenchmarkNote({ ...FULL_DATASET, dataset: 'Bad Slug!' })).toThrow(/benchmark\.dataset/);
+    expect(() => normalizeBenchmarkNote({ ...FULL_DATASET, title: '' })).toThrow(/benchmark\.title/);
+    expect(() => normalizeBenchmarkNote({ ...FULL_DATASET, role: 'test_set' })).toThrow(/benchmark\.role/);
+    expect(() => normalizeBenchmarkNote({ ...FULL_DATASET, manifest_sha256: 'deadbeef' })).toThrow(/manifest_sha256/);
+    expect(() => normalizeBenchmarkNote({ ...FULL_DATASET, governance: { access: 'secret' } })).toThrow(/governance\.access/);
+    expect(() => normalizeBenchmarkNote({ ...FULL_DATASET, governance: { access: 'public', allows_training: 'maybe' } })).toThrow(/allows_training/);
+    expect(() => normalizeBenchmarkNote({ ...FULL_DATASET, coverage: { n_items: 2.5 } })).toThrow(/n_items/);
+    expect(() => normalizeBenchmarkNote({ ...FULL_DATASET, coverage: { label_source: 'crowdsourced' } })).toThrow(/label_source/);
+    expect(() => normalizeBenchmarkNote({ ...FULL_DATASET, stages: 'capture' })).toThrow(/benchmark\.stages/);
+
+    for (const badUri of [
+      '',
+      'http://example.com/data',
+      'https://127.0.0.1/private',
+      'https://localhost/data',
+      'https://192.168.1.5/data',
+      'file:///C:/Users/Admin/secret.csv',
+      'javascript:alert(1)',
+      'tinycloud://did:pkh:123/../../etc/passwd',
+      'local://tulip/../secret',
+      'router://artifact/kofi/not-a-sha',
+      'https://example.com/has space',
+    ]) {
+      expect(() => normalizeBenchmarkNote({ ...FULL_DATASET, uri: badUri }), badUri).toThrow(/benchmark\.uri/);
+    }
+  });
+
+  it('accepts dataset, trace_uri and artifact_uri on candidate, scenario, result and mark (and rejects bad values)', () => {
+    const cand = normalizeBenchmarkNote({
+      ...CANDIDATE, dataset: 'heldout-25-clips', trace_uri: BUNDLE_URI, artifact_uri: ARTIFACT_URI,
+    })!;
+    expect(cand).toMatchObject({ kind: 'candidate', dataset: 'heldout-25-clips', traceUri: BUNDLE_URI, artifactUri: ARTIFACT_URI });
+    expect(normalizeBenchmarkNote(JSON.parse(JSON.stringify(cand)))).toEqual(cand);
+
+    const scen = normalizeBenchmarkNote({
+      ...adopt('c1'), dataset: ['heldout-25-clips', 'prospective-v1', 'heldout-25-clips'], trace_uri: TINYCLOUD_URI, artifact_uri: HTTPS_URI,
+    })!;
+    expect(scen).toMatchObject({ kind: 'scenario', dataset: ['heldout-25-clips', 'prospective-v1'], traceUri: TINYCLOUD_URI, artifactUri: HTTPS_URI });
+    expect(normalizeBenchmarkNote(JSON.parse(JSON.stringify(scen)))).toEqual(scen);
+
+    const res = normalizeBenchmarkNote({
+      kind: 'result', scenario: 'first-try-pointing', score: 75, method: 'With trace',
+      dataset: ['heldout-25-clips'], trace_uri: BUNDLE_URI, artifact_uri: LOCAL_URI,
+    })!;
+    expect(res).toMatchObject({ kind: 'result', dataset: ['heldout-25-clips'], traceUri: BUNDLE_URI, artifactUri: LOCAL_URI });
+    expect(normalizeBenchmarkNote(JSON.parse(JSON.stringify(res)))).toEqual(res);
+
+    const mk = normalizeBenchmarkNote({
+      kind: 'mark', quest: 'agent-naming', mark: 'finding', trace_uri: TINYCLOUD_URI, artifact_uri: ARTIFACT_URI,
+    })!;
+    expect(mk).toEqual({ kind: 'mark', quest: 'agent-naming', mark: 'finding', traceUri: TINYCLOUD_URI, artifactUri: ARTIFACT_URI });
+    expect(normalizeBenchmarkNote(JSON.parse(JSON.stringify(mk)))).toEqual(mk);
+
+    expect(() => normalizeBenchmarkNote({ ...CANDIDATE, dataset: 'BAD!' })).toThrow(/benchmark\.dataset/);
+    expect(() => normalizeBenchmarkNote({ ...CANDIDATE, trace_uri: 'http://insecure.example/t' })).toThrow(/benchmark\.trace_uri/);
+    expect(() => normalizeBenchmarkNote({ kind: 'mark', quest: 'agent-naming', mark: 'finding', artifact_uri: 'file:///tmp/x' })).toThrow(/benchmark\.artifact_uri/);
+  });
+
+  it('enforces dataset ownership on updates, pending-quest allowance, adoption dataset matching, and full rollup rendering', () => {
+    const qEntry = note('james', QUEST);
+    // Admin can register a dataset while their own quest is pending publish.
+    expect(questWriteProblem(normalizeBenchmarkNote(FULL_DATASET)!, 'james', [], ADMINS, [qEntry])).toBeUndefined();
+    expect(previewQuestNote(normalizeBenchmarkNote(FULL_DATASET)!, 'james', [], ADMINS, [qEntry]))
+      .toContain('registers dataset "Held-out 25 clips (speaker-disjoint)" (heldout-25-clips, role eval_only), shown on the quest once both publish');
+
+    const entries: JournalEntry[] = [qEntry];
+    const ds1 = note('kofi', FULL_DATASET, 'Registered held-out eval split');
+    entries.push(ds1);
+
+    // Another non-admin member cannot overwrite kofi's dataset slug; kofi and admin can.
+    const dsUpdate = normalizeBenchmarkNote({ ...FULL_DATASET, title: 'Held-out 25 clips v1.1' })!;
+    expect(questWriteProblem(dsUpdate, 'mia', entries, ADMINS)).toMatch(/registered by @kofi/);
+    expect(questWriteProblem(dsUpdate, 'kofi', entries, ADMINS)).toBeUndefined();
+    expect(questWriteProblem(dsUpdate, 'james', entries, ADMINS)).toBeUndefined();
+    expect(previewQuestNote(dsUpdate, 'kofi', entries, ADMINS)).toContain('updates dataset "Held-out 25 clips v1.1"');
+
+    // Even if a rogue update by mia existed in storage, computeQuests ignores it; kofi's update applies.
+    entries.push(
+      note('mia', { ...FULL_DATASET, title: 'Hijacked title' }),
+      note('kofi', { ...FULL_DATASET, title: 'Held-out 25 clips v1.1' }),
+      note('mia', { kind: 'dataset', quest: 'agent-naming', dataset: 'train-dev-v1', title: 'Train/dev split', uri: HTTPS_URI, role: 'train_dev', governance: { access: 'public', allows_training: true, allows_cloud_api: true } }),
+    );
+
+    // Candidate + adoption must match dataset set (string vs 1-element array counts as matching; different slug fails).
+    const cand = note('kofi', { ...CANDIDATE, dataset: 'heldout-25-clips', trace_uri: BUNDLE_URI, artifact_uri: ARTIFACT_URI });
+    entries.push(cand, note('mia', reproduce(cand.id, 62)));
+    expect(questWriteProblem(normalizeBenchmarkNote(adopt(cand.id, { dataset: 'train-dev-v1' }))!, 'james', entries, ADMINS))
+      .toMatch(/dataset must match/);
+    expect(questWriteProblem(normalizeBenchmarkNote(adopt(cand.id, { dataset: ['heldout-25-clips'], trace_uri: TINYCLOUD_URI }))!, 'james', entries, ADMINS))
+      .toBeUndefined();
+
+    entries.push(note('james', adopt(cand.id, { dataset: ['heldout-25-clips'], trace_uri: TINYCLOUD_URI, artifact_uri: HTTPS_URI })));
+    const res = note('kofi', {
+      kind: 'result', scenario: 'first-try-pointing', score: 78, method: 'Trace-guided run',
+      dataset: 'heldout-25-clips', trace_uri: BUNDLE_URI, artifact_uri: ARTIFACT_URI,
+    });
+    entries.push(
+      res,
+      note('mia', { kind: 'review', result: res.id, score: 78 }),
+      note('mia', { kind: 'mark', quest: 'agent-naming', mark: 'finding', trace_uri: BUNDLE_URI }, 'Error clusters on overlap'),
+      note('mia', { kind: 'mark', quest: 'agent-naming', mark: 'failed-attempt', artifact_uri: LOCAL_URI }, 'Short prompt lost recall'),
+    );
+
+    // Board ignores dataset notes cleanly and carries links on results.
+    const board = computeBoard(entries, ADMINS);
+    expect(board.scenarios).toHaveLength(1);
+    expect(board.results.get(res.id)).toMatchObject({ dataset: 'heldout-25-clips', traceUri: BUNDLE_URI, artifactUri: ARTIFACT_URI });
+
+    const [quest] = computeQuests(entries, ADMINS, board);
+    expect(quest.datasets).toHaveLength(2);
+    const heldout = quest.datasets.find(d => d.dataset === 'heldout-25-clips')!;
+    expect(heldout).toMatchObject({
+      dataset: 'heldout-25-clips',
+      title: 'Held-out 25 clips v1.1',
+      registeredBy: 'kofi',
+      role: 'eval_only',
+      manifestSha256: SHA,
+      governance: { access: 'tinycloud_ucan', allowsTraining: false, allowsCloudApi: false, license: 'private-consent-v1' },
+      coverage: { nItems: 25, nSpeakers: 12, durationS: 412.5, modalities: ['audio', 'video'], labelSource: 'human_consensus', speakerDisjoint: true },
+      stages: ['capture', 'identify', 'transcribe', 'interpret', 'respond', 'report'],
+    });
+    expect(quest.benchmark).toMatchObject({ dataset: ['heldout-25-clips'], traceUri: TINYCLOUD_URI, artifactUri: HTTPS_URI });
+    expect(quest.attempts.find(a => a.id === res.id)).toMatchObject({ dataset: 'heldout-25-clips', traceUri: BUNDLE_URI, artifactUri: ARTIFACT_URI });
+
+    // List view includes dataset summary.
+    const listView = renderQuests([quest], { group: 'lab' });
+    expect(listView).toContain('Datasets: train-dev-v1 (train_dev), heldout-25-clips (eval_only)');
+
+    // Single-quest rollup lists full Datasets section and linked dataset/trace_uri/artifact_uri on scenario, candidates, attempts, marks.
+    const detail = renderQuests([quest], { group: 'lab', quest: 'agent-naming' });
+    expect(detail).toContain('  Datasets');
+    expect(detail).toContain('[eval_only] "Held-out 25 clips v1.1" (heldout-25-clips) by @kofi');
+    expect(detail).toContain(`URI: ${TINYCLOUD_URI} · manifest sha256 ${SHA.slice(0, 12)}…`);
+    expect(detail).toContain('Governance: access tinycloud_ucan · training disallowed · cloud API disallowed · license "private-consent-v1"');
+    expect(detail).toContain('Coverage: 25 items · 12 speakers · 412.5s · modalities audio, video · labels human_consensus · speaker-disjoint yes');
+    expect(detail).toContain('Stages: capture, identify, transcribe, interpret, respond, report');
+    expect(detail).toContain('dataset heldout-25-clips');
+    expect(detail).toContain(`Benchmark links: trace ${TINYCLOUD_URI} · artifact ${HTTPS_URI}`);
+    expect(detail).toContain(`dataset: heldout-25-clips · trace: ${BUNDLE_URI} · artifact: ${ARTIFACT_URI}`);
+    expect(detail).toContain(`[dataset heldout-25-clips · trace ${BUNDLE_URI} · artifact ${ARTIFACT_URI}]`);
+    expect(detail).toContain(`finding: "Error clusters on overlap"  [trace ${BUNDLE_URI}]`);
+    expect(detail).toContain(`failed attempt: "Short prompt lost recall"  [artifact ${LOCAL_URI}]`);
+
+    // Refuses datasets on closed quests.
+    const stoppedEntries = [...entries, note('james', { ...QUEST, status: 'stopped' })];
+    expect(questWriteProblem(normalizeBenchmarkNote({ ...FULL_DATASET, dataset: 'late-ds' })!, 'kofi', stoppedEntries, ADMINS))
+      .toMatch(/is stopped/);
+  });
+
+  it('keeps backward compatibility in renderQuests when a quest has no datasets or trace/artifact links', () => {
+    const entries = [note('james', QUEST)];
+    const [quest] = computeQuests(entries, ADMINS);
+    expect(quest.datasets).toEqual([]);
+    const list = renderQuests([quest], { group: 'lab' });
+    expect(list).not.toContain('  Datasets:');
+    const detail = renderQuests([quest], { group: 'lab', quest: 'agent-naming' });
+    expect(detail).not.toContain('  Datasets\n');
+    expect(detail).not.toContain('Benchmark links:');
   });
 });

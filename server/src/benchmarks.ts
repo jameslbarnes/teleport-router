@@ -19,6 +19,7 @@
  */
 import type { JournalEntry } from './storage.js';
 import { oneLine } from './skill-notes.js';
+import { isPrivateOrInternalUrl } from './note-sources.js';
 
 export const POINTS = {
   /** Points per unit of the metric gained, when a scenario does not set its own. */
@@ -103,12 +104,60 @@ export interface ScenarioFields {
   selfChecked?: boolean;
   /** Optional multi-metric specification: objectives form a Pareto frontier; guards are hard per-attempt bars. */
   metrics?: MetricSpec[];
+  /** Optional dataset slug or list of dataset slugs evaluated by this scenario. */
+  dataset?: string | string[];
+  /** Optional URI pointing to a derived trace bundle (e.g. tinycloud://... or router://bundle/...). */
+  traceUri?: string;
+  /** Optional URI pointing to a supporting artifact (e.g. router://artifact/... or https://...). */
+  artifactUri?: string;
 }
 
 export type QuestStatus = 'open' | 'done' | 'stopped';
 export const QUEST_STATUSES: QuestStatus[] = ['open', 'done', 'stopped'];
 export type QuestMarkKind = 'finding' | 'failed-attempt' | 'direction' | 'question' | 'prior-art';
 export const QUEST_MARKS: QuestMarkKind[] = ['finding', 'failed-attempt', 'direction', 'question', 'prior-art'];
+
+export type DatasetRole = 'eval_only' | 'train_dev' | 'prospective';
+export const DATASET_ROLES: DatasetRole[] = ['eval_only', 'train_dev', 'prospective'];
+export type DatasetAccess = 'public' | 'tinycloud_ucan' | 'local_only';
+export const DATASET_ACCESS_LEVELS: DatasetAccess[] = ['public', 'tinycloud_ucan', 'local_only'];
+export type DatasetLabelSource = 'human_consensus' | 'speaker_confirmed' | 'model_silver' | 'synthetic';
+export const DATASET_LABEL_SOURCES: DatasetLabelSource[] = ['human_consensus', 'speaker_confirmed', 'model_silver', 'synthetic'];
+
+export interface DatasetGovernance {
+  access: DatasetAccess;
+  allowsTraining?: boolean;
+  allowsCloudApi?: boolean;
+  license?: string;
+}
+
+export interface DatasetCoverage {
+  nItems?: number;
+  nSpeakers?: number;
+  durationS?: number;
+  modalities?: string[];
+  labelSource?: DatasetLabelSource;
+  speakerDisjoint?: boolean;
+}
+
+/** Any member registers or updates a dataset linked to a quest. */
+export interface DatasetFields {
+  kind: 'dataset';
+  quest: string;
+  /** Stable slug, lowercase with hyphens, e.g. "heldout-25-clips". */
+  dataset: string;
+  /** One-line label. */
+  title: string;
+  /** Public https://, tinycloud://..., router://artifact/..., router://bundle/..., or local://... URI. */
+  uri: string;
+  role: DatasetRole;
+  /** Optional 64-char lowercase hex SHA-256 of the dataset manifest. */
+  manifestSha256?: string;
+  governance?: DatasetGovernance;
+  coverage?: DatasetCoverage;
+  /** Pipeline stages covered by this dataset, e.g. ["capture","identify","transcribe"]. */
+  stages?: string[];
+}
 
 /** A group admin starts or changes a quest. A newer quest note by an admin with the same name replaces it. */
 export interface QuestFields {
@@ -157,6 +206,12 @@ export interface CandidateFields {
   agreement?: string;
   /** Optional multi-metric specification: objectives form a Pareto frontier; guards are hard per-attempt bars. */
   metrics?: MetricSpec[];
+  /** Optional dataset slug or list of dataset slugs evaluated by this candidate. */
+  dataset?: string | string[];
+  /** Optional URI pointing to a derived trace bundle for the baseline measurement. */
+  traceUri?: string;
+  /** Optional URI pointing to a supporting artifact. */
+  artifactUri?: string;
 }
 
 /** Someone other than the proposer measures a candidate's starting score again. */
@@ -174,9 +229,13 @@ export interface QuestMarkFields {
   kind: 'mark';
   quest: string;
   mark: QuestMarkKind;
+  /** Optional URI pointing to a derived trace bundle linked to this mark. */
+  traceUri?: string;
+  /** Optional URI pointing to a supporting artifact linked to this mark. */
+  artifactUri?: string;
 }
 
-export type QuestNote = QuestFields | CandidateFields | ReproductionFields | QuestMarkFields;
+export type QuestNote = QuestFields | CandidateFields | ReproductionFields | QuestMarkFields | DatasetFields;
 
 export interface ResultFields {
   kind: 'result';
@@ -197,6 +256,12 @@ export interface ResultFields {
   revises?: string;
   /** Someone else's result on the same scenario whose method this one extends. */
   buildsOn?: string;
+  /** Optional dataset slug or list of dataset slugs this result was evaluated on. */
+  dataset?: string | string[];
+  /** Optional URI pointing to a derived trace bundle for this run. */
+  traceUri?: string;
+  /** Optional URI pointing to a supporting artifact for this run. */
+  artifactUri?: string;
 }
 
 export interface CheckFields {
@@ -212,7 +277,7 @@ export interface CheckFields {
 
 export type BenchmarkNote = ScenarioFields | ResultFields | CheckFields | QuestNote;
 
-const QUEST_KINDS = new Set(['quest', 'candidate', 'reproduction', 'mark']);
+const QUEST_KINDS = new Set(['quest', 'candidate', 'reproduction', 'mark', 'dataset']);
 
 /** A quest note: worked out by quests.ts, and ignored by the board. */
 export function isQuestKind(note: BenchmarkNote): note is QuestNote {
@@ -233,6 +298,12 @@ const HANDLE = /^[a-z][a-z0-9_]{2,14}$/;
 const MAX_METRICS = 6;
 const MAX_OBJECTIVES = 4;
 const MAX_GUARDS = 4;
+const MAX_URI = 600;
+const MAX_DATASETS = 8;
+const MAX_TOKEN_LIST = 16;
+// eslint-disable-next-line no-control-regex
+const UNSAFE_URI_CHARS = /[\u0000-\u001f\u007f\s"'<>`\\]/;
+const SAFE_INTERNAL_PATH = /^[A-Za-z0-9._:@/-]{1,500}$/;
 
 function metricKey(value: unknown, field: string): string {
   const text = typeof value === 'string' ? value.trim().toLowerCase() : '';
@@ -403,6 +474,151 @@ function flag(value: unknown): boolean {
   return value === true || value === 'true';
 }
 
+function optBool(value: unknown, field: string): boolean | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (value === true || value === 'true') return true;
+  if (value === false || value === 'false') return false;
+  throw new Error(`benchmark.${field} must be true or false.`);
+}
+
+export function datasetSlugs(value: string | string[] | undefined): string[] {
+  if (!value) return [];
+  return Array.isArray(value) ? value : [value];
+}
+
+function normalizeDatasetRef(value: unknown, field = 'dataset'): string | string[] | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value === 'string') return slug(value, field);
+  if (Array.isArray(value)) {
+    if (value.length === 0) return undefined;
+    const slugs = [...new Set(value.map((item, i) => slug(item, `${field}[${i}]`)))];
+    if (slugs.length > MAX_DATASETS) throw new Error(`benchmark.${field} may list at most ${MAX_DATASETS} datasets.`);
+    return slugs;
+  }
+  throw new Error(`benchmark.${field} must be a dataset slug or a list of dataset slugs.`);
+}
+
+function normalizeTokenList(value: unknown, field: string): string[] | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (!Array.isArray(value)) throw new Error(`benchmark.${field} must be a list of short lowercase labels.`);
+  if (value.length === 0) return undefined;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < value.length; i++) {
+    const tok = metricKey(value[i], `${field}[${i}]`);
+    if (!seen.has(tok)) {
+      seen.add(tok);
+      out.push(tok);
+    }
+  }
+  if (out.length > MAX_TOKEN_LIST) throw new Error(`benchmark.${field} may list at most ${MAX_TOKEN_LIST} items.`);
+  return out;
+}
+
+function normalizeQuestUri(value: unknown, field: string, required: true): string;
+function normalizeQuestUri(value: unknown, field: string, required: false): string | undefined;
+function normalizeQuestUri(value: unknown, field: string, required: boolean): string | undefined {
+  if (value === undefined || value === null || value === '') {
+    if (required) throw new Error(`benchmark.${field} is required: a public https://, tinycloud://, router://artifact/, router://bundle/, or local:// URI.`);
+    return undefined;
+  }
+  if (typeof value !== 'string') {
+    throw new Error(`benchmark.${field} must be a public https://, tinycloud://, router://artifact/, router://bundle/, or local:// URI.`);
+  }
+  const trimmed = value.trim();
+  if (!trimmed) {
+    if (required) throw new Error(`benchmark.${field} is required: a public https://, tinycloud://, router://artifact/, router://bundle/, or local:// URI.`);
+    return undefined;
+  }
+  if (trimmed.length > MAX_URI) {
+    throw new Error(`benchmark.${field} must be at most ${MAX_URI} characters.`);
+  }
+  if (UNSAFE_URI_CHARS.test(trimmed)) {
+    throw new Error(`benchmark.${field} contains whitespace or unsafe characters.`);
+  }
+  if (/^router:\/\/artifact\//i.test(trimmed)) {
+    const m = /^router:\/\/artifact\/([a-z][a-z0-9_]{2,14})\/([a-f0-9]{64})$/i.exec(trimmed);
+    if (!m) throw new Error(`benchmark.${field} with router://artifact/ must be "router://artifact/<handle>/<64-char sha256>".`);
+    return `router://artifact/${m[1].toLowerCase()}/${m[2].toLowerCase()}`;
+  }
+  for (const prefix of ['router://bundle/', 'tinycloud://', 'local://'] as const) {
+    if (trimmed.toLowerCase().startsWith(prefix)) {
+      const rest = trimmed.slice(prefix.length).replace(/\/+$/, '');
+      if (!rest || rest.includes('..') || !SAFE_INTERNAL_PATH.test(rest)) {
+        throw new Error(`benchmark.${field} with ${prefix} has an invalid path.`);
+      }
+      return `${prefix}${rest}`;
+    }
+  }
+  if (/^https:\/\//i.test(trimmed)) {
+    let u: URL;
+    try { u = new URL(trimmed); } catch {
+      throw new Error(`benchmark.${field} must be a valid https:// URL.`);
+    }
+    if (u.protocol !== 'https:' || u.username || u.password || (u.port && u.port !== '443') || isPrivateOrInternalUrl(u.href)) {
+      throw new Error(`benchmark.${field} must be a public https:// URL without credentials, non-standard ports, or internal hosts.`);
+    }
+    const host = u.hostname.toLowerCase();
+    const path = u.pathname.length > 1 ? u.pathname.replace(/\/+$/, '') : u.pathname;
+    const normalized = `https://${host}${path === '/' && !u.search ? '' : path}${u.search}`;
+    if (normalized.length > MAX_URI || UNSAFE_URI_CHARS.test(normalized)) {
+      throw new Error(`benchmark.${field} is invalid after normalization.`);
+    }
+    return normalized;
+  }
+  throw new Error(`benchmark.${field} must use https://, tinycloud://, router://artifact/, router://bundle/, or local://.`);
+}
+
+function normalizeGovernance(value: unknown): DatasetGovernance | undefined {
+  if (value === undefined || value === null) return undefined;
+  const parsed = parseObjectText(value, 'benchmark.governance');
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('benchmark.governance must be an object with access ("public", "tinycloud_ucan", or "local_only").');
+  }
+  const r = parsed as Record<string, unknown>;
+  const pick = (snake: string, camel: string) => r[snake] ?? r[camel];
+  if (!DATASET_ACCESS_LEVELS.includes(r.access as DatasetAccess)) {
+    throw new Error('benchmark.governance.access must be "public", "tinycloud_ucan", or "local_only".');
+  }
+  const gov: DatasetGovernance = { access: r.access as DatasetAccess };
+  const allowsTraining = optBool(pick('allows_training', 'allowsTraining'), 'governance.allows_training');
+  if (allowsTraining !== undefined) gov.allowsTraining = allowsTraining;
+  const allowsCloudApi = optBool(pick('allows_cloud_api', 'allowsCloudApi'), 'governance.allows_cloud_api');
+  if (allowsCloudApi !== undefined) gov.allowsCloudApi = allowsCloudApi;
+  const license = line(r.license, 'governance.license', false, MAX_LINE);
+  if (license) gov.license = license;
+  return gov;
+}
+
+function normalizeCoverage(value: unknown): DatasetCoverage | undefined {
+  if (value === undefined || value === null) return undefined;
+  const parsed = parseObjectText(value, 'benchmark.coverage');
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('benchmark.coverage must be an object.');
+  }
+  const r = parsed as Record<string, unknown>;
+  const pick = (snake: string, camel: string) => r[snake] ?? r[camel];
+  const cov: DatasetCoverage = {};
+  const nItems = num(pick('n_items', 'nItems'), 'coverage.n_items', false, n => Number.isInteger(n) && n >= 0, 'a non-negative integer');
+  if (nItems !== undefined) cov.nItems = nItems;
+  const nSpeakers = num(pick('n_speakers', 'nSpeakers'), 'coverage.n_speakers', false, n => Number.isInteger(n) && n >= 0, 'a non-negative integer');
+  if (nSpeakers !== undefined) cov.nSpeakers = nSpeakers;
+  const durationS = num(pick('duration_s', 'durationS'), 'coverage.duration_s', false, n => n >= 0, 'zero or more');
+  if (durationS !== undefined) cov.durationS = durationS;
+  const modalities = normalizeTokenList(r.modalities, 'coverage.modalities');
+  if (modalities) cov.modalities = modalities;
+  const rawLabelSource = pick('label_source', 'labelSource');
+  if (rawLabelSource !== undefined && rawLabelSource !== null && rawLabelSource !== '') {
+    if (!DATASET_LABEL_SOURCES.includes(rawLabelSource as DatasetLabelSource)) {
+      throw new Error('benchmark.coverage.label_source must be "human_consensus", "speaker_confirmed", "model_silver", or "synthetic".');
+    }
+    cov.labelSource = rawLabelSource as DatasetLabelSource;
+  }
+  const speakerDisjoint = optBool(pick('speaker_disjoint', 'speakerDisjoint'), 'coverage.speaker_disjoint');
+  if (speakerDisjoint !== undefined) cov.speakerDisjoint = speakerDisjoint;
+  return Object.keys(cov).length ? cov : undefined;
+}
+
 function num(value: unknown, field: string, required: true, ok?: (n: number) => boolean, hint?: string): number;
 function num(value: unknown, field: string, required: false, ok?: (n: number) => boolean, hint?: string): number | undefined;
 function num(value: unknown, field: string, required: boolean, ok?: (n: number) => boolean, hint?: string): number | undefined;
@@ -449,7 +665,7 @@ export function normalizeBenchmarkNote(input: unknown): BenchmarkNote | undefine
   if (input === undefined || input === null) return undefined;
   input = parseObjectText(input, 'benchmark');
   if (typeof input !== 'object' || Array.isArray(input)) {
-    throw new Error('benchmark must be an object whose kind is scenario, result, review, replication, quest, candidate, reproduction or mark.');
+    throw new Error('benchmark must be an object whose kind is scenario, result, review, replication, quest, candidate, reproduction, mark or dataset.');
   }
   const raw = input as Record<string, unknown>;
   const pick = (snake: string, camel: string) => raw[snake] ?? raw[camel];
@@ -509,6 +725,12 @@ export function normalizeBenchmarkNote(input: unknown): BenchmarkNote | undefine
       if (!note.adopts) throw new Error('benchmark.self_checked goes only with benchmark.adopts when adopting a quest candidate solo.');
       note.selfChecked = true;
     }
+    const dataset = normalizeDatasetRef(raw.dataset ?? raw.datasets, 'dataset');
+    if (dataset) note.dataset = dataset;
+    const traceUri = normalizeQuestUri(pick('trace_uri', 'traceUri'), 'trace_uri', false);
+    if (traceUri) note.traceUri = traceUri;
+    const artifactUri = normalizeQuestUri(pick('artifact_uri', 'artifactUri'), 'artifact_uri', false);
+    if (artifactUri) note.artifactUri = artifactUri;
     return note;
   }
 
@@ -567,6 +789,12 @@ export function normalizeBenchmarkNote(input: unknown): BenchmarkNote | undefine
     if (flag(pick('stands_in_for_judgment', 'standsInForJudgment'))) note.standsInForJudgment = true;
     const agreement = line(raw.agreement, 'agreement', false, MAX_LONG_LINE);
     if (agreement) note.agreement = agreement;
+    const dataset = normalizeDatasetRef(raw.dataset ?? raw.datasets, 'dataset');
+    if (dataset) note.dataset = dataset;
+    const traceUri = normalizeQuestUri(pick('trace_uri', 'traceUri'), 'trace_uri', false);
+    if (traceUri) note.traceUri = traceUri;
+    const artifactUri = normalizeQuestUri(pick('artifact_uri', 'artifactUri'), 'artifact_uri', false);
+    if (artifactUri) note.artifactUri = artifactUri;
     return note;
   }
 
@@ -581,7 +809,35 @@ export function normalizeBenchmarkNote(input: unknown): BenchmarkNote | undefine
 
   if (raw.kind === 'mark') {
     if (!QUEST_MARKS.includes(raw.mark as QuestMarkKind)) throw new Error('benchmark.mark must be finding, failed-attempt, direction, question or prior-art.');
-    return { kind: 'mark', quest: slug(raw.quest, 'quest'), mark: raw.mark as QuestMarkKind };
+    const note: QuestMarkFields = { kind: 'mark', quest: slug(raw.quest, 'quest'), mark: raw.mark as QuestMarkKind };
+    const traceUri = normalizeQuestUri(pick('trace_uri', 'traceUri'), 'trace_uri', false);
+    if (traceUri) note.traceUri = traceUri;
+    const artifactUri = normalizeQuestUri(pick('artifact_uri', 'artifactUri'), 'artifact_uri', false);
+    if (artifactUri) note.artifactUri = artifactUri;
+    return note;
+  }
+
+  if (raw.kind === 'dataset') {
+    if (!DATASET_ROLES.includes(raw.role as DatasetRole)) {
+      throw new Error('benchmark.role must be "eval_only", "train_dev", or "prospective".');
+    }
+    const note: DatasetFields = {
+      kind: 'dataset',
+      quest: slug(raw.quest, 'quest'),
+      dataset: slug(raw.dataset ?? raw.name, 'dataset'),
+      title: line(raw.title, 'title', true),
+      uri: normalizeQuestUri(raw.uri, 'uri', true),
+      role: raw.role as DatasetRole,
+    };
+    const manifestSha256 = sha(pick('manifest_sha256', 'manifestSha256'), 'manifest_sha256');
+    if (manifestSha256) note.manifestSha256 = manifestSha256;
+    const governance = normalizeGovernance(raw.governance);
+    if (governance) note.governance = governance;
+    const coverage = normalizeCoverage(raw.coverage);
+    if (coverage) note.coverage = coverage;
+    const stages = normalizeTokenList(raw.stages, 'stages');
+    if (stages) note.stages = stages;
+    return note;
   }
 
   if (raw.kind === 'result') {
@@ -605,6 +861,12 @@ export function normalizeBenchmarkNote(input: unknown): BenchmarkNote | undefine
     if (revises) note.revises = revises;
     const buildsOn = noteId(pick('builds_on', 'buildsOn'), 'builds_on');
     if (buildsOn) note.buildsOn = buildsOn;
+    const dataset = normalizeDatasetRef(raw.dataset ?? raw.datasets, 'dataset');
+    if (dataset) note.dataset = dataset;
+    const traceUri = normalizeQuestUri(pick('trace_uri', 'traceUri'), 'trace_uri', false);
+    if (traceUri) note.traceUri = traceUri;
+    const artifactUri = normalizeQuestUri(pick('artifact_uri', 'artifactUri'), 'artifact_uri', false);
+    if (artifactUri) note.artifactUri = artifactUri;
     return note;
   }
 
@@ -620,7 +882,7 @@ export function normalizeBenchmarkNote(input: unknown): BenchmarkNote | undefine
     return note;
   }
 
-  throw new Error('benchmark.kind must be scenario, result, review, replication, quest, candidate, reproduction or mark.');
+  throw new Error('benchmark.kind must be scenario, result, review, replication, quest, candidate, reproduction, mark or dataset.');
 }
 
 /** The benchmark fields of a stored note, checked again on every read; undefined when absent or malformed. */
@@ -651,6 +913,9 @@ export interface BoardResult {
   outputsSha256?: string;
   revises?: string;
   buildsOn?: string;
+  dataset?: string | string[];
+  traceUri?: string;
+  artifactUri?: string;
   checks: BoardCheck[];
   /** checked: at least one confirming check and fewer disagreeing reviews. disputed: reviews disagree. */
   status: 'checked' | 'waiting' | 'disputed';
@@ -777,6 +1042,9 @@ export function computeBoard(entries: JournalEntry[], admins: Iterable<string>):
         id: entry.id, handle: entry.handle!, scenario: note.scenario, timestamp: entry.timestamp,
         score: note.scores![primary.name]!, scores: note.scores,
         method: note.method, run: note.run, outputsSha256: note.outputsSha256, revises: note.revises, buildsOn: note.buildsOn,
+        ...(note.dataset ? { dataset: note.dataset } : {}),
+        ...(note.traceUri ? { traceUri: note.traceUri } : {}),
+        ...(note.artifactUri ? { artifactUri: note.artifactUri } : {}),
         checks: [], status: 'waiting', replicated: false, replaced: false,
         guardsPassed, ...(failedGuards.length ? { failedGuards } : {}),
       });
@@ -786,6 +1054,9 @@ export function computeBoard(entries: JournalEntry[], admins: Iterable<string>):
       id: entry.id, handle: entry.handle!, scenario: note.scenario, timestamp: entry.timestamp, score: note.score,
       ...(note.scores ? { scores: note.scores } : {}),
       method: note.method, run: note.run, outputsSha256: note.outputsSha256, revises: note.revises, buildsOn: note.buildsOn,
+      ...(note.dataset ? { dataset: note.dataset } : {}),
+      ...(note.traceUri ? { traceUri: note.traceUri } : {}),
+      ...(note.artifactUri ? { artifactUri: note.artifactUri } : {}),
       checks: [], status: 'waiting', replicated: false, replaced: false,
     });
   }
@@ -1171,6 +1442,9 @@ export function renderBoard(board: Board, opts: { group: string; viewer: string;
     if (f.baseline !== undefined) facts.push(`baseline ${formatScore(f.baseline)}`);
     if (f.minGain) facts.push(`smallest gain that counts ${formatScore(f.minGain)}`);
     if (f.testSetSha256) facts.push(`fixed test set ${f.testSetSha256.slice(0, 12)}`);
+    if (f.dataset) facts.push(`dataset ${datasetSlugs(f.dataset).join(', ')}`);
+    if (f.traceUri) facts.push(`trace ${f.traceUri}`);
+    if (f.artifactUri) facts.push(`artifact ${f.artifactUri}`);
     lines.push('', `${f.title} (${f.name}, region ${f.region})`, facts.join(' · '));
     if (f.metrics) {
       const objs = objectiveMetrics(f.metrics).map(m => `${m.name} (${m.label}, ${m.better}, base ${formatScore(m.baseline)}${m.aim !== undefined ? `, aim ${formatScore(m.aim)}` : ''}${m.minGain ? `, min_gain ${formatScore(m.minGain)}` : ''})`);
@@ -1180,6 +1454,14 @@ export function renderBoard(board: Board, opts: { group: string; viewer: string;
     }
     if (f.howToScore) lines.push(`How to score: ${f.howToScore}`);
     const fmt = (r: BoardResult) => (f.metrics && r.scores ? formatScoreVector(f.metrics, r.scores) : formatScore(r.score));
+    const fmtLinks = (r: BoardResult) => {
+      const parts: string[] = [];
+      const ds = datasetSlugs(r.dataset);
+      if (ds.length) parts.push(`dataset ${ds.join(', ')}`);
+      if (r.traceUri) parts.push(`trace ${r.traceUri}`);
+      if (r.artifactUri) parts.push(`artifact ${r.artifactUri}`);
+      return parts.length ? `  [${parts.join(' · ')}]` : '';
+    };
     const checked = scenario.results.filter(r => r.status === 'checked');
     if (checked.length === 0) lines.push('  No checked results yet.');
     checked.slice(0, maxRows).forEach((r, i) => {
@@ -1189,15 +1471,15 @@ export function renderBoard(board: Board, opts: { group: string; viewer: string;
         r.guardsPassed === false ? `guard-failed: ${r.failedGuards?.join(', ')}` : '',
         r.replicated ? 'replicated' : '',
       ].filter(Boolean);
-      lines.push(`  ${i + 1}. ${fmt(r)}  @${r.handle}  "${r.method}"  ${date(r.timestamp)}  checked by ${by}${tags.length ? ` · ${tags.join(' · ')}` : ''}  (note ${r.id})`);
+      lines.push(`  ${i + 1}. ${fmt(r)}  @${r.handle}  "${r.method}"  ${date(r.timestamp)}  checked by ${by}${tags.length ? ` · ${tags.join(' · ')}` : ''}${fmtLinks(r)}  (note ${r.id})`);
     });
     for (const r of scenario.results.filter(r => r.status === 'waiting').slice(0, maxRows)) {
       const gTag = r.guardsPassed === false ? ` [guard-failed: ${r.failedGuards?.join(', ')}]` : '';
-      lines.push(`  Waiting for a review or replication: ${fmt(r)}${gTag}  @${r.handle}  "${r.method}"  (note ${r.id})`);
+      lines.push(`  Waiting for a review or replication: ${fmt(r)}${gTag}  @${r.handle}  "${r.method}"${fmtLinks(r)}  (note ${r.id})`);
     }
     for (const r of scenario.results.filter(r => r.status === 'disputed').slice(0, maxRows)) {
       const against = r.checks.filter(c => c.kind === 'review' && !c.confirms).map(c => `@${c.handle} got ${formatScore(c.score)}`).join(', ');
-      lines.push(`  Disputed: ${formatScore(r.score)}  @${r.handle}  "${r.method}"  (${against}; note ${r.id})`);
+      lines.push(`  Disputed: ${formatScore(r.score)}  @${r.handle}  "${r.method}"${fmtLinks(r)}  (${against}; note ${r.id})`);
     }
     const failed = scenario.results.flatMap(r => r.checks.filter(c => c.kind === 'replication' && !c.confirms).map(c => ({ r, c })));
     for (const { r, c } of failed.slice(0, maxRows)) lines.push(`  Replication that did not hold: @${c.handle} got ${formatScore(c.score)} for @${r.handle}'s ${formatScore(r.score)} (note ${c.id})`);
