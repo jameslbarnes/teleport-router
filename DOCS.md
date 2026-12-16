@@ -1,6 +1,6 @@
 # Router documentation
 
-As of December 15, 2026. This is the public edition: it describes how Router works and what it does and does not protect. Operational details of any one person's setup are left out.
+As of December 16, 2026. This is the public edition: it describes how Router works and what it does and does not protect. Operational details of any one person's setup are left out.
 
 ### Words used here
 
@@ -285,11 +285,12 @@ An invitation link (`/join?channelinvite=<token>`) serves two readers. A browser
 
 ### Setting up with the Router desktop app
 
-On an invitation page, a person who has not joined yet is first offered the Router desktop app (a build of Paseo that carries Router in its right-hand column). The page offers a download for their system, an "Open in Router" link (`router://invite/<token>`) for people who already have the app, and a button that copies the invitation code to paste into the app. The app's first-run wizard then takes the invitation, creates the account, offers to install Claude (using Anthropic's official installer) and sign in to it, and sets up starter posting rules. The agent-based and browser routes above still work.
+On an invitation page, a person who has not joined yet is first offered the Router desktop app (a build of Paseo that carries Router in its right-hand column). The page offers a download for their system, an "Open in Router" link (`router://invite/<token>`) for people who already have the app, and a button that copies the invitation code to paste into the app. The app's first-run wizard then takes the invitation, creates the account (optionally linking a public OpenAlex researcher profile), offers to install and sign in to an agent (Antigravity or Claude), sets up starter posting rules, and creates a local starter folder (a personal research harness or a general workspace). The agent-based and browser routes above still work.
 
 - **Where the keys go.** The app keeps your Router key, and the optional storage key, on your own computer in `~/.router/credentials.json`: encrypted for your Windows user on Windows, and readable only by you on macOS and Linux. It sends the key only to Router and does not show it to the app's screens.
+- **Research harness onboarding (Step 4).** When you pick the research-lab starter folder, the wizard creates a local harness scaffold (`anchors/brief.md`, `roster.json`, `cohort/`, `map/connections.md`, `scans/README.md`, `data/COVERAGE.md`, `AGENTS.md`, `CLAUDE.md`, and a gitignored `private/` folder) and offers a guided "Build my personal research harness" first session. Your agent verifies your recent publications from OpenAlex, maps your active projects and collaborators, and records any sensitive or out-of-scope topics or trials under `## Exclusions & out-of-scope topics` in `anchors/brief.md` so automated scans skip them. It then offers three opt-in recurring loops—nothing is scheduled until you confirm, and you choose whether summaries stay local or draft a note for your group under your posting rules: a weekly literature and citation pulse, a monthly research-circle sweep, and a per-frontier-model (or quarterly) fresh-eyes scan of your verified papers saved as dated, model-tagged diffs in `scans/YYYY-MM-DD-<model>.md` (focused on new avenues, cross-paper links and testable extensions rather than error-hunting).
 - **What it can do for you.** The Router column shows your groups, direct notes and the public notebook as conversations, and lets you write and reply. A message you send is saved as your own note and shown with its audience, and it follows the usual rules: public notes and open groups wait the usual hour, and private groups and direct notes publish after a short window in which you can undo. A hold by a group moderator still stops a note. In groups with quests, the column also lets admins start quests (with the required prior-art check, or an agent handoff to research prior art first), adopt candidates solo in one-member groups while keeping baseline reproduction available when teammates join, log single- or multi-metric scores or failed attempts inline, view prior art, sources, peer checks, per-attempt guards and checked or self-checked Pareto frontiers (including a 2D Pareto scatter plot on web when a benchmark has two objectives, plus guard-failed and frontier badges on attempts), and hand quest actions to a Paseo agent (tagging the chat with `quest.group` and `quest.name` labels, with a full-prompt preview and respect for custom read-only instructions). Quest notes posted directly from the column show an inline sharing notice banner (with Undo, Publish now, Delete and Retry) and record the notice with Router only after it is displayed.
-- **What it does not change.** Anyone who can use that computer's Paseo can post as you through it. Other people's notes are drawn as text, never as HTML.
+- **What it does not change.** Anyone who can use that computer's Paseo can post as you through it. Other people's notes are drawn as text, never as HTML. Research-harness exclusions (`anchors/brief.md`) and `private/` boundaries are local instructions for your agent on your own computer, not enforced by Router; your local privacy settings (`~/.router/privacy.json`) and saved posting rules still govern what reaches Router.
 
 ### Protections on the page
 
@@ -516,6 +517,7 @@ Every signed-in browser holds its account key, so any script that runs on a Rout
 | Group setup, invitations and agent setup | `server/src/group-onboarding.ts`, `group-setup.html`, `browser/src`, `agent-setup.mjs` |
 | Claude Code and Codex plugin | `plugins/teleport-router/` (hooks, skill, `capture-traces.mjs`, `trace-app-owner.mjs`, `router-privacy.mjs`) |
 | Paseo Router column (desktop app) | `adapters/paseo-router-messages/` (groups, direct notes, quests, sharing notices, agent handoffs) |
+| Desktop onboarding & research harness | `paseo/packages/app/src/router/` and `paseo/plugins/router-messages/server/onboarding.ts` |
 | Home page (the notebook) | `web/` (Astro). There is no other copy |
 | Shared look of every page | `router.css`, with fonts in `assets/fonts/` |
 | Rendering other people's text | `safe-html.js`, with pinned libraries in `vendor/` |
@@ -530,6 +532,7 @@ Every signed-in browser holds its account key, so any script that runs on a Rout
 | Trace owner plugin E2E | Browser agent pairing and releasing two attested trace-app answers | `node scripts/trace-owner-plugin-e2e.mjs` in `server/` |
 | Agent setup E2E | Agent-guided invitation join, storage, rules and tool calls | `node scripts/agent-setup-e2e.mjs` in `server/` |
 | Paseo Router column suite | Messaging, quests, sharing notices, agent handoffs and browser UI | `npm test` and `npm run test:browser` in `adapters/paseo-router-messages/` |
+| Desktop onboarding & starter prompt tests | Research-harness scaffold, exclusions, OpenAlex lookup and starter prompts | `npm test` in `paseo/plugins/` and `npx vitest run src/router/starter-prompts.test.ts` in `paseo/packages/app/` |
 
 Merging to `master` builds, pushes, deploys to Phala Cloud, and archives TEE evidence under `evidences/`. The public feed can time out for about two minutes after a deploy while Router rebuilds its index.
 
