@@ -5,26 +5,33 @@ import { gatewayReleases, plan, readListed, report, wantedReleases, writeListed 
 const A = 'a'.repeat(64), B = 'b'.repeat(64), C = 'c'.repeat(64), D = 'd'.repeat(64);
 const rel = (tag_name, prerelease = false, extra = {}) => ({ tag_name, prerelease, assets: [], ...extra });
 const published = [
-  rel('desktop-v0.10.0-beta.1', true), rel('gateway-prod-2026-11-05'), rel('gateway-prod-2026-11-23'),
-  rel('gateway-prod-2026-11-21'), rel('gateway-prod-2026-11-05-2'), rel('clients-v0.11.1'),
+  rel('desktop-v0.10.0-beta.1', true), rel('gateway-stable-2026-12-01'), rel('gateway-stable-2026-12-07'),
+  rel('gateway-stable-2026-12-02-2'), rel('gateway-stable-2026-12-02'), rel('clients-v0.11.1'),
 ];
 
 test('orders gateway releases by the date and suffix in the tag, and ignores everything else', () => {
-  assert.deepEqual(gatewayReleases([...published, rel('gateway-prod-2026-12-01', false, { draft: true }), rel('gateway-prod-2026-13-01; rm -rf'), rel('gateway-staging-2026-12-01'), null]).map(r => r.tag),
-    ['gateway-prod-2026-11-23', 'gateway-prod-2026-11-21', 'gateway-prod-2026-11-05-2', 'gateway-prod-2026-11-05']);
+  assert.deepEqual(gatewayReleases([
+    ...published,
+    rel('gateway-stable-2026-12-10', false, { draft: true }),
+    rel('gateway-stable-2026-13-01; rm -rf'),
+    rel('gateway-rapid-2026-12-15'),
+    rel('gateway-prod-2026-11-23'),
+    null,
+  ]).map(r => r.tag),
+  ['gateway-stable-2026-12-07', 'gateway-stable-2026-12-02-2', 'gateway-stable-2026-12-02', 'gateway-stable-2026-12-01']);
 });
 
 test('wants the announced releases, the current one and the one before it', () => {
-  assert.deepEqual(wantedReleases(published).map(r => [r.tag, r.role]), [['gateway-prod-2026-11-23', 'current'], ['gateway-prod-2026-11-21', 'previous']]);
-  assert.deepEqual(wantedReleases([...published, rel('gateway-prod-2026-11-28', true)]).map(r => [r.tag, r.role]),
-    [['gateway-prod-2026-11-28', 'scheduled'], ['gateway-prod-2026-11-23', 'current'], ['gateway-prod-2026-11-21', 'previous']]);
-  assert.deepEqual(wantedReleases([rel('gateway-prod-2026-11-23')]).map(r => r.role), ['current']);
-  assert.throws(() => wantedReleases([rel('gateway-prod-2026-11-28', true)]), /No current gateway release/);
+  assert.deepEqual(wantedReleases(published).map(r => [r.tag, r.role]), [['gateway-stable-2026-12-07', 'current'], ['gateway-stable-2026-12-02-2', 'previous']]);
+  assert.deepEqual(wantedReleases([...published, rel('gateway-stable-2026-12-19', true)]).map(r => [r.tag, r.role]),
+    [['gateway-stable-2026-12-19', 'scheduled'], ['gateway-stable-2026-12-07', 'current'], ['gateway-stable-2026-12-02-2', 'previous']]);
+  assert.deepEqual(wantedReleases([rel('gateway-stable-2026-12-07')]).map(r => r.role), ['current']);
+  assert.throws(() => wantedReleases([rel('gateway-stable-2026-12-19', true)]), /No current gateway release/);
 });
 
 test('the release before the current one is a full release, never an unpromoted prerelease', () => {
-  const mixed = [rel('gateway-prod-2026-11-23'), rel('gateway-prod-2026-11-22', true), rel('gateway-prod-2026-11-21')];
-  assert.deepEqual(wantedReleases(mixed).map(r => [r.tag, r.role]), [['gateway-prod-2026-11-23', 'current'], ['gateway-prod-2026-11-21', 'previous']]);
+  const mixed = [rel('gateway-stable-2026-12-07'), rel('gateway-stable-2026-12-05', true), rel('gateway-stable-2026-12-02-2')];
+  assert.deepEqual(wantedReleases(mixed).map(r => [r.tag, r.role]), [['gateway-stable-2026-12-07', 'current'], ['gateway-stable-2026-12-02-2', 'previous']]);
 });
 
 const scheduled = (onChain, hash = C) => ({ tag: 't3', role: 'scheduled', hash, onChain });
@@ -45,9 +52,13 @@ test('adds a hash only when the app contract allows it', () => {
   assert.match(unknown.problems[0], /t3: the app contract could not be asked/);
   // A hash already in the list stays while the chain cannot be asked.
   assert.deepEqual(plan([B, A], [{ ...current, onChain: null }, { ...previous, onChain: null }]), { next: [B, A], add: [], drop: [], problems: [], waiting: [], change: false });
-  // A rolled-out release the contract does not allow is a problem, listed or not.
+  // A current release the contract does not allow is a problem, listed or not.
   assert.match(plan([A], [{ ...current, onChain: false }, previous]).problems[0], /does not allow its hash, though/);
   assert.match(plan([B, A], [{ ...current, onChain: false }, previous]).problems[0], /no longer allows its hash/);
+  // A previous release retired from the contract is dropped cleanly without flagging a problem.
+  assert.deepEqual(plan([B, A], [current, { ...previous, onChain: false }]), { next: [B], add: [], drop: [A], problems: [], waiting: [], change: true });
+  assert.deepEqual(plan([B], [current, { ...previous, onChain: false }]), { next: [B], add: [], drop: [], problems: [], waiting: [], change: false });
+  assert.deepEqual(plan([D], [scheduled(true), current, { ...previous, onChain: false }]), { next: [C, B], add: [C, B], drop: [D], problems: [], waiting: [], change: true });
 });
 
 test('leaves the list alone when a release does not check out', () => {
@@ -77,11 +88,13 @@ test('rewrites only the value in the runner spec', () => {
 });
 
 test('the report carries tags and hashes only', () => {
-  const wanted = [{ tag: 'gateway-prod-2026-11-23', role: 'current', hash: B, onChain: true }, { tag: 'gateway-prod-2026-11-21', role: 'previous', hash: A, onChain: null }];
+  const wanted = [{ tag: 'gateway-stable-2026-12-07', role: 'current', hash: B, onChain: true }, { tag: 'gateway-stable-2026-12-02-2', role: 'previous', hash: A, onChain: null }];
   const text = report([A], wanted, plan([A], wanted));
-  assert.match(text, /\| \[gateway-prod-2026-11-23\]\(https:\/\/github\.com\/Dstack-TEE\/private-ai-gateway\/releases\/tag\/gateway-prod-2026-11-23\) \| current \| `b{64}` \| allowed \| no \|/);
+  assert.match(text, /\| \[gateway-stable-2026-12-07\]\(https:\/\/github\.com\/Dstack-TEE\/private-ai-gateway\/releases\/tag\/gateway-stable-2026-12-07\) \| current \| `b{64}` \| allowed \| no \|/);
   assert.match(text, /could not be checked \| yes \|/);
   assert.match(text, /Adds 1, removes 0\./);
-  const held = [{ tag: 'gateway-prod-2026-11-28', role: 'scheduled', hash: C, onChain: false }, ...wanted];
-  assert.match(report([B, A], held, plan([B, A], held)), /gateway-prod-2026-11-28 is announced, but the app contract does not allow its hash yet/);
+  const held = [{ tag: 'gateway-stable-2026-12-19', role: 'scheduled', hash: C, onChain: false }, ...wanted];
+  assert.match(report([B, A], held, plan([B, A], held)), /gateway-stable-2026-12-19 is announced, but the app contract does not allow its hash yet/);
+  const retired = [{ tag: 'gateway-stable-2026-12-07', role: 'current', hash: B, onChain: true }, { tag: 'gateway-stable-2026-12-02-2', role: 'previous', hash: A, onChain: false }];
+  assert.match(report([B, A], retired, plan([B, A], retired)), /\| no longer allowed \| yes \|/);
 });
