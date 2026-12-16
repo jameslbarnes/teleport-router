@@ -414,9 +414,49 @@ try {
   assert.ok(newQuestNote, "new quest note reached the Router");
   assert.match(String(newQuestNote.benchmark?.prior_art ?? ""), /APROCSA/);
 
+  // Activity pill in the top-right corner -> Activity, Leaderboard & Milestone Badges across scopes.
+  await page.getByTestId("router-back").click();
+  const pill = page.getByTestId("router-activity-pill");
+  await expect(pill).toBeVisible();
+  await expect(pill.getByTestId("router-activity-pill-rank")).toContainText("#");
+  await expect(pill.getByTestId("router-activity-pill-badges")).toContainText("✦");
+  await pill.click();
+  await expect(page.getByTestId("router-activity-view")).toBeVisible();
+  await expect(page.getByTestId("router-activity-hero")).toBeVisible();
+  await expect(page.getByTestId("router-activity-daily")).toBeVisible();
+  await expect(page.getByTestId("router-activity-leaderboard")).toContainText("Ada Park");
+  await expect(page.getByTestId("router-activity-badges")).toContainText("First Signal");
+  await shot("14-activity-all-light");
+
+  // Switch scopes: Groups (with per-group chip), Public, Quests, and 30d window.
+  await page.getByTestId("router-activity-scope-groups").click();
+  await expect(page.getByTestId("router-activity-group-field-notes")).toBeVisible();
+  await page.getByTestId("router-activity-group-field-notes").click();
+  await expect(page.getByTestId("router-activity-leaderboard")).toContainText("#field-notes");
+
+  await page.getByTestId("router-activity-scope-public").click();
+  await expect(page.getByTestId("router-activity-leaderboard")).toContainText("Public Router");
+
+  await page.getByTestId("router-activity-scope-quests").click();
+  await expect(page.getByTestId("router-activity-leaderboard")).toContainText("Quests");
+  await page.getByTestId("router-activity-window-30d").click();
+  await expect(page.getByTestId("router-activity-leaderboard")).toContainText("30d");
+
+  // Dark mode + wide 2-column workspace layout screenshot.
+  await page.getByTestId("router-activity-scope-all").click();
+  await page.getByTestId("router-activity-window-7d").click();
+  await page.evaluate(() => window.routerTest.theme(false));
+  await shot("15-activity-all-dark");
+  await page.setViewportSize({ width: 920, height: 820 });
+  await expect(page.getByTestId("router-activity-badges")).toBeVisible();
+  await shot("16-activity-wide-dark");
+  await page.setViewportSize({ width: 380, height: 860 });
+  await page.evaluate(() => window.routerTest.theme(true));
+  await page.getByTestId("router-back").click();
+
   assert.deepEqual(errors, []);
   assert.ok(harness.router.calls.every(call => !call.keyInUrl), "no call put a key in its address");
-  console.log(JSON.stringify({ result: "PASS", screenshots: 18 }));
+  console.log(JSON.stringify({ result: "PASS", screenshots: 21 }));
 } catch (error) {
   await shot("failure").catch(() => {});
   console.error(JSON.stringify({ errors, body: (await page.locator("body").innerText().catch(() => "")).slice(0, 1500) }));

@@ -1,7 +1,7 @@
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type {
-  Alert, ConversationKey, Live, Message,
-  deleteMessage, findPeople, markConversationRead, messageShown, publishMessage, sendMessage, sendQuestNote, syncMessages, undoMessage,
+  ActivityScope, ActivityWindow, Alert, ConversationKey, Live, Message,
+  deleteMessage, findPeople, markBadgesSeen, markConversationRead, messageShown, publishMessage, sendMessage, sendQuestNote, syncMessages, undoMessage,
 } from "../shared/contracts";
 import type { QuestHandoff } from "./quest-handoff";
 
@@ -16,6 +16,7 @@ export interface Source {
   read(input: RpcInput<typeof markConversationRead>): Promise<RpcOutput<typeof markConversationRead>>;
   people(input: RpcInput<typeof findPeople>): Promise<RpcOutput<typeof findPeople>>;
   questNote?(input: RpcInput<typeof sendQuestNote>): Promise<RpcOutput<typeof sendQuestNote>>;
+  badgesSeen?(input: RpcInput<typeof markBadgesSeen>): Promise<RpcOutput<typeof markBadgesSeen>>;
 }
 
 export type Full = Extract<RpcOutput<typeof syncMessages>, { conversations: unknown }>;
@@ -25,6 +26,7 @@ export type Route =
   | { view: "thread"; id: string; back: Route }
   | { view: "quest"; groupId: string; name: string }
   | { view: "new-quest"; groupId?: string }
+  | { view: "activity"; scope: ActivityScope; groupId?: string; window: ActivityWindow; back: Route }
   | { view: "new" };
 /** The note being answered, and who the answer reaches: the same audience as that note. */
 export type ReplyRef = { id: string; author: string; snippet: string; audience?: string };
@@ -81,7 +83,13 @@ const POLL_MS = 2500;
 const ALERT_MS = 8000;
 /** With no Router tab open, only the header badge asks, this often. */
 const BADGE_MS = 30_000;
-const routeKey = (route: Route) => JSON.stringify(route.view === "thread" ? { view: "thread", id: route.id } : route);
+const routeKey = (route: Route) => JSON.stringify(
+  route.view === "thread"
+    ? { view: "thread", id: route.id }
+    : route.view === "activity"
+      ? { view: "activity", scope: route.scope, groupId: route.groupId ?? null, window: route.window }
+      : route,
+);
 /** The conversation on screen: the open one, or the one a note or thread was opened from. */
 export const conversationUnder = (route: Route): ConversationKey | undefined =>
   route.view === "conversation" ? route.key : route.view === "thread" && route.back.view === "conversation" ? route.back.key : undefined;
@@ -172,7 +180,32 @@ export class Store {
   }
   back() {
     const route = this.state.route;
-    this.go(route.view === "thread" ? route.back : { view: "list" });
+    this.go(route.view === "thread" || route.view === "activity" ? route.back : { view: "list" });
+  }
+  openActivity(scope: ActivityScope = "all", groupId?: string, window: ActivityWindow = "7d") {
+    const current = this.state.route;
+    const back = current.view === "activity" ? current.back : current;
+    this.go({ view: "activity", scope, ...(groupId ? { groupId } : {}), window, back });
+  }
+  setActivityFilter(patch: { scope?: ActivityScope; groupId?: string | undefined; window?: ActivityWindow }) {
+    const current = this.state.route;
+    if (current.view !== "activity") return;
+    const scope = patch.scope ?? current.scope;
+    const groupId = "groupId" in patch ? patch.groupId : (scope === current.scope ? current.groupId : undefined);
+    const window = patch.window ?? current.window;
+    this.go({ view: "activity", scope, ...(groupId ? { groupId } : {}), window, back: current.back });
+  }
+  markBadgesSeen(badgeIds: string[]) {
+    if (!this.source?.badgesSeen || !badgeIds.length) return;
+    void this.source.badgesSeen({ badgeIds }).then(res => { if (res.ok) this.schedule(150); }, () => {});
+  }
+  /** Compact activity summary line for workspace header tooltips. */
+  activityTooltip(): string | undefined {
+    const s = this.state.data?.activitySummary;
+    if (!s) return undefined;
+    const rank = s.overall.participants > 1 ? `#${s.overall.rank}/${s.overall.participants}` : `${s.overall.score} pts`;
+    const streak = s.streakDays > 0 ? ` · ${s.streakDays}d streak` : "";
+    return `${rank} this week${streak} · ${s.badgesEarned}/${s.badgesTotal} badges`;
   }
   more() { this.set({ limit: Math.min(500, this.state.limit + 120) }); this.schedule(0); }
 
@@ -199,9 +232,21 @@ export class Store {
     // The home screen asks for what needs the person and what's new in their groups.
     const home = !background && route.view === "list";
     const quest = !background && route.view === "quest" ? { groupId: route.groupId, name: route.name } : undefined;
+    const activity = !background && route.view === "activity"
+      ? { scope: route.scope, ...(route.groupId ? { groupId: route.groupId } : {}), window: route.window }
+      : undefined;
     const known = this.state.data && this.state.dataRoute === `${key}|${this.state.limit}` ? this.state.data.version : undefined;
     try {
-      const answer = await this.source.sync({ ...(known !== undefined ? { known } : {}), ...(open ? { open } : {}), ...(thread ? { thread } : {}), ...(quest ? { quest } : {}), limit: this.state.limit, pace: background ? "background" : "open", ...(home ? { home: true } : {}) });
+      const answer = await this.source.sync({
+        ...(known !== undefined ? { known } : {}),
+        ...(open ? { open } : {}),
+        ...(thread ? { thread } : {}),
+        ...(quest ? { quest } : {}),
+        ...(activity ? { activity } : {}),
+        limit: this.state.limit,
+        pace: background ? "background" : "open",
+        ...(home ? { home: true } : {}),
+      });
       if ((background ? "background" : routeKey(this.state.route)) !== key) return;
       if (!answer.ok) { this.set({ error: answer.message, errorCode: answer.code, live: { state: "stale", updatedAt: this.state.live.updatedAt, message: answer.message } }); return; }
       if ("unchanged" in answer && answer.unchanged) {

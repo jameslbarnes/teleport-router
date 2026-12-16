@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { RouterMessages, type Settings } from "../server/service";
 import { LocalChats } from "../server/chats";
+import { ActivityState } from "../server/activity-state";
 import { ReadState } from "../server/read-state";
 import { FakeRouter } from "./fake-router";
 
@@ -240,13 +241,13 @@ export async function startHarness(options: { mode: "fake" | "live"; port?: numb
       }
       : new LocalChats(),
     ...(router ? { loadKey: async () => KEYS.ada, baseUrl: "https://router.test", pauseMs: 0 } : { historyDays: 14 }),
-    readState: new ReadState(readFile, now), now, settings: async () => settings, hotMs: router ? 1000 : 8000, warmMs: router ? 1500 : 20_000, questsMs: router ? 1500 : 30_000,
+    readState: new ReadState(readFile, now), activityState: new ActivityState(path.join(dir, "activity.json"), now), now, settings: async () => settings, hotMs: router ? 1000 : 8000, warmMs: router ? 1500 : 20_000, questsMs: router ? 1500 : 30_000,
   });
   const writes = new Set(["send", "shown", "undo", "publish", "remove", "questNote"]);
   const methods: Record<string, (input: never) => Promise<unknown>> = {
     sync: input => service.sync(input), send: input => service.send(input), shown: input => service.shown(input), undo: input => service.undo(input),
     publish: input => service.publish(input), remove: input => service.remove(input), read: input => service.markRead(input), people: input => service.people(input),
-    questNote: input => service.questNote(input),
+    questNote: input => service.questNote(input), badgesSeen: input => service.markBadgesSeen(input),
   };
   const server: Server = createServer(async (request, response) => {
     const url = new URL(request.url ?? "/", "http://localhost");

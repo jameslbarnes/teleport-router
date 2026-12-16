@@ -5,6 +5,7 @@ import type {
   QuestAttempt, QuestCandidate, QuestDataRequest, QuestFrontierPoint, QuestGroup, QuestMarkKind, QuestMetricSpec, QuestStage, QuestView, QuestsPayload,
 } from "../shared/contracts";
 import { alpha, initials, shortWhen, tint, type Colors } from "./format";
+import { ActivityHeaderPill } from "./activity";
 import {
   adoptCandidateHandoff, benchmarkSeries, candidateNeedsAgreement, createQuestHandoff, dataRequestHandoff, formatScore, formatScoresLine,
   logAttemptHandoff, postMarkHandoff, proposeBenchmarkHandoff, questNextStep, questTitle, reproduceCandidateHandoff, reproduceGroupMessage,
@@ -704,6 +705,7 @@ export function QuestDetailView({
           <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>· {memberCount} member{memberCount === 1 ? "" : "s"}</Text>
         </View>
       </View>
+      <ActivityHeaderPill summary={state.data?.activitySummary} scope="quests" groupId={groupId} onPress={() => store.openActivity("quests", groupId)} colors={colors} compact />
     </View>
 
     <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingBottom: 24 }}>
