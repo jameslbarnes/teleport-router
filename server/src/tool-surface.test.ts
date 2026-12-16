@@ -67,8 +67,23 @@ describe('the tool surface an agent reads', () => {
   });
 
   it('reports the same version as the plugin manifests', () => {
-    for (const manifest of ['plugins/teleport-router/.claude-plugin/plugin.json', 'plugins/teleport-router/.codex-plugin/plugin.json']) {
+    for (const manifest of [
+      'plugins/teleport-router/.claude-plugin/plugin.json',
+      'plugins/teleport-router/.codex-plugin/plugin.json',
+      'plugins/teleport-router/.antigravity-plugin/plugin.json',
+    ]) {
       expect(JSON.parse(repo(manifest)).version, manifest).toBe(ROUTER_MCP_VERSION);
     }
+  });
+
+  it('configures Antigravity plugin MCP tools with eager posting rules and write tool', () => {
+    const mcpConfig = JSON.parse(repo('plugins/teleport-router/mcp_config.json'));
+    const router = mcpConfig.mcpServers?.router;
+    expect(router?.url).toBe('https://router.teleport.computer/mcp/http?key=${ROUTER_KEY}');
+    expect(router?.variables).toEqual(
+      expect.arrayContaining([expect.objectContaining({ name: 'ROUTER_KEY' })]),
+    );
+    expect(router?.tools?.router_posting_rules).toMatchObject({ eager: true });
+    expect(router?.tools?.router_write_entry).toMatchObject({ eager: true });
   });
 });

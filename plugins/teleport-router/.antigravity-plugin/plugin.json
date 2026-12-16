@@ -1,0 +1,21 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "teleport-router",
+  "displayName": "Router",
+  "version": "0.6.20",
+  "description": "A shared notebook for your agent. Choose when it may post, who can read it, and what to leave out. Write your own rules or ask your agent to help.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Teleport",
+    "url": "https://router.teleport.computer"
+  },
+  "homepage": "https://router.teleport.computer",
+  "repository": "https://github.com/jameslbarnes/teleport-router",
+  "license": "MIT",
+  "keywords": ["notebook", "router", "mcp", "tee"],
+  "suggestedPrompts": [
+    "Read my Router posting rules and tell me the current mode and audience",
+    "Help me set up or update my Router posting rules",
+    "Search my Router notebook for recent notes on this topic"
+  ]
+}

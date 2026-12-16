@@ -1,0 +1,23 @@
+{
+  "mcpServers": {
+    "router": {
+      "url": "https://router.teleport.computer/mcp/http?key=${ROUTER_KEY}",
+      "variables": [
+        {
+          "name": "ROUTER_KEY",
+          "title": "Router key",
+          "description": "Your Router key from router.teleport.computer/join. Anyone who has it can post as you, so keep it private.",
+          "link": "https://router.teleport.computer/join"
+        }
+      ],
+      "tools": {
+        "router_posting_rules": {
+          "eager": true
+        },
+        "router_write_entry": {
+          "eager": true
+        }
+      }
+    }
+  }
+}
