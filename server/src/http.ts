@@ -10604,7 +10604,7 @@ const server = createServer(async (req, res) => {
         const metaBlock = active
           ? renderQuestShareMetaTags(active, BASE_URL).ogTags
           : '<title>Shared quest unavailable · Router</title>\n  <meta name="description" content="This shared quest brief is unavailable or has been revoked.">';
-        let rendered = htmlRaw.replace('<!-- QUEST_META -->', metaBlock);
+        let rendered = htmlRaw.replace(/<!-- QUEST_META_START -->[\s\S]*?<!-- QUEST_META_END -->/, metaBlock);
         if (keyRecovery) {
           rendered = rendered.replace(/<body\b[^>]*>/i, body => `${body}<aside role="status">${KEY_RECOVERY_MESSAGE}</aside>`);
         }
