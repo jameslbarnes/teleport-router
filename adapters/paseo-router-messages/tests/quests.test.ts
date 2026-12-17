@@ -8,9 +8,10 @@ import { RouterMessages, matchQuestAgents, normalizeQuestsPayload } from "../ser
 import { FakeRouter } from "./fake-router";
 import { KEYS } from "./harness";
 import {
-  adoptCandidateHandoff, benchmarkSeries, candidateMeasureSummary, createQuestHandoff, dataRequestHandoff,
-  logAttemptHandoff, postMarkHandoff, proposeBenchmarkHandoff, questNextStep, questTitle,
-  reproduceCandidateHandoff, reproduceGroupMessage, slugifyQuest, startQuestHandoff, updateQuestHandoff,
+  adoptCandidateHandoff, benchmarkMetricTimeline, benchmarkSeries, candidateMeasureSummary, createQuestHandoff, dataRequestHandoff,
+  formatMetricValue, formatSignedDelta, guardStatusRows, logAttemptHandoff, metricShortLabel, objectiveProgressRows, postMarkHandoff,
+  proposeBenchmarkHandoff, questNextStep, questProgressSummaryLine, questTitle, reproduceCandidateHandoff, reproduceGroupMessage,
+  slugifyQuest, startQuestHandoff, summarizeQuestLearnings, updateQuestHandoff,
 } from "../client/quest-handoff";
 import { Store, type Source } from "../client/store";
 import type { QuestCandidate, QuestView } from "../shared/contracts";
@@ -468,5 +469,96 @@ describe("quest UI helpers and prompt hand-offs", () => {
     } finally {
       cleanup();
     }
+  });
+
+  it("computes objective progress, guard status, monotonic best-so-far timelines, and categorized learnings", () => {
+    const metrics = [
+      { name: "streaming_wer_pct", label: "Word error rate (%)", better: "lower" as const, role: "objective" as const, baseline: 27.45, aim: 18 },
+      { name: "meaning_pct", label: "Meaning recovery (%)", better: "higher" as const, role: "objective" as const, baseline: 82.81, aim: 90 },
+      { name: "latency_p50_ms", label: "Turn latency p50 (ms)", better: "lower" as const, role: "objective" as const, baseline: 628, aim: 400 },
+      { name: "premature_cut_pct", label: "Premature cut rate (%)", better: "lower" as const, role: "guard" as const, baseline: 21.4, bar: 25 },
+      { name: "cue_auc", label: "Cue ROC-AUC", better: "higher" as const, role: "guard" as const, baseline: 0.858, bar: 0.82 },
+    ];
+    const paretoQuest: QuestView = {
+      ...SAMPLE_QUEST,
+      name: "streaming-pipeline",
+      benchmark: {
+        scenario: "pipeline-v1", title: "End-to-end streaming pipeline", metric: "Word error rate (%)", better: "lower",
+        baseline: 27.45, selfChecked: true, metrics,
+        selfFrontier: [
+          { noteId: "a1", handle: "ada", score: 17.65, scores: { streaming_wer_pct: 17.65, meaning_pct: 85.94, latency_p50_ms: 748, premature_cut_pct: 23.1, cue_auc: 0.8582 }, replicated: false, method: "Dual-ASR + Spec Gate" },
+          { noteId: "a2", handle: "ada", score: 18.63, scores: { streaming_wer_pct: 18.63, meaning_pct: 82.81, latency_p50_ms: 628, premature_cut_pct: 21.4, cue_auc: 0.8582 }, replicated: false, method: "CPU fast gate" },
+        ],
+        waiting: 3, disputed: 0,
+      },
+      attempts: [
+        // Newest is a worse comparison run (34.8) — must NOT pull best-so-far envelope backwards!
+        { id: "a3", handle: "ada", at: 3000, kind: "result", text: "Single-model GPU comparison", scenario: "pipeline-v1", score: 34.8, scores: { streaming_wer_pct: 34.8, meaning_pct: 76.56, latency_p50_ms: 628, premature_cut_pct: 21.4, cue_auc: 0.8582 }, status: "waiting", guardsPassed: true },
+        { id: "a2", handle: "ada", at: 2000, kind: "result", text: "CPU fast gate", scenario: "pipeline-v1", score: 18.63, scores: { streaming_wer_pct: 18.63, meaning_pct: 82.81, latency_p50_ms: 628, premature_cut_pct: 21.4, cue_auc: 0.8582 }, status: "waiting", guardsPassed: true },
+        { id: "a1", handle: "ada", at: 1500, kind: "result", text: "Dual-ASR + Spec Gate", scenario: "pipeline-v1", score: 17.65, scores: { streaming_wer_pct: 17.65, meaning_pct: 85.94, latency_p50_ms: 748, premature_cut_pct: 23.1, cue_auc: 0.8582 }, status: "waiting", guardsPassed: true },
+        // Guard-failed run with great WER must not update best-so-far envelope.
+        { id: "a-gf", handle: "ada", at: 2500, kind: "result", text: "Aggressive cutoff", scenario: "pipeline-v1", score: 14.0, scores: { streaming_wer_pct: 14.0, meaning_pct: 80.0, latency_p50_ms: 350, premature_cut_pct: 34.0, cue_auc: 0.85 }, status: "waiting", guardsPassed: false, failedGuards: ["premature_cut_pct"] },
+        { id: "dead1", handle: "ada", at: 1200, kind: "failed-attempt", text: "Fixed 500ms window cut off long pauses" },
+      ],
+      marks: [
+        { id: "f1", handle: "ada", at: 2800, mark: "finding", text: "Pause gating explains most of the WER uplift" },
+        { id: "d1", handle: "ada", at: 2200, mark: "direction", text: "Split capture from transcription stages" },
+        { id: "dead1", handle: "ada", at: 1200, mark: "failed-attempt", text: "Fixed 500ms window cut off long pauses" },
+        { id: "p1", handle: "ada", at: 1000, mark: "prior-art", text: "Prior streaming ASR benchmarks" },
+      ],
+    };
+
+    assert.equal(metricShortLabel(metrics[0]!), "Word error rate");
+    assert.equal(formatMetricValue(metrics[0]!, 17.65), "17.65%");
+    assert.equal(formatMetricValue(metrics[2]!, 628), "628 ms");
+    assert.equal(formatSignedDelta(-9.8), "−9.8");
+    assert.equal(formatSignedDelta(3.13), "+3.13");
+
+    const objs = objectiveProgressRows(paretoQuest);
+    assert.equal(objs.length, 3);
+    assert.equal(objs[0]!.current, 17.65);
+    assert.equal(objs[0]!.verified, false);
+    assert.equal(objs[0]!.goalMet, true);
+    assert.equal(objs[0]!.progress, 1);
+    assert.equal(objs[0]!.bestNoteId, "a1");
+    assert.equal(objs[1]!.current, 85.94);
+    assert.equal(objs[1]!.goalMet, false);
+    assert.ok(objs[1]!.progress! > 0.4 && objs[1]!.progress! < 0.5);
+    assert.equal(objs[2]!.current, 628);
+    assert.equal(objs[2]!.improved, false);
+
+    const guards = guardStatusRows(paretoQuest);
+    assert.equal(guards.length, 2);
+    assert.equal(guards[0]!.passing, true);
+    assert.equal(guards[0]!.passedRuns, 3);
+    assert.equal(guards[0]!.totalRuns, 4);
+    assert.equal(guards[1]!.passing, true);
+    assert.equal(guards[1]!.passedRuns, 4);
+
+    // Monotonic best-so-far envelope stays at 17.65 even after guard-failed 14.0 and comparison 34.8.
+    const tl = benchmarkMetricTimeline(paretoQuest, "streaming_wer_pct")!;
+    assert.equal(tl.bestValue, 17.65);
+    assert.deepEqual(tl.points.map(p => p.score), [27.45, 17.65, 18.63, 14.0, 34.8]);
+    assert.deepEqual(tl.points.map(p => p.bestSoFar), [27.45, 17.65, 17.65, 17.65, 17.65]);
+    assert.equal(tl.points[3]!.guardFailed, true);
+
+    // Switching objective axis to meaning_pct tracks higher-is-better envelope.
+    const tlMeaning = benchmarkMetricTimeline(paretoQuest, "meaning_pct")!;
+    assert.equal(tlMeaning.bestValue, 85.94);
+    assert.deepEqual(tlMeaning.points.map(p => p.bestSoFar), [82.81, 85.94, 85.94, 85.94, 85.94]);
+
+    // Learnings deduplicate dead1 between attempts and marks.
+    const learnings = summarizeQuestLearnings(paretoQuest);
+    assert.equal(learnings.all.length, 4);
+    assert.equal(learnings.findings.length, 1);
+    assert.equal(learnings.deadEnds.length, 1);
+    assert.equal(learnings.directions.length, 1);
+    assert.equal(learnings.priorArt.length, 1);
+
+    const digest = questProgressSummaryLine(paretoQuest);
+    assert.match(digest ?? "", /2 of 3 objectives improved/);
+    assert.match(digest ?? "", /1 of 3 goals met/);
+    assert.match(digest ?? "", /5 experiments/);
+    assert.match(digest ?? "", /1 finding/);
   });
 });
