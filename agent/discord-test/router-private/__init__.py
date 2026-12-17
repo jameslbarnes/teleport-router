@@ -121,7 +121,7 @@ def register(ctx):
                 started = await router.begin_pair(interaction)
                 # This is an ephemeral capability link. It never enters the conversational model.
                 await interaction.followup.send(
-                    f"[Connect your Router account]({started['url']})\nOpen this in the browser where you set up Router, then confirm your accounts. Keep this link to yourself; it expires in ten minutes.",
+                    f"[Connect your Router account]({started['url']})\nOpen this in the browser where you set up Router, then confirm your accounts. If an agent set Router up for you, do not open it: right-click the link above (or press and hold it), choose Copy Link, and paste it to your agent. Keep this link to yourself; it expires in ten minutes.",
                     ephemeral=True, allowed_mentions=discord.AllowedMentions.none(), suppress_embeds=True)
                 async def finish_pair():
                     try:

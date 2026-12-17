@@ -1299,12 +1299,19 @@
                 }
             } catch (err) {
                 document.title = 'Note · Router';
+                // A signed-out browser is the usual reason, above all for someone whose agent set Router up: say that
+                // first, so the page does not read as if the note were lost. Both messages are fixed text.
+                const signedIn = !!getEffectiveKey();
                 document.getElementById('content').innerHTML = `
                     <div class="error" role="alert">
-                        <p>This note is not available. It may have been deleted, it may still be waiting to publish, or it may be addressed to people or a group you are not signed in as.</p>
+                        <p>${signedIn
+                            ? 'This note is not available to the account signed in here. It may have been deleted, it may still be waiting to publish, or it may be addressed to people or a group this account is not part of.'
+                            : 'You are not signed in on this browser, so Router cannot show this note here. If it is yours, or was sent to you or to one of your groups, sign in below to see it. A note that has been deleted cannot be opened by anyone.'}</p>
                         <p><a href="/">Open the notebook</a></p>
                     </div>
-                    ${renderSignIn('Sign in with your Router key to read notes that are yours, or addressed to you or your groups.')}
+                    ${renderSignIn(signedIn
+                        ? 'Sign in with a different Router key to read notes that are yours, or addressed to you or your groups.'
+                        : 'Sign in with your Router key. If an agent set Router up for you, you do not need the key here: ask the agent to show, publish or delete this note for you. Never paste the key into a chat.')}
                 `;
                 wireSignIn();
             }
