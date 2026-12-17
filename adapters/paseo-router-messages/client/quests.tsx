@@ -7,9 +7,11 @@ import type {
 import { alpha, initials, shortWhen, tint, type Colors } from "./format";
 import { ActivityHeaderPill } from "./activity";
 import {
-  adoptCandidateHandoff, benchmarkSeries, candidateNeedsAgreement, createQuestHandoff, dataRequestHandoff, formatScore, formatScoresLine,
-  logAttemptHandoff, postMarkHandoff, proposeBenchmarkHandoff, questNextStep, questTitle, reproduceCandidateHandoff, reproduceGroupMessage,
-  serializeMetricSpecs, slugifyQuest, startQuestHandoff, updateQuestHandoff,
+  adoptCandidateHandoff, benchmarkMetricTimeline, benchmarkSeries, candidateNeedsAgreement, createQuestHandoff, dataRequestHandoff,
+  formatMetricValue, formatScore, formatScoresLine, formatSignedDelta, guardStatusRows, logAttemptHandoff, metricShortLabel,
+  objectiveProgressRows, postMarkHandoff, proposeBenchmarkHandoff, questNextStep, questProgressSummaryLine, questTitle,
+  reproduceCandidateHandoff, reproduceGroupMessage, serializeMetricSpecs, slugifyQuest, startQuestHandoff, summarizeQuestLearnings,
+  updateQuestHandoff, type GuardStatusRow, type ObjectiveProgressRow, type QuestLearningItem,
 } from "./quest-handoff";
 import { newElsewhere, type QuestNotice, type State, type Store } from "./store";
 
@@ -40,20 +42,30 @@ function ActionButton({
   </Pressable>;
 }
 
-/** Clear, column-labeled table for objectives (Baseline | Goal) and per-attempt guards (Baseline | Limit). */
+/** Clear, responsive table for objectives (Baseline | Current | Goal) and per-attempt guards (Baseline | Latest | Limit). */
 function MetricsTable({
-  metrics, fallback, colors, guardsTestID,
+  metrics, fallback, objectiveRows, guardRows, colors, guardsTestID,
 }: {
   metrics?: QuestMetricSpec[];
   fallback?: { label: string; baseline: number; better: "lower" | "higher"; noise?: number };
+  objectiveRows?: ObjectiveProgressRow[];
+  guardRows?: GuardStatusRow[];
   colors: Colors;
   guardsTestID?: string;
 }) {
+  const [tableWidth, setTableWidth] = useState(520);
+  const narrow = tableWidth < 430;
+
+  const hasProgress = !!objectiveRows?.length;
   const objectives = metrics?.filter(m => m.role === "objective") ?? [];
   const guards = metrics?.filter(m => m.role === "guard") ?? [];
+  const onBoxLayout = (e: { nativeEvent: { layout: { width: number } } }) => {
+    const w = Math.round(e.nativeEvent.layout.width);
+    if (w > 0 && Math.abs(w - tableWidth) > 8) setTableWidth(w);
+  };
 
-  if (!metrics?.length && fallback) {
-    return <View style={{ paddingHorizontal: 14, paddingVertical: 12, borderRadius: 8, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1, gap: 6 }}>
+  if (!hasProgress && !metrics?.length && fallback) {
+    return <View onLayout={onBoxLayout} style={{ paddingHorizontal: 14, paddingVertical: 12, borderRadius: 8, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1, gap: 6 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
         <Text style={{ flex: 1, fontSize: 12, fontWeight: "600", color: colors.foregroundMuted, textTransform: "uppercase", letterSpacing: 0.5 }}>Metric</Text>
         <Text style={{ width: 110, textAlign: "right", fontSize: 12, fontWeight: "600", color: colors.foregroundMuted, textTransform: "uppercase", letterSpacing: 0.5 }}>Baseline</Text>
@@ -70,47 +82,201 @@ function MetricsTable({
     </View>;
   }
 
-  return <View style={{ paddingHorizontal: 14, paddingVertical: 12, borderRadius: 8, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1, gap: 14 }}>
-    {objectives.length > 0 && <View style={{ gap: 6 }}>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
-        <Text style={{ flex: 1, fontSize: 12, fontWeight: "600", color: colors.foregroundMuted, textTransform: "uppercase", letterSpacing: 0.5 }}>
-          {objectives.length > 1 ? "Objectives (Pareto)" : "Objective"}
+  const showObjectives = hasProgress ? objectiveRows! : objectives.map(m => ({
+    spec: m, baseline: m.baseline, current: undefined, verified: false, goal: m.aim, delta: undefined,
+    improved: false, goalMet: false, progress: undefined, bestNoteId: undefined, bestHandle: undefined,
+  }));
+  const showGuards = guardRows?.length
+    ? guardRows
+    : guards.map(m => ({
+      spec: m, baseline: m.baseline, limit: m.bar ?? m.baseline, current: undefined,
+      verified: false, passing: undefined, passedRuns: 0, totalRuns: 0,
+    }));
+
+  const showCurrentCol = hasProgress;
+  const colW = narrow ? 64 : 78;
+
+  return <View onLayout={onBoxLayout} style={{ paddingHorizontal: 14, paddingVertical: 12, borderRadius: 8, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1, gap: 14 }}>
+    {showObjectives.length > 0 && <View style={{ gap: 6 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+        <Text style={{ flex: 1, fontSize: 11.5, fontWeight: "600", color: colors.foregroundMuted, textTransform: "uppercase", letterSpacing: 0.5 }}>
+          {showObjectives.length > 1 ? "Objectives (Pareto)" : "Objective"}
         </Text>
-        <Text style={{ width: 84, textAlign: "right", fontSize: 12, fontWeight: "600", color: colors.foregroundMuted, textTransform: "uppercase", letterSpacing: 0.5 }}>Baseline</Text>
-        <Text style={{ width: 84, textAlign: "right", fontSize: 12, fontWeight: "600", color: colors.foregroundMuted, textTransform: "uppercase", letterSpacing: 0.5 }}>Goal</Text>
+        {!narrow && <>
+          <Text style={{ width: colW, textAlign: "right", fontSize: 11.5, fontWeight: "600", color: colors.foregroundMuted, textTransform: "uppercase", letterSpacing: 0.5 }}>Baseline</Text>
+          {showCurrentCol && <Text style={{ width: colW + 12, textAlign: "right", fontSize: 11.5, fontWeight: "600", color: colors.foregroundMuted, textTransform: "uppercase", letterSpacing: 0.5 }}>Current</Text>}
+          <Text style={{ width: colW, textAlign: "right", fontSize: 11.5, fontWeight: "600", color: colors.foregroundMuted, textTransform: "uppercase", letterSpacing: 0.5 }}>Goal</Text>
+        </>}
       </View>
-      {objectives.map(m => <View key={m.name} style={{ flexDirection: "row", alignItems: "baseline", gap: 12, paddingTop: 8, borderTopWidth: 1, borderColor: colors.border }}>
-        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-          <Text style={{ fontSize: 14.5, lineHeight: 20, fontWeight: "500", color: colors.foreground }}>{m.label}</Text>
-          <Text style={{ fontSize: 12.5, color: colors.foregroundMuted }}>{m.better === "lower" ? "Lower is better" : "Higher is better"}</Text>
-        </View>
-        <Text style={{ width: 84, textAlign: "right", fontFamily: mono, fontSize: 15, fontWeight: "600", color: colors.foreground }}>
-          {formatScore(m.baseline)}
-        </Text>
-        <Text style={{ width: 84, textAlign: "right", fontFamily: mono, fontSize: 15, color: colors.foregroundMuted }}>
-          {m.aim !== undefined ? `${m.better === "lower" ? "≤" : "≥"} ${formatScore(m.aim)}` : "—"}
-        </Text>
-      </View>)}
+      {showObjectives.map(row => {
+        const m = row.spec;
+        const currColor = row.current === undefined
+          ? colors.foregroundMuted
+          : row.improved
+            ? (row.verified ? (colors.statusSuccess || colors.accent) : colors.statusWarning)
+            : colors.foreground;
+        const barColor = row.verified
+          ? (colors.statusSuccess || colors.accent)
+          : colors.statusWarning;
+        const goalText = row.goal !== undefined ? `${m.better === "lower" ? "≤" : "≥"} ${formatScore(row.goal)}` : "—";
+        const deltaText = row.delta !== undefined && Math.abs(row.delta) > 1e-9 ? formatSignedDelta(row.delta) : null;
+
+        if (narrow) {
+          return <View key={m.name} style={{ paddingTop: 9, borderTopWidth: 1, borderColor: colors.border, gap: 5 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <Text style={{ flex: 1, minWidth: 0, fontSize: 14, lineHeight: 19, fontWeight: "500", color: colors.foreground }}>{m.label}</Text>
+              {row.goalMet && <Text style={{ fontSize: 11, fontWeight: "600", color: barColor }}>✓ goal met</Text>}
+            </View>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "baseline", gap: 10 }}>
+              {row.baseline !== undefined && <Text style={{ fontSize: 12.5, color: colors.foregroundMuted }}>
+                Base <Text style={{ fontFamily: mono, color: colors.foreground }}>{formatScore(row.baseline)}</Text>
+              </Text>}
+              {showCurrentCol && <Text style={{ fontSize: 12.5, color: colors.foregroundMuted }}>
+                Now <Text style={{ fontFamily: mono, fontWeight: "700", color: currColor }}>{row.current !== undefined ? formatScore(row.current) : "—"}</Text>
+                {deltaText ? <Text style={{ fontFamily: mono, fontSize: 11.5, color: currColor }}>{` (${deltaText})`}</Text> : null}
+              </Text>}
+              {row.goal !== undefined && <Text style={{ fontSize: 12.5, color: colors.foregroundMuted }}>
+                Goal <Text style={{ fontFamily: mono, color: colors.foreground }}>{goalText}</Text>
+              </Text>}
+            </View>
+            {showCurrentCol && row.progress !== undefined && <View style={{ height: 3, borderRadius: 2, backgroundColor: colors.border, overflow: "hidden", marginTop: 1 }}>
+              <View style={{ width: `${Math.round(row.progress * 100)}%` as `${number}%`, height: "100%", borderRadius: 2, backgroundColor: barColor }} />
+            </View>}
+          </View>;
+        }
+
+        return <View key={m.name} style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingTop: 9, borderTopWidth: 1, borderColor: colors.border }}>
+          <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <Text style={{ fontSize: 14, lineHeight: 19, fontWeight: "500", color: colors.foreground }}>{m.label}</Text>
+              {row.goalMet && <Text style={{ fontSize: 11, fontWeight: "600", color: barColor }}>✓ goal met</Text>}
+            </View>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>{m.better === "lower" ? "Lower is better" : "Higher is better"}</Text>
+              {showCurrentCol && row.progress !== undefined && <View style={{ flex: 1, maxWidth: 120, height: 3, borderRadius: 2, backgroundColor: colors.border, overflow: "hidden" }}>
+                <View style={{ width: `${Math.round(row.progress * 100)}%` as `${number}%`, height: "100%", borderRadius: 2, backgroundColor: barColor }} />
+              </View>}
+            </View>
+          </View>
+          <Text style={{ width: colW, textAlign: "right", fontFamily: mono, fontSize: 14, color: colors.foregroundMuted }}>
+            {row.baseline !== undefined ? formatScore(row.baseline) : "—"}
+          </Text>
+          {showCurrentCol && <View style={{ width: colW + 12, alignItems: "flex-end", gap: 1 }}>
+            <Text style={{ fontFamily: mono, fontSize: 14.5, fontWeight: "700", color: currColor }}>
+              {row.current !== undefined ? formatScore(row.current) : "—"}
+            </Text>
+            {deltaText && <Text style={{ fontFamily: mono, fontSize: 11, color: currColor }}>
+              {deltaText}
+            </Text>}
+          </View>}
+          <Text style={{ width: colW, textAlign: "right", fontFamily: mono, fontSize: 14, color: colors.foregroundMuted }}>
+            {goalText}
+          </Text>
+        </View>;
+      })}
     </View>}
 
-    {guards.length > 0 && <View testID={guardsTestID} style={{ gap: 6, ...(objectives.length > 0 ? { paddingTop: 12, borderTopWidth: 1, borderColor: colors.border } : {}) }}>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
-        <Text style={{ flex: 1, fontSize: 12, fontWeight: "600", color: colors.foregroundMuted, textTransform: "uppercase", letterSpacing: 0.5 }}>
+    {showGuards.length > 0 && <View testID={guardsTestID} style={{ gap: 6, ...(showObjectives.length > 0 ? { paddingTop: 12, borderTopWidth: 1, borderColor: colors.border } : {}) }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+        <Text style={{ flex: 1, fontSize: 11.5, fontWeight: "600", color: colors.foregroundMuted, textTransform: "uppercase", letterSpacing: 0.5 }}>
           Guards (every run must pass)
         </Text>
-        <Text style={{ width: 84, textAlign: "right", fontSize: 12, fontWeight: "600", color: colors.foregroundMuted, textTransform: "uppercase", letterSpacing: 0.5 }}>Baseline</Text>
-        <Text style={{ width: 84, textAlign: "right", fontSize: 12, fontWeight: "600", color: colors.foregroundMuted, textTransform: "uppercase", letterSpacing: 0.5 }}>Limit</Text>
+        {!narrow && <>
+          <Text style={{ width: colW, textAlign: "right", fontSize: 11.5, fontWeight: "600", color: colors.foregroundMuted, textTransform: "uppercase", letterSpacing: 0.5 }}>Baseline</Text>
+          {showCurrentCol && <Text style={{ width: colW + 12, textAlign: "right", fontSize: 11.5, fontWeight: "600", color: colors.foregroundMuted, textTransform: "uppercase", letterSpacing: 0.5 }}>Latest</Text>}
+          <Text style={{ width: colW, textAlign: "right", fontSize: 11.5, fontWeight: "600", color: colors.foregroundMuted, textTransform: "uppercase", letterSpacing: 0.5 }}>Limit</Text>
+        </>}
       </View>
-      {guards.map(m => <View key={m.name} style={{ flexDirection: "row", alignItems: "baseline", gap: 12, paddingTop: 8, borderTopWidth: 1, borderColor: colors.border }}>
-        <Text style={{ flex: 1, minWidth: 0, fontSize: 14.5, lineHeight: 20, fontWeight: "500", color: colors.foreground }}>{m.label}</Text>
-        <Text style={{ width: 84, textAlign: "right", fontFamily: mono, fontSize: 14.5, color: colors.foregroundMuted }}>
-          {formatScore(m.baseline)}
-        </Text>
-        <Text style={{ width: 84, textAlign: "right", fontFamily: mono, fontSize: 15, fontWeight: "600", color: colors.foreground }}>
-          {`${m.better === "lower" ? "≤" : "≥"} ${formatScore(m.bar ?? m.baseline)}`}
-        </Text>
-      </View>)}
+      {showGuards.map(row => {
+        const m = row.spec;
+        const limitText = `${m.better === "lower" ? "≤" : "≥"} ${formatScore(row.limit)}`;
+        const statusColor = row.passing === true
+          ? (colors.statusSuccess || colors.accent)
+          : row.passing === false
+            ? colors.statusDanger
+            : colors.foregroundMuted;
+        const statusMark = row.passing === true ? "✓" : row.passing === false ? "✕" : "";
+
+        if (narrow) {
+          return <View key={m.name} style={{ paddingTop: 9, borderTopWidth: 1, borderColor: colors.border, gap: 4 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <Text style={{ flex: 1, minWidth: 0, fontSize: 14, lineHeight: 19, fontWeight: "500", color: colors.foreground }}>{m.label}</Text>
+              {statusMark ? <Text style={{ fontSize: 11.5, fontWeight: "600", color: statusColor }}>{statusMark} {row.passing ? "pass" : "fail"}</Text> : null}
+            </View>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "baseline", gap: 10 }}>
+              <Text style={{ fontSize: 12.5, color: colors.foregroundMuted }}>
+                Base <Text style={{ fontFamily: mono, color: colors.foreground }}>{formatScore(row.baseline)}</Text>
+              </Text>
+              {showCurrentCol && <Text style={{ fontSize: 12.5, color: colors.foregroundMuted }}>
+                Latest <Text style={{ fontFamily: mono, fontWeight: "600", color: statusColor }}>{row.current !== undefined ? formatScore(row.current) : "—"}</Text>
+              </Text>}
+              <Text style={{ fontSize: 12.5, color: colors.foregroundMuted }}>
+                Limit <Text style={{ fontFamily: mono, fontWeight: "600", color: colors.foreground }}>{limitText}</Text>
+              </Text>
+              {row.totalRuns > 0 && <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>({row.passedRuns}/{row.totalRuns} runs)</Text>}
+            </View>
+          </View>;
+        }
+
+        return <View key={m.name} style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingTop: 9, borderTopWidth: 1, borderColor: colors.border }}>
+          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+            <Text style={{ fontSize: 14, lineHeight: 19, fontWeight: "500", color: colors.foreground }}>{m.label}</Text>
+            {row.totalRuns > 0 && <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>{row.passedRuns}/{row.totalRuns} runs pass</Text>}
+          </View>
+          <Text style={{ width: colW, textAlign: "right", fontFamily: mono, fontSize: 14, color: colors.foregroundMuted }}>
+            {formatScore(row.baseline)}
+          </Text>
+          {showCurrentCol && <Text style={{ width: colW + 12, textAlign: "right", fontFamily: mono, fontSize: 14, fontWeight: "600", color: statusColor }}>
+            {row.current !== undefined ? `${formatScore(row.current)}${statusMark ? ` ${statusMark}` : ""}` : "—"}
+          </Text>}
+          <Text style={{ width: colW, textAlign: "right", fontFamily: mono, fontSize: 14, fontWeight: "600", color: colors.foreground }}>
+            {limitText}
+          </Text>
+        </View>;
+      })}
     </View>}
+  </View>;
+}
+
+/** Human-labeled score pills for multi-metric frontier & attempt rows (replaces raw snake_case lines). */
+function MetricPills({
+  metrics, scores, fallbackScore, noteId, bestByMetric, failedGuards, colors,
+}: {
+  metrics: QuestMetricSpec[];
+  scores?: Record<string, number>;
+  fallbackScore?: number;
+  noteId?: string;
+  bestByMetric?: Map<string, string>;
+  failedGuards?: string[];
+  colors: Colors;
+}) {
+  const objectives = metrics.filter(m => m.role === "objective");
+  const failedSet = new Set(failedGuards ?? []);
+  const failedGuardSpecs = metrics.filter(m => m.role === "guard" && failedSet.has(m.name));
+  const shown = scores ? [...objectives, ...failedGuardSpecs].filter(m => m.name in scores) : [];
+  if (!shown.length) {
+    if (fallbackScore === undefined) return null;
+    return <Text style={{ fontFamily: mono, fontSize: 13, fontWeight: "600", color: colors.foreground }}>{formatScore(fallbackScore)}</Text>;
+  }
+  return <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+    {shown.map(m => {
+      const val = scores![m.name]!;
+      const isFailed = m.role === "guard" && failedSet.has(m.name);
+      const isBest = !isFailed && !!noteId && bestByMetric?.get(m.name) === noteId;
+      const borderColor = isFailed ? colors.statusDanger : isBest ? (colors.statusSuccess || colors.accent) : colors.border;
+      const bg = isFailed
+        ? alpha(colors.statusDanger, 0.1, colors.surface1)
+        : isBest
+          ? alpha(colors.statusSuccess || colors.accent, 0.1, colors.surface1)
+          : colors.surface0;
+      const valColor = isFailed ? colors.statusDanger : isBest ? (colors.statusSuccess || colors.accent) : colors.foreground;
+      return <View key={m.name} style={{ flexDirection: "row", alignItems: "baseline", gap: 5, paddingHorizontal: 7, paddingVertical: 3, borderRadius: 5, borderWidth: 1, borderColor, backgroundColor: bg }}>
+        <Text style={{ fontSize: 11.5, color: isFailed ? colors.statusDanger : colors.foregroundMuted }}>{metricShortLabel(m)}</Text>
+        <Text style={{ fontFamily: mono, fontSize: 12, fontWeight: isBest || isFailed ? "700" : "600", color: valColor }}>
+          {formatMetricValue(m, val)}
+        </Text>
+      </View>;
+    })}
   </View>;
 }
 
@@ -144,16 +310,18 @@ function MiniSparkline({ points, color }: { points: number[]; color: string }) {
 
 /** Compact 2D Pareto scatter plot (web only) when a benchmark declares exactly two objective axes. */
 function ParetoChart({ quest, objectives, colors }: { quest: QuestView; objectives: QuestMetricSpec[]; colors: Colors }) {
+  const [chartWidth, setChartWidth] = useState(440);
   if (Platform.OS !== "web" || objectives.length !== 2) return null;
   const b = quest.benchmark;
   if (!b) return null;
   const [mx, my] = objectives as [QuestMetricSpec, QuestMetricSpec];
   const scored = quest.attempts.filter(a => a.kind === "result" && a.scenario === b.scenario && a.scores && a.status !== "disputed");
   const pts = [
-    { x: mx.baseline, y: my.baseline, kind: "baseline" as const },
+    { x: mx.baseline, y: my.baseline, kind: "baseline" as const, label: "Baseline" },
     ...scored.map(a => ({
       x: a.scores![mx.name]!,
       y: a.scores![my.name]!,
+      label: a.text.split(/\r?\n/)[0] || a.text,
       kind: a.guardsPassed === false
         ? "guard-failed" as const
         : a.onFrontier
@@ -172,7 +340,8 @@ function ParetoChart({ quest, objectives, colors }: { quest: QuestView; objectiv
   const minX = Math.min(...xs) - padX, maxX = Math.max(...xs) + padX, spanX = maxX - minX || 1;
   const minY = Math.min(...ys) - padY, maxY = Math.max(...ys) + padY, spanY = maxY - minY || 1;
 
-  const w = 316, h = 128, left = 34, right = 12, top = 12, bottom = 22;
+  const w = Math.max(260, Math.min(540, chartWidth));
+  const h = 152, left = 42, right = 16, top = 16, bottom = 26;
   const plotW = w - left - right, plotH = h - top - bottom;
   const px = (v: number) => left + ((v - minX) / spanX) * plotW;
   const py = (v: number) => top + (1 - (v - minY) / spanY) * plotH;
@@ -183,114 +352,262 @@ function ParetoChart({ quest, objectives, colors }: { quest: QuestView; objectiv
   const selfLine = selfPts.length >= 2 ? selfPts.map(p => `${px(p.x).toFixed(1)},${py(p.y).toFixed(1)}`).join(" ") : "";
   const accent = colors.statusSuccess || colors.accent;
 
-  return <View testID="router-quest-pareto-chart" style={{ marginTop: 8, width: "100%", maxWidth: 520, alignSelf: "center" }}>
-    {createElement("svg", { width: "100%", height: h, viewBox: `0 0 ${w} ${h}`, preserveAspectRatio: "xMidYMid meet", style: { display: "block" } },
+  return <View testID="router-quest-pareto-chart" style={{ marginTop: 8, width: "100%" }}
+    onLayout={e => { const nextW = Math.round(e.nativeEvent.layout.width); if (nextW >= 220 && Math.abs(nextW - chartWidth) > 4) setChartWidth(nextW); }}>
+    {createElement("svg", { width: w, height: h, viewBox: `0 0 ${w} ${h}`, preserveAspectRatio: "xMidYMid meet", style: { display: "block", width: "100%", maxWidth: w, height: h } },
       createElement("line", { x1: left, y1: h - bottom, x2: w - right, y2: h - bottom, stroke: colors.border, strokeWidth: 1 }),
       createElement("line", { x1: left, y1: top, x2: left, y2: h - bottom, stroke: colors.border, strokeWidth: 1 }),
       frontierLine ? createElement("polyline", { points: frontierLine, fill: "none", stroke: accent, strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round" }) : null,
       selfLine ? createElement("polyline", { points: selfLine, fill: "none", stroke: colors.statusWarning, strokeWidth: 1.6, strokeDasharray: "4 3" }) : null,
       ...pts.map((p, idx) => createElement("circle", {
         key: idx, cx: px(p.x), cy: py(p.y),
-        r: p.kind === "frontier" || p.kind === "self-frontier" ? 4.2 : 3.2,
+        r: p.kind === "frontier" || p.kind === "self-frontier" ? 4.5 : 3.5,
         fill: p.kind === "frontier" ? accent
           : p.kind === "self-frontier" ? colors.statusWarning
           : p.kind === "guard-failed" ? colors.statusDanger
           : p.kind === "baseline" ? colors.foregroundMuted
-          : alpha(colors.foregroundMuted, 0.5, colors.border),
-      })),
-      createElement("text", { x: left + plotW / 2, y: h - 5, fill: colors.foregroundMuted, fontSize: 10, textAnchor: "middle" }, `${mx.name} (${mx.better})`),
-      createElement("text", { x: 4, y: top + 8, fill: colors.foregroundMuted, fontSize: 9.5 }, my.name),
+          : colors.surface0,
+        stroke: p.kind === "other" ? colors.foregroundMuted : colors.surface0,
+        strokeWidth: 1.5,
+      }, createElement("title", null, `${p.label}: ${metricShortLabel(mx)} ${formatMetricValue(mx, p.x)}, ${metricShortLabel(my)} ${formatMetricValue(my, p.y)}`))),
+      createElement("text", { x: left + plotW / 2, y: h - 6, fill: colors.foregroundMuted, fontSize: 10.5, textAnchor: "middle" }, `${metricShortLabel(mx)} (${mx.better})`),
+      createElement("text", { x: 6, y: top + 9, fill: colors.foregroundMuted, fontSize: 10 }, metricShortLabel(my)),
     )}
   </View>;
 }
 
 function FrontierSection({
-  metrics, frontier, selfFrontier, onOpenNote, colors,
+  metrics, objectiveRows, guardRows, chart, frontier, selfFrontier, onOpenNote, colors,
 }: {
-  metrics: QuestMetricSpec[]; frontier?: QuestFrontierPoint[]; selfFrontier?: QuestFrontierPoint[]; onOpenNote(id: string): void; colors: Colors;
+  metrics: QuestMetricSpec[];
+  objectiveRows: ObjectiveProgressRow[];
+  guardRows: GuardStatusRow[];
+  chart?: ReactNode;
+  frontier?: QuestFrontierPoint[];
+  selfFrontier?: QuestFrontierPoint[];
+  onOpenNote(id: string): void;
+  colors: Colors;
 }) {
-  const objectives = metrics.filter(m => m.role === "objective");
-  const guards = metrics.filter(m => m.role === "guard");
+  const bestByMetric = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const r of objectiveRows) {
+      if (r.bestNoteId) map.set(r.spec.name, r.bestNoteId);
+    }
+    return map;
+  }, [objectiveRows]);
+
   const renderRows = (rows: QuestFrontierPoint[], label: string, tone: string, testId: string) => (
-    <View testID={testId} style={{ marginTop: 4, gap: 4 }}>
-      <Text style={{ fontSize: 11, fontWeight: "600", letterSpacing: 0.4, color: tone, textTransform: "uppercase" }}>{label}</Text>
+    <View testID={testId} style={{ marginTop: 2, gap: 6 }}>
+      <Text style={{ fontSize: 11.5, fontWeight: "600", letterSpacing: 0.4, color: tone, textTransform: "uppercase" }}>{label}</Text>
       {rows.slice(0, 6).map(p => (
         <Pressable key={p.noteId} accessibilityRole="button" onPress={() => onOpenNote(p.noteId)}
-          style={(s) => ({ paddingVertical: 5, paddingHorizontal: 7, borderRadius: 6, backgroundColor: (s as { hovered?: boolean }).hovered ? colors.surface2 : colors.surface1, gap: 2 })}>
-          <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.foreground }}>
-            {formatScoresLine(objectives, p.scores, p.score)}
-          </Text>
-          <Text numberOfLines={1} style={{ fontSize: 11.5, color: colors.foregroundMuted }}>
-            @{p.handle}{p.replicated ? " · replicated" : ""} · {p.method}
-          </Text>
+          style={(s) => ({
+            paddingVertical: 9, paddingHorizontal: 10, borderRadius: 8,
+            borderWidth: 1, borderColor: colors.border,
+            backgroundColor: (s as { hovered?: boolean }).hovered ? colors.surface2 : colors.surface1,
+            gap: 6,
+          })}>
+          <View style={{ flexDirection: "row", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
+            <Text numberOfLines={2} style={{ flex: 1, minWidth: 0, fontSize: 13.5, lineHeight: 19, fontWeight: "500", color: colors.foreground }}>
+              {p.method || "Scored run"}
+            </Text>
+            <Text style={{ fontSize: 12, color: colors.foregroundMuted, flexShrink: 0 }}>@{p.handle}{p.replicated ? " · replicated" : ""} ↗</Text>
+          </View>
+          <MetricPills metrics={metrics} scores={p.scores} fallbackScore={p.score} noteId={p.noteId} bestByMetric={bestByMetric} colors={colors} />
         </Pressable>
       ))}
     </View>
   );
 
-  return <View testID="router-quest-metrics" style={{ marginTop: 10, gap: 14 }}>
-    <MetricsTable metrics={metrics} colors={colors} guardsTestID="router-quest-metric-guards" />
-    {frontier && frontier.length > 0 && renderRows(frontier, `Pareto frontier · ${frontier.length}`, colors.statusSuccess || colors.accent, "router-quest-frontier")}
+  return <View testID="router-quest-metrics" style={{ marginTop: 8, gap: 14 }}>
+    <MetricsTable metrics={metrics} objectiveRows={objectiveRows} guardRows={guardRows} colors={colors} guardsTestID="router-quest-metric-guards" />
+    {chart}
+    {frontier && frontier.length > 0 && renderRows(frontier, `Best trade-offs (Pareto frontier · ${frontier.length})`, colors.statusSuccess || colors.accent, "router-quest-frontier")}
     {selfFrontier && selfFrontier.length > 0 && renderRows(selfFrontier, `Self-checked frontier · ${selfFrontier.length} (unverified, 0 pts)`, colors.statusWarning, "router-quest-self-frontier")}
   </View>;
 }
 
-/** Full benchmark trend chart with optional noise band and dashed aim line (inspired by Astra's detail mockup). */
+/**
+ * Responsive, pixel-crisp benchmark progress chart (never distorts circles or text).
+ * Plots the monotonic best-so-far envelope alongside individual run dots so a worse comparison run
+ * never looks like a regression, and lets users switch between Pareto objectives.
+ */
 function BenchmarkChart({ quest, colors }: { quest: QuestView; colors: Colors }) {
   const b = quest.benchmark;
-  const series = useMemo(() => benchmarkSeries(quest), [quest]);
-  if (!b || series.length < 2) return null;
-  const candidate = quest.candidates.find(c => c.fields.scenario === b.scenario);
-  const noise = candidate?.fields.noise ?? b.minGain ?? 0;
-  const vals = series.map(p => p.score);
-  if (quest.aim !== undefined) vals.push(quest.aim);
+  const objectives = useMemo(() => b?.metrics?.filter(m => m.role === "objective") ?? [], [b?.metrics]);
+  const [selectedMetric, setSelectedMetric] = useState<string | undefined>(objectives[0]?.name);
+  const [chartWidth, setChartWidth] = useState(440);
+
+  useEffect(() => {
+    if (objectives.length && (!selectedMetric || !objectives.some(m => m.name === selectedMetric))) {
+      setSelectedMetric(objectives[0]!.name);
+    }
+  }, [objectives, selectedMetric]);
+
+  const timeline = useMemo(() => benchmarkMetricTimeline(quest, selectedMetric), [quest, selectedMetric]);
+  if (!b || !timeline) return null;
+
+  const { points, better, goal, bestValue, noise, shortLabel } = timeline;
+  const vals = points.flatMap(p => [p.score, p.bestSoFar]);
+  if (goal !== undefined) vals.push(goal);
   const rawMin = Math.min(...vals) - noise;
   const rawMax = Math.max(...vals) + noise;
-  const padVal = (rawMax - rawMin) * 0.14 || 1;
+  const padVal = (rawMax - rawMin) * 0.16 || 1;
   const min = rawMin - padVal, max = rawMax + padVal, span = max - min || 1;
 
   if (Platform.OS !== "web") {
-    return <View style={{ marginTop: 6, flexDirection: "row", alignItems: "flex-end", gap: 4, height: 48 }}>
-      {series.map((p, idx) => {
-        const pct = Math.max(12, Math.round(((p.score - min) / span) * 100));
+    return <View testID="router-quest-chart" style={{ marginTop: 8, flexDirection: "row", alignItems: "flex-end", gap: 4, height: 48 }}>
+      {points.map((p, idx) => {
+        const pct = Math.max(12, Math.round(((p.bestSoFar - min) / span) * 100));
         return <View key={idx} style={{ flex: 1, height: `${pct}%`, borderRadius: 3, backgroundColor: p.checked ? colors.accent : alpha(colors.accent, 0.45, colors.border) }} />;
       })}
     </View>;
   }
 
-  const w = 316, h = 112, left = 6, right = 42, top = 14, bottom = 18;
-  const plotW = w - left - right, plotH = h - top - bottom;
-  const xOf = (i: number) => left + (series.length === 1 ? plotW / 2 : (i / (series.length - 1)) * plotW);
+  const svgW = Math.max(240, chartWidth - 24);
+  const h = 152;
+  const left = 46;
+  const right = 68;
+  const top = 16;
+  const bottom = 24;
+  const plotW = Math.max(80, svgW - left - right);
+  const plotH = h - top - bottom;
+  const xOf = (i: number) => left + (points.length === 1 ? plotW / 2 : (i / (points.length - 1)) * plotW);
   const yOf = (v: number) => top + (1 - (v - min) / span) * plotH;
 
-  const linePts = series.map((p, i) => `${xOf(i).toFixed(1)},${yOf(p.score).toFixed(1)}`).join(" ");
+  const anyCheckedAttempt = points.some(p => !p.isBaseline && p.checked && !p.guardFailed);
+  const envelopeColor = anyCheckedAttempt ? (colors.statusSuccess || colors.accent) : colors.statusWarning;
+  const envelopePts = points.map((p, i) => `${xOf(i).toFixed(1)},${yOf(p.bestSoFar).toFixed(1)}`).join(" ");
   const bandPts = noise > 0
     ? [
-      ...series.map((p, i) => `${xOf(i).toFixed(1)},${yOf(p.score + noise).toFixed(1)}`),
-      ...[...series].reverse().map((p, ri) => `${xOf(series.length - 1 - ri).toFixed(1)},${yOf(p.score - noise).toFixed(1)}`),
+      ...points.map((p, i) => `${xOf(i).toFixed(1)},${yOf(p.bestSoFar + noise).toFixed(1)}`),
+      ...[...points].reverse().map((p, ri) => `${xOf(points.length - 1 - ri).toFixed(1)},${yOf(p.bestSoFar - noise).toFixed(1)}`),
     ].join(" ")
     : "";
-  const first = series[0]!, last = series.at(-1)!;
-  const aimY = quest.aim !== undefined ? yOf(quest.aim) : null;
-  const stroke = colors.statusSuccess || colors.accent;
 
-  return <View testID="router-quest-chart" style={{ marginTop: 6 }}>
-    {createElement("svg", { width: "100%", height: h, viewBox: `0 0 ${w} ${h}`, preserveAspectRatio: "none", style: { display: "block" } },
-      // Subtle grid baseline
-      createElement("line", { x1: left, y1: h - bottom, x2: w - right, y2: h - bottom, stroke: colors.border, strokeWidth: 1 }),
-      // Noise band
-      bandPts ? createElement("polygon", { points: bandPts, fill: alpha(stroke, 0.16, colors.surface2) }) : null,
-      // Aim dashed line
-      aimY !== null ? createElement("line", { x1: left, y1: aimY, x2: w - right, y2: aimY, stroke: colors.foregroundMuted, strokeWidth: 1, strokeDasharray: "4 4" }) : null,
-      aimY !== null ? createElement("text", { x: w - right + 4, y: aimY + 3, fill: colors.foregroundMuted, fontSize: 10 }, `Aim ${formatScore(quest.aim!)}`) : null,
-      // Score line
-      createElement("polyline", { points: linePts, fill: "none", stroke, strokeWidth: 2.2, strokeLinecap: "round", strokeLinejoin: "round" }),
-      // Start and end dots + labels
-      createElement("circle", { cx: xOf(0), cy: yOf(first.score), r: 3.5, fill: stroke }),
-      createElement("text", { x: xOf(0), y: Math.max(10, yOf(first.score) - 6), fill: colors.foreground, fontSize: 10.5, fontWeight: "600" }, formatScore(first.score)),
-      createElement("circle", { cx: xOf(series.length - 1), cy: yOf(last.score), r: 3.8, fill: last.checked ? stroke : colors.statusWarning }),
-      createElement("text", { x: Math.min(w - right + 4, xOf(series.length - 1) + 5), y: yOf(last.score) + 3, fill: colors.foreground, fontSize: 10.5, fontWeight: "700" }, formatScore(last.score)),
-    )}
+  const aimY = goal !== undefined ? yOf(goal) : null;
+  const bestY = bestValue !== undefined ? yOf(bestValue) : null;
+  // Avoid overlapping right-side labels when Best and Goal sit within 14px vertically.
+  let bestLabelY = bestY;
+  let aimLabelY = aimY;
+  if (bestLabelY !== null && aimLabelY !== null && Math.abs(bestLabelY - aimLabelY) < 14) {
+    if (bestLabelY <= aimLabelY) {
+      bestLabelY = Math.max(top + 6, aimLabelY - 14);
+      aimLabelY = Math.min(h - bottom - 2, bestLabelY + 14);
+    } else {
+      aimLabelY = Math.max(top + 6, bestLabelY - 14);
+      bestLabelY = Math.min(h - bottom - 2, aimLabelY + 14);
+    }
+  }
+
+  const hasComparison = points.some(p => !p.isBaseline && !p.isNewBest && !p.isFrontier && !p.guardFailed);
+  const hasGuardFailed = points.some(p => p.guardFailed);
+  const yTicks = [max - padVal * 0.4, (min + max) / 2, min + padVal * 0.4];
+  const fmtTick = (v: number) => {
+    const absSpan = Math.abs(max - min);
+    const digits = absSpan >= 20 ? 0 : absSpan >= 2 ? 1 : absSpan >= 0.2 ? 2 : 3;
+    return String(Number(v.toFixed(digits)));
+  };
+  const runCount = points.filter(p => !p.isBaseline).length;
+
+  return <View testID="router-quest-chart" style={{ marginTop: 8, gap: 8, width: "100%" }}
+    onLayout={e => { const nextW = Math.round(e.nativeEvent.layout.width); if (nextW >= 220 && Math.abs(nextW - chartWidth) > 4) setChartWidth(nextW); }}>
+    {objectives.length > 1 && <View testID="router-quest-chart-tabs" style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+      {objectives.map(m => {
+        const active = m.name === timeline.metricName;
+        return <Pressable key={m.name} testID={`router-quest-chart-tab-${m.name}`} accessibilityRole="button"
+          onPress={() => setSelectedMetric(m.name)}
+          style={{
+            paddingHorizontal: 9, paddingVertical: 4, borderRadius: 999, borderWidth: 1,
+            borderColor: active ? colors.foreground : colors.border,
+            backgroundColor: active ? colors.surface2 : "transparent",
+          }}>
+          <Text style={{ fontSize: 12, fontWeight: active ? "600" : "400", color: active ? colors.foreground : colors.foregroundMuted }}>
+            {metricShortLabel(m)}
+          </Text>
+        </Pressable>;
+      })}
+    </View>}
+
+    <View style={{ paddingHorizontal: 12, paddingVertical: 10, borderRadius: 8, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1, gap: 6 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+        <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.foreground }}>
+          {shortLabel} <Text style={{ fontWeight: "400", color: colors.foregroundMuted }}>({better} is better)</Text>
+        </Text>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+          <Text style={{ fontSize: 11.5, color: envelopeColor }}>━ Best so far</Text>
+          {hasComparison && <Text style={{ fontSize: 11.5, color: colors.foregroundMuted }}>○ Other run</Text>}
+          {hasGuardFailed && <Text style={{ fontSize: 11.5, color: colors.statusDanger }}>● Guard failed</Text>}
+        </View>
+      </View>
+
+      {createElement("svg", {
+        width: svgW,
+        height: h,
+        viewBox: `0 0 ${svgW} ${h}`,
+        preserveAspectRatio: "xMidYMid meet",
+        style: { display: "block", width: "100%", height: h },
+      },
+        // Subtle horizontal gridlines + left Y-axis tick labels
+        ...yTicks.map((tick, idx) => {
+          const ty = yOf(tick);
+          return createElement("g", { key: `tick-${idx}` },
+            createElement("line", { x1: left, y1: ty, x2: svgW - right, y2: ty, stroke: colors.border, strokeWidth: 0.75, opacity: 0.55 }),
+            createElement("text", { x: left - 6, y: ty + 3.5, fill: colors.foregroundMuted, fontSize: 10, textAnchor: "end", fontFamily: mono }, fmtTick(tick)),
+          );
+        }),
+        // X-axis baseline
+        createElement("line", { x1: left, y1: h - bottom, x2: svgW - right, y2: h - bottom, stroke: colors.border, strokeWidth: 1 }),
+        // Noise band around best-so-far envelope
+        bandPts ? createElement("polygon", { points: bandPts, fill: alpha(envelopeColor, 0.14, colors.surface2) }) : null,
+        // Goal dashed line
+        aimY !== null ? createElement("line", { x1: left, y1: aimY, x2: svgW - right, y2: aimY, stroke: colors.foregroundMuted, strokeWidth: 1, strokeDasharray: "4 4" }) : null,
+        aimLabelY !== null ? createElement("text", { x: svgW - right + 6, y: aimLabelY + 3.5, fill: colors.foregroundMuted, fontSize: 10.5, fontFamily: mono }, `Goal ${formatScore(goal!)}`) : null,
+        // Best-so-far envelope line
+        createElement("polyline", {
+          points: envelopePts,
+          fill: "none",
+          stroke: envelopeColor,
+          strokeWidth: 2.2,
+          strokeLinecap: "round",
+          strokeLinejoin: "round",
+        }),
+        // Right-side current best label
+        bestLabelY !== null && bestValue !== undefined
+          ? createElement("text", { x: svgW - right + 6, y: bestLabelY + 3.5, fill: envelopeColor, fontSize: 11, fontWeight: "700", fontFamily: mono }, `Best ${formatScore(bestValue)}`)
+          : null,
+        // Individual attempt dots (every dot is a true circle in 1:1 viewBox coordinates)
+        ...points.map((p, i) => {
+          const cx = xOf(i);
+          const cy = yOf(p.score);
+          const isBestOrFrontier = p.isNewBest || p.isFrontier;
+          const r = p.isBaseline ? 3.5 : isBestOrFrontier ? 4.5 : 3.8;
+          const fill = p.isBaseline
+            ? colors.foregroundMuted
+            : p.guardFailed
+              ? colors.statusDanger
+              : isBestOrFrontier
+                ? (p.checked ? (colors.statusSuccess || colors.accent) : colors.statusWarning)
+                : colors.surface0;
+          const stroke = p.isBaseline
+            ? colors.surface1
+            : p.guardFailed
+              ? colors.surface1
+              : isBestOrFrontier
+                ? colors.surface1
+                : colors.foregroundMuted;
+          const tip = p.isBaseline
+            ? `Baseline: ${formatScore(p.score)}`
+            : `${p.method} · ${formatScore(p.score)}${p.guardFailed ? " (guard failed)" : p.isFrontier ? " (frontier)" : p.isNewBest ? " (new best)" : " (other run)"}`;
+          return createElement("circle", { key: p.id, cx, cy, r, fill, stroke, strokeWidth: 1.6 },
+            createElement("title", null, tip),
+          );
+        }),
+        // Footer X-axis labels
+        createElement("text", { x: left, y: h - 6, fill: colors.foregroundMuted, fontSize: 10 }, points[0]?.isBaseline ? "Baseline" : "Run 1"),
+        createElement("text", { x: svgW - right, y: h - 6, fill: colors.foregroundMuted, fontSize: 10, textAnchor: "end" }, `${runCount} run${runCount === 1 ? "" : "s"}`),
+      )}
+    </View>
   </View>;
 }
 
@@ -407,7 +724,10 @@ function QuestCard({
   group: QuestGroup; quest: QuestView; viewerHandle?: string; canSoloAdopt: boolean; colors: Colors; onPress(): void;
 }) {
   const b = quest.benchmark;
-  const series = useMemo(() => benchmarkSeries(quest).map(p => p.score), [quest]);
+  const series = useMemo(() => {
+    const tl = benchmarkMetricTimeline(quest);
+    return tl ? tl.points.map(p => p.bestSoFar) : benchmarkSeries(quest).map(p => p.score);
+  }, [quest]);
   const incomingData = (quest.dataRequests ?? []).filter(r => r.direction === "incoming" && (r.state === "pending" || r.state === "answered")).length;
   const workingCount = quest.workingNow?.length ?? 0;
   const next = useMemo(() => questNextStep(quest, {
@@ -499,8 +819,11 @@ export function GroupQuestsStrip({ groupId, state, store, colors }: { groupId: s
       const findingsCount = quest.marks.filter(m => m.mark !== "failed-attempt").length;
       const b = quest.benchmark;
       const topCand = !b ? (next.targetCandidate ?? quest.candidates[0]) : undefined;
-      const series = quest.stage === "climbing" ? benchmarkSeries(quest).map(p => p.score) : [];
+      const tl = quest.stage === "climbing" ? benchmarkMetricTimeline(quest) : null;
+      const series = tl ? tl.points.map(p => p.bestSoFar) : (quest.stage === "climbing" ? benchmarkSeries(quest).map(p => p.score) : []);
       const frontierPts = b ? (b.frontier?.length ? b.frontier : b.selfFrontier ?? []) : [];
+      const stripObjectives = b ? objectiveProgressRows(quest) : [];
+      const stripGuards = b ? guardStatusRows(quest) : [];
 
       const counts: string[] = [];
       if (quest.stage === "searching") {
@@ -558,9 +881,9 @@ export function GroupQuestsStrip({ groupId, state, store, colors }: { groupId: s
             </View>
             {series.length >= 2 && <MiniSparkline points={series} color={colors.statusSuccess || colors.accent} />}
           </View>
-          {b.metrics?.length ? <MetricsTable metrics={b.metrics} colors={colors} /> : null}
+          {b.metrics?.length ? <MetricsTable metrics={b.metrics} objectiveRows={stripObjectives} guardRows={stripGuards} colors={colors} /> : null}
           {frontierPts.length > 0 && b.metrics?.length ? <Text numberOfLines={1} style={{ fontSize: 13, color: colors.foregroundMuted }}>
-            Frontier ({frontierPts.length}): {frontierPts.slice(0, 2).map(p => `${formatScoresLine(b.metrics!.filter(m => m.role === "objective"), p.scores, p.score)} (@${p.handle})`).join("  ·  ")}
+            {frontierPts.length} trade-off{frontierPts.length === 1 ? "" : "s"} on frontier · Top: {frontierPts[0]!.method || "scored run"}
           </Text> : null}
         </View> : topCand ? <View style={{ gap: 8 }}>
           <View style={{ flexDirection: "row", alignItems: "baseline", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
@@ -688,6 +1011,7 @@ export function QuestDetailView({
   const [scoreRun, setScoreRun] = useState("");
   const [scoreError, setScoreError] = useState<string | null>(null);
   const [savingScore, setSavingScore] = useState(false);
+  const [learningFilter, setLearningFilter] = useState<"all" | QuestMarkKind>("all");
 
   const payload = state.data?.quests;
   const group = payload?.groups.find(g => g.groupId === groupId);
@@ -722,7 +1046,16 @@ export function QuestDetailView({
   }
 
   const b = quest.benchmark;
-  const knowledge = quest.marks.filter(m => m.mark !== "failed-attempt");
+  const learnings = summarizeQuestLearnings(quest);
+  const objectiveRows = objectiveProgressRows(quest);
+  const guardRows = guardStatusRows(quest);
+  const progressDigest = questProgressSummaryLine(quest);
+  const bestByMetric = new Map<string, string>();
+  for (const r of objectiveRows) {
+    if (r.bestNoteId) bestByMetric.set(r.spec.name, r.bestNoteId);
+  }
+  const frontierIds = new Set<string>((b?.frontier ?? []).map(p => p.noteId));
+  const selfFrontierIds = new Set<string>((b?.selfFrontier ?? []).map(p => p.noteId));
   const candidatesOpen = quest.stage === "searching" || showCandidates;
   const now = Date.now();
   const canManage = isAdmin && (canDirectWrite || store.handoffAvailable);
@@ -1045,33 +1378,80 @@ export function QuestDetailView({
       </View>
     </View>}
 
-    {/* Findings & notes (unified with the quest's initial literature check — no duplicate "Prior art" sections) */}
+    {/* What we've learned (categorized findings, dead ends, directions, questions & prior art) */}
     <View testID="router-quest-marks" style={{ paddingTop: isWide && !hasAgents ? 0 : 20, borderTopWidth: isWide && !hasAgents ? 0 : 1, borderColor: colors.border, gap: 10 }}>
       <Pressable onPress={() => setShowPriorArt(v => !v)} style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
         <Eyebrow colors={colors}>
-          Findings & notes{knowledge.length > 0 ? ` · ${knowledge.length}` : ""}
+          What we’ve learned{learnings.all.length > 0 ? ` · ${learnings.all.length}` : ""}
         </Eyebrow>
         <Text style={{ fontSize: 13.5, color: colors.foregroundMuted }}>{showPriorArt ? "−" : "+"}</Text>
       </Pressable>
-      {showPriorArt && (knowledge.length === 0
-        ? <Text style={{ fontSize: 14, color: colors.foregroundMuted }}>No findings or notes yet.</Text>
-        : <View>
-          {knowledge.slice(0, 15).map((m, idx) => <Pressable key={m.id} testID={`router-quest-mark-${m.id}`} accessibilityRole="button"
-            onPress={() => openNote(m.id)}
-            style={(s) => ({
-              paddingVertical: 10, paddingHorizontal: 6, borderRadius: 6, gap: 4,
-              ...(idx > 0 ? { borderTopWidth: 1, borderColor: colors.border } : {}),
-              backgroundColor: (s as { hovered?: boolean }).hovered ? colors.surface1 : "transparent",
-            })}>
-            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.foregroundMuted }}>
-                {m.mark.charAt(0).toUpperCase() + m.mark.slice(1).replace("-", " ")} · {shortWhen(m.at, now)}
-              </Text>
-              <Text style={{ fontSize: 13, color: colors.foregroundMuted }}>↗</Text>
-            </View>
-            <Text numberOfLines={2} style={{ fontSize: 14, lineHeight: 20, color: colors.foreground }}>{m.text}</Text>
-          </Pressable>)}
-        </View>)}
+      {showPriorArt && (() => {
+        const tabs: Array<{ id: "all" | QuestMarkKind; label: string; items: QuestLearningItem[] }> = [
+          { id: "all", label: "All", items: learnings.all },
+          { id: "finding", label: "Findings", items: learnings.findings },
+          { id: "failed-attempt", label: "Dead ends", items: learnings.deadEnds },
+          { id: "direction", label: "Directions", items: learnings.directions },
+          { id: "question", label: "Questions", items: learnings.questions },
+          { id: "prior-art", label: "Prior art", items: learnings.priorArt },
+        ];
+        const nonEmptyKinds = tabs.filter(t => t.id !== "all" && t.items.length > 0);
+        const activeTab = tabs.find(t => t.id === learningFilter && (t.id === "all" || t.items.length > 0)) ?? tabs[0]!;
+        const visibleItems = activeTab.items;
+        const badgeStyle = (kind: QuestMarkKind) => {
+          if (kind === "finding") return { label: "Finding", color: colors.statusSuccess || colors.accent };
+          if (kind === "failed-attempt") return { label: "Dead end", color: colors.statusDanger };
+          if (kind === "direction") return { label: "Direction", color: colors.accent };
+          if (kind === "question") return { label: "Question", color: colors.statusWarning };
+          return { label: "Prior art", color: colors.foregroundMuted };
+        };
+        if (learnings.all.length === 0) {
+          return <Text style={{ fontSize: 14, color: colors.foregroundMuted }}>No findings or notes yet.</Text>;
+        }
+        return <View style={{ gap: 8 }}>
+          {nonEmptyKinds.length > 1 && <View testID="router-quest-learning-filters" style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+            {[tabs[0]!, ...nonEmptyKinds].map(tab => {
+              const active = tab.id === activeTab.id;
+              return <Pressable key={tab.id} testID={`router-quest-learning-filter-${tab.id}`} accessibilityRole="button"
+                onPress={() => setLearningFilter(tab.id)}
+                style={{
+                  paddingHorizontal: 8, paddingVertical: 3, borderRadius: 999, borderWidth: 1,
+                  borderColor: active ? colors.foreground : colors.border,
+                  backgroundColor: active ? colors.surface2 : "transparent",
+                }}>
+                <Text style={{ fontSize: 11.5, fontWeight: active ? "600" : "400", color: active ? colors.foreground : colors.foregroundMuted }}>
+                  {tab.label} ({tab.items.length})
+                </Text>
+              </Pressable>;
+            })}
+          </View>}
+          <View>
+            {visibleItems.slice(0, 15).map((m, idx) => {
+              const badge = badgeStyle(m.kind);
+              return <Pressable key={m.id} testID={`router-quest-mark-${m.id}`} accessibilityRole="button"
+                onPress={() => openNote(m.id)}
+                style={(s) => ({
+                  paddingVertical: 10, paddingHorizontal: 6, borderRadius: 6, gap: 5,
+                  ...(idx > 0 ? { borderTopWidth: 1, borderColor: colors.border } : {}),
+                  backgroundColor: (s as { hovered?: boolean }).hovered ? colors.surface1 : "transparent",
+                })}>
+                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1 }}>
+                    <View style={{ paddingHorizontal: 6, paddingVertical: 1.5, borderRadius: 4, backgroundColor: alpha(badge.color, 0.12, colors.surface2) }}>
+                      <Text style={{ fontSize: 11, fontWeight: "600", color: badge.color }}>{badge.label}</Text>
+                    </View>
+                    <Text numberOfLines={1} style={{ fontSize: 12, color: colors.foregroundMuted }}>
+                      @{m.handle} · {shortWhen(m.at, now)}
+                    </Text>
+                  </View>
+                  <Text style={{ fontSize: 13, color: colors.foregroundMuted }}>↗</Text>
+                </View>
+                <Text numberOfLines={4} style={{ fontSize: 13.5, lineHeight: 20, color: colors.foreground }}>{m.text}</Text>
+              </Pressable>;
+            })}
+          </View>
+        </View>;
+      })()}
       {quest.priorArt && <View testID="router-quest-prior-art" style={{ paddingTop: 10, borderTopWidth: 1, borderColor: colors.border, gap: 8 }}>
         <Pressable testID="router-quest-meta-toggle" accessibilityRole="button" onPress={() => setShowQuestMeta(v => !v)} style={{ paddingVertical: 2 }}>
           <Text style={{ fontSize: 13, color: colors.foregroundMuted }}>
@@ -1333,15 +1713,17 @@ export function QuestDetailView({
 
       <View style={{ height: 1, backgroundColor: colors.border }} />
 
-      {/* Next Step — Paseo left-rule callout with monochrome primary action */}
-      <View testID="router-quest-next" style={{ borderLeftWidth: 2, borderColor: toneColor, paddingLeft: 16, gap: 10 }}>
+      {/* Next Step — Paseo left-rule callout with real progress digest & monochrome primary action */}
+      <View testID="router-quest-next" style={{ borderLeftWidth: 2, borderColor: toneColor, paddingLeft: 16, gap: 9 }}>
         <Eyebrow colors={colors}>
           {next.kind === "adopt-solo-ready" && quest.candidates.length > 1 ? "Pick a benchmark to start climbing" : next.headline}
         </Eyebrow>
-        <Text style={{ fontSize: 15, lineHeight: 23, color: colors.foreground }}>
+        <Text style={{ fontSize: 14.5, lineHeight: 22, color: colors.foreground }}>
           {next.kind === "adopt-solo-ready" && targetCand
             ? `Lock "${targetCand.fields.title}" below to move from Define to Climb and start logging runs. Collaborators can still reproduce it later.`
-            : next.detail}
+            : next.kind === "climb" && progressDigest
+              ? `${progressDigest}${b?.selfChecked && memberCount <= 1 ? " · self-checked" : ""}`
+              : next.detail}
         </Text>
         <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8, marginTop: 2 }}>
           {next.kind === "propose" && store.handoffAvailable && <ActionButton testID="router-quest-propose-btn" label="Propose benchmark →" primary onPress={() => store.handOffQuest(proposeBenchmarkHandoff(groupId, quest))} colors={colors} />}
@@ -1433,43 +1815,35 @@ export function QuestDetailView({
         </View>}
       </View>
 
-      {/* Active Benchmark */}
+      {/* Active Benchmark — Objectives, Guards, Progress Plot & Frontier */}
       {b && <View testID="router-quest-benchmark" style={{ paddingTop: 22, borderTopWidth: 1, borderColor: colors.border, gap: 10 }}>
         <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8, flexWrap: "wrap" }}>
-          <Eyebrow colors={colors}>Benchmark{quest.versions.length > 1 ? ` · v${quest.versions.length}` : ""}</Eyebrow>
+          <Eyebrow colors={colors}>How we’re measuring it{quest.versions.length > 1 ? ` · v${quest.versions.length}` : ""}</Eyebrow>
           {b.selfChecked && <Eyebrow colors={colors} color={colors.statusWarning}>· self-checked · 0 pts</Eyebrow>}
           {quest.aimReached && <Eyebrow colors={colors} color={colors.statusSuccess}>· aim reached</Eyebrow>}
           {quest.aimChecksPending && <Eyebrow colors={colors} color={colors.statusWarning}>· checks pending</Eyebrow>}
           {!quest.aimReached && !quest.aimChecksPending && quest.selfAimReached && <Eyebrow colors={colors} color={colors.accent}>· self-checked aim met</Eyebrow>}
         </View>
         <Text style={{ fontSize: 17, lineHeight: 24, fontWeight: "500", color: colors.foreground }}>{b.title}</Text>
-        <Text style={{ fontSize: 12.5, color: colors.foregroundMuted }}>{b.metric} · {b.better} is better</Text>
-
-        <View style={{ flexDirection: "row", gap: 24, marginTop: 2, flexWrap: "wrap" }}>
-          {b.baseline !== undefined && <View style={{ gap: 2 }}>
-            <Eyebrow colors={colors}>Baseline</Eyebrow>
-            <Text style={{ fontFamily: mono, fontSize: 15, color: colors.foreground }}>{formatScore(b.baseline)}</Text>
-          </View>}
-          <View style={{ gap: 2 }}>
-            <Eyebrow colors={colors}>{b.best ? "Checked best" : b.selfBest ? "Self-checked" : "Best"}</Eyebrow>
-            <Text style={{ fontFamily: mono, fontSize: 15, color: b.best ? (colors.statusSuccess || colors.foreground) : b.selfBest ? colors.statusWarning : colors.foregroundMuted }}>
-              {b.best ? `${formatScore(b.best.score)} (@${b.best.handle})` : b.selfBest ? `${formatScore(b.selfBest.score)} (@${b.selfBest.handle})` : "—"}
-            </Text>
-          </View>
-          {quest.aim !== undefined && <View style={{ gap: 2 }}>
-            <Eyebrow colors={colors}>Aim</Eyebrow>
-            <Text style={{ fontFamily: mono, fontSize: 15, color: colors.foreground }}>{formatScore(quest.aim)}</Text>
-          </View>}
-        </View>
+        {!b.metrics?.length && <Text style={{ fontSize: 12.5, color: colors.foregroundMuted }}>{b.metric} · {b.better} is better</Text>}
 
         {b.metrics?.length
-          ? <>
-            <FrontierSection metrics={b.metrics} frontier={b.frontier} selfFrontier={b.selfFrontier} onOpenNote={openNote} colors={colors} />
-            {b.metrics.filter(m => m.role === "objective").length === 2
+          ? <FrontierSection
+            metrics={b.metrics}
+            objectiveRows={objectiveRows}
+            guardRows={guardRows}
+            chart={b.metrics.filter(m => m.role === "objective").length === 2
               ? <ParetoChart quest={quest} objectives={b.metrics.filter(m => m.role === "objective")} colors={colors} />
               : <BenchmarkChart quest={quest} colors={colors} />}
-          </>
-          : <BenchmarkChart quest={quest} colors={colors} />}
+            frontier={b.frontier}
+            selfFrontier={b.selfFrontier}
+            onOpenNote={openNote}
+            colors={colors}
+          />
+          : <>
+            {objectiveRows.length > 0 && <MetricsTable objectiveRows={objectiveRows} colors={colors} />}
+            <BenchmarkChart quest={quest} colors={colors} />
+          </>}
 
         {(b.waiting > 0 || b.disputed > 0) && <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
           {b.waiting > 0 ? `${b.waiting} result${b.waiting === 1 ? "" : "s"} waiting for a peer check` : ""}
@@ -1549,15 +1923,39 @@ export function QuestDetailView({
           </View>)}
       </View>}
 
-      {/* Attempts & Failed Attempts */}
-      {(b || quest.attempts.length > 0) && <View testID="router-quest-attempts" style={{ paddingTop: 22, borderTopWidth: 1, borderColor: colors.border, gap: 10 }}>
-        <Eyebrow colors={colors}>Attempts{quest.attempts.length > 0 ? ` · ${quest.attempts.length}` : ""}</Eyebrow>
-        {quest.attempts.length === 0
-          ? <Text style={{ fontSize: 13.5, color: colors.foregroundMuted }}>No attempts logged yet.</Text>
-          : <View>
-            {quest.attempts.slice(0, 12).map((a, idx) => <AttemptRow key={a.id} attempt={a} metrics={b?.metrics} first={idx === 0} now={now} onOpenNote={openNote} colors={colors} />)}
-          </View>}
-      </View>}
+      {/* Experiments & Attempts */}
+      {(b || quest.attempts.length > 0) && (() => {
+        const frontierCount = quest.attempts.filter(a => a.kind === "result" && (a.onFrontier || frontierIds.has(a.id) || selfFrontierIds.has(a.id))).length;
+        const failedCount = quest.attempts.filter(a => a.kind === "failed-attempt" || a.guardsPassed === false).length;
+        const otherCount = Math.max(0, quest.attempts.length - frontierCount - failedCount);
+        const breakdown = [
+          frontierCount > 0 ? `${frontierCount} on frontier` : "",
+          otherCount > 0 ? `${otherCount} ${frontierCount > 0 ? "comparison" : "scored"}` : "",
+          failedCount > 0 ? `${failedCount} dead end${failedCount === 1 ? "" : "s"}` : "",
+        ].filter(Boolean).join(" · ");
+        return <View testID="router-quest-attempts" style={{ paddingTop: 22, borderTopWidth: 1, borderColor: colors.border, gap: 10 }}>
+          <View style={{ flexDirection: "row", alignItems: "baseline", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+            <Eyebrow colors={colors}>Experiments{quest.attempts.length > 0 ? ` · ${quest.attempts.length}` : ""}</Eyebrow>
+            {breakdown ? <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>{breakdown}</Text> : null}
+          </View>
+          {quest.attempts.length === 0
+            ? <Text style={{ fontSize: 13.5, color: colors.foregroundMuted }}>No experiments logged yet.</Text>
+            : <View>
+              {quest.attempts.slice(0, 12).map((a, idx) => <AttemptRow
+                key={a.id}
+                attempt={a}
+                metrics={b?.metrics}
+                bestByMetric={bestByMetric}
+                isSelfFrontier={selfFrontierIds.has(a.id)}
+                isFrontier={frontierIds.has(a.id) || !!a.onFrontier}
+                first={idx === 0}
+                now={now}
+                onOpenNote={openNote}
+                colors={colors}
+              />)}
+            </View>}
+        </View>;
+      })()}
       </View>
 
       {/* Right context rail on wide screens, stacked below when narrow */}
@@ -1680,18 +2078,31 @@ function CandidateRow({
   </View>;
 }
 
-function AttemptRow({ attempt, metrics, first, now, onOpenNote, colors }: { attempt: QuestAttempt; metrics?: QuestMetricSpec[]; first: boolean; now: number; onOpenNote(id: string): void; colors: Colors }) {
+function AttemptRow({
+  attempt, metrics, bestByMetric, isFrontier, isSelfFrontier, first, now, onOpenNote, colors,
+}: {
+  attempt: QuestAttempt;
+  metrics?: QuestMetricSpec[];
+  bestByMetric?: Map<string, string>;
+  isFrontier?: boolean;
+  isSelfFrontier?: boolean;
+  first: boolean;
+  now: number;
+  onOpenNote(id: string): void;
+  colors: Colors;
+}) {
   const isFail = attempt.kind === "failed-attempt";
   const guardFailed = !isFail && attempt.guardsPassed === false;
-  const badge = isFail ? { label: "failed", color: colors.statusDanger }
+  const badge = isFail ? { label: "dead end", color: colors.statusDanger }
     : attempt.status === "disputed" ? { label: "disputed", color: colors.statusDanger }
     : guardFailed ? { label: `guard failed (${attempt.failedGuards?.join(", ") || "bar"})`, color: colors.statusDanger }
+    : isFrontier ? { label: "frontier", color: colors.statusSuccess || colors.accent }
+    : isSelfFrontier ? { label: "self-frontier", color: colors.statusWarning }
     : attempt.status === "checked"
-      ? { label: attempt.onFrontier ? "frontier" : attempt.movedBest ? "kept" : "checked", color: colors.statusSuccess }
-    : { label: "waiting check", color: colors.statusWarning };
-  const scoreDisplay = !isFail
-    ? (attempt.scores && metrics?.length ? formatScoresLine(metrics, attempt.scores, attempt.score) : attempt.score !== undefined ? formatScore(attempt.score) : "")
-    : "";
+      ? { label: attempt.movedBest ? "kept" : "checked", color: colors.statusSuccess || colors.accent }
+    : { label: "waiting check", color: colors.foregroundMuted };
+  const hasMultiScores = !isFail && !!metrics?.length && !!attempt.scores;
+  const singleScore = !isFail && !hasMultiScores && attempt.score !== undefined ? formatScore(attempt.score) : "";
 
   return <Pressable testID={`router-quest-attempt-${attempt.id}`} accessibilityRole="button" onPress={() => onOpenNote(attempt.id)}
     style={(s) => ({
@@ -1699,15 +2110,30 @@ function AttemptRow({ attempt, metrics, first, now, onOpenNote, colors }: { atte
       ...(first ? {} : { borderTopWidth: 1, borderColor: colors.border }),
       backgroundColor: (s as { hovered?: boolean }).hovered ? colors.surface1 : "transparent",
     })}>
-    <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-      <Text numberOfLines={2} style={{ fontSize: 14.5, lineHeight: 21, color: colors.foreground }}>
-        {scoreDisplay ? <Text style={{ fontFamily: mono, fontSize: 13.5, fontWeight: "600" }}>{scoreDisplay} · </Text> : null}
-        {attempt.text}
-      </Text>
-      <Text style={{ fontSize: 12.5, color: colors.foregroundMuted }}>
-        <Text style={{ fontWeight: "600", color: badge.color }}>{badge.label}</Text>
-        {` · @${attempt.handle} · ${shortWhen(attempt.at, now)}`}
-      </Text>
+    <View style={{ flex: 1, minWidth: 0, gap: 6 }}>
+      <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8 }}>
+        {singleScore ? <Text style={{ fontFamily: mono, fontSize: 13.5, fontWeight: "700", color: colors.foreground, flexShrink: 0 }}>{singleScore}</Text> : null}
+        <Text numberOfLines={2} style={{ flex: 1, minWidth: 0, fontSize: 14, lineHeight: 20, color: colors.foreground }}>
+          {attempt.text}
+        </Text>
+      </View>
+      {hasMultiScores && <MetricPills
+        metrics={metrics!}
+        scores={attempt.scores}
+        fallbackScore={attempt.score}
+        noteId={attempt.id}
+        bestByMetric={bestByMetric}
+        failedGuards={attempt.failedGuards}
+        colors={colors}
+      />}
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+        <View style={{ paddingHorizontal: 6, paddingVertical: 1.5, borderRadius: 4, backgroundColor: alpha(badge.color, 0.12, colors.surface2) }}>
+          <Text style={{ fontSize: 11, fontWeight: "600", color: badge.color }}>{badge.label}</Text>
+        </View>
+        <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+          @{attempt.handle} · {shortWhen(attempt.at, now)}
+        </Text>
+      </View>
     </View>
     <Text style={{ fontSize: 13, color: colors.foregroundMuted, paddingTop: 3 }}>↗</Text>
   </Pressable>;

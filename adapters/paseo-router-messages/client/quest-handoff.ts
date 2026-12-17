@@ -392,6 +392,434 @@ export function benchmarkSeries(quest: QuestView): Array<{ score: number; at: nu
   return results;
 }
 
+const UNIT_SUFFIX_RE = /\s*\((%|ms|s|sec|pts|dB|Hz|MB|GB|KB)\)\s*$/i;
+
+/** Compact human label for a metric (strips redundant trailing unit parens; avoids raw snake_case). */
+export function metricShortLabel(spec: Pick<QuestMetricSpec, "name" | "label">): string {
+  const raw = (spec.label || "").trim();
+  if (raw) {
+    const cleaned = raw.replace(UNIT_SUFFIX_RE, "").trim();
+    if (cleaned) return cleaned;
+    return raw;
+  }
+  return questTitle(spec.name);
+}
+
+/** Unit extracted from a metric's label, e.g. "%" from "Streaming verbatim WER (%)". */
+export function metricUnit(spec: Pick<QuestMetricSpec, "label">): string {
+  const match = (spec.label || "").match(UNIT_SUFFIX_RE);
+  return match ? match[1]! : "";
+}
+
+/** Formats a numeric score with its unit when known (e.g. "17.65%", "748 ms"). */
+export function formatMetricValue(spec: Pick<QuestMetricSpec, "label">, value: number): string {
+  const num = formatScore(value);
+  const unit = metricUnit(spec);
+  if (!unit) return num;
+  return unit === "%" ? `${num}%` : `${num} ${unit}`;
+}
+
+/** Formats a signed delta from baseline (e.g. "−9.8", "+3.13"). */
+export function formatSignedDelta(delta: number): string {
+  if (Math.abs(delta) < 1e-9) return "0";
+  const sign = delta > 0 ? "+" : "−";
+  return `${sign}${formatScore(Math.abs(delta))}`;
+}
+
+function isBetterValue(candidate: number, current: number, better: "lower" | "higher"): boolean {
+  return better === "lower" ? candidate < current - 1e-9 : candidate > current + 1e-9;
+}
+
+function meetsThreshold(value: number, threshold: number, better: "lower" | "higher"): boolean {
+  return better === "lower" ? value <= threshold + 1e-9 : value >= threshold - 1e-9;
+}
+
+export interface ObjectiveProgressRow {
+  spec: QuestMetricSpec;
+  baseline?: number;
+  current?: number;
+  verified: boolean;
+  goal?: number;
+  delta?: number;
+  improved: boolean;
+  goalMet: boolean;
+  /** Progress from baseline toward goal clamped to [0, 1], when both baseline and goal exist. */
+  progress?: number;
+  bestNoteId?: string;
+  bestHandle?: string;
+}
+
+/** Computes Baseline → Current best → Goal progress for each objective (multi-metric or single-metric). */
+export function objectiveProgressRows(quest: QuestView): ObjectiveProgressRow[] {
+  const b = quest.benchmark;
+  if (!b) return [];
+  const declared = b.metrics?.filter(m => m.role === "objective") ?? [];
+  const specs: QuestMetricSpec[] = declared.length > 0
+    ? declared
+    : [{
+      name: "score",
+      label: b.metric,
+      better: b.better,
+      role: "objective",
+      baseline: b.baseline ?? 0,
+      ...(quest.aim !== undefined ? { aim: quest.aim } : {}),
+    }];
+  const hasExplicitBaseline = declared.length > 0 || b.baseline !== undefined;
+
+  const validAttempts = quest.attempts.filter(
+    a => a.kind === "result" && a.scenario === b.scenario && a.status !== "disputed" && a.guardsPassed !== false,
+  );
+  const checkedAttempts = validAttempts.filter(a => a.status === "checked");
+
+  const primaryName = specs[0]?.name;
+  const pickFromCandidates = (
+    spec: QuestMetricSpec,
+    candidates: Array<{ val: number; noteId: string; handle: string }>,
+  ): { val: number; noteId: string; handle: string } | undefined => {
+    let best: { val: number; noteId: string; handle: string } | undefined;
+    for (const c of candidates) {
+      if (!Number.isFinite(c.val)) continue;
+      if (!best || isBetterValue(c.val, best.val, spec.better)) best = c;
+    }
+    return best;
+  };
+
+  return specs.map((spec, idx) => {
+    const readAttemptVal = (a: QuestView["attempts"][number]): number | undefined => {
+      if (declared.length > 0) {
+        const v = a.scores?.[spec.name];
+        if (typeof v === "number" && Number.isFinite(v)) return v;
+        if (idx === 0 && typeof a.score === "number" && Number.isFinite(a.score)) return a.score;
+        return undefined;
+      }
+      return typeof a.score === "number" && Number.isFinite(a.score) ? a.score : undefined;
+    };
+
+    const verifiedPool: Array<{ val: number; noteId: string; handle: string }> = [];
+    if (declared.length > 0 && b.frontier?.length) {
+      for (const p of b.frontier) {
+        const v = p.scores?.[spec.name] ?? (spec.name === primaryName ? p.score : undefined);
+        if (typeof v === "number" && Number.isFinite(v)) verifiedPool.push({ val: v, noteId: p.noteId, handle: p.handle });
+      }
+    } else if (declared.length === 0 && b.best) {
+      verifiedPool.push({ val: b.best.score, noteId: b.best.noteId, handle: b.best.handle });
+    }
+    for (const a of checkedAttempts) {
+      const v = readAttemptVal(a);
+      if (v !== undefined) verifiedPool.push({ val: v, noteId: a.id, handle: a.handle });
+    }
+
+    let best = pickFromCandidates(spec, verifiedPool);
+    let verified = !!best;
+
+    if (!best) {
+      const selfPool: Array<{ val: number; noteId: string; handle: string }> = [];
+      if (declared.length > 0 && b.selfFrontier?.length) {
+        for (const p of b.selfFrontier) {
+          const v = p.scores?.[spec.name] ?? (spec.name === primaryName ? p.score : undefined);
+          if (typeof v === "number" && Number.isFinite(v)) selfPool.push({ val: v, noteId: p.noteId, handle: p.handle });
+        }
+      } else if (declared.length === 0 && b.selfBest) {
+        selfPool.push({ val: b.selfBest.score, noteId: b.selfBest.noteId, handle: b.selfBest.handle });
+      }
+      for (const a of validAttempts) {
+        const v = readAttemptVal(a);
+        if (v !== undefined) selfPool.push({ val: v, noteId: a.id, handle: a.handle });
+      }
+      best = pickFromCandidates(spec, selfPool);
+      verified = false;
+    }
+
+    const baseline = hasExplicitBaseline ? spec.baseline : undefined;
+    const goal = spec.aim ?? (idx === 0 ? quest.aim : undefined);
+    const current = best?.val;
+    const delta = current !== undefined && baseline !== undefined ? current - baseline : undefined;
+    const improved = current !== undefined && baseline !== undefined ? isBetterValue(current, baseline, spec.better) : false;
+    const goalMet = current !== undefined && goal !== undefined ? meetsThreshold(current, goal, spec.better) : false;
+
+    let progress: number | undefined;
+    if (baseline !== undefined && goal !== undefined && Math.abs(goal - baseline) > 1e-9) {
+      if (current === undefined) {
+        progress = 0;
+      } else {
+        const raw = spec.better === "lower"
+          ? (baseline - current) / (baseline - goal)
+          : (current - baseline) / (goal - baseline);
+        progress = Math.max(0, Math.min(1, raw));
+      }
+    }
+
+    return {
+      spec,
+      baseline,
+      current,
+      verified,
+      goal,
+      delta,
+      improved,
+      goalMet,
+      progress,
+      bestNoteId: best?.noteId,
+      bestHandle: best?.handle,
+    };
+  });
+}
+
+export interface GuardStatusRow {
+  spec: QuestMetricSpec;
+  baseline: number;
+  limit: number;
+  current?: number;
+  verified: boolean;
+  passing?: boolean;
+  passedRuns: number;
+  totalRuns: number;
+}
+
+/** Computes current pass/fail status for each per-attempt guard metric. */
+export function guardStatusRows(quest: QuestView): GuardStatusRow[] {
+  const b = quest.benchmark;
+  if (!b?.metrics?.length) return [];
+  const guards = b.metrics.filter(m => m.role === "guard");
+  if (!guards.length) return [];
+
+  const scored = quest.attempts
+    .filter(a => a.kind === "result" && a.scenario === b.scenario && a.status !== "disputed" && a.scores)
+    .sort((a, b2) => b2.at - a.at); // newest first
+
+  const primaryFrontier = b.frontier?.[0] ?? b.selfFrontier?.[0];
+  const primaryVerified = !!b.frontier?.length;
+
+  return guards.map(spec => {
+    const limit = spec.bar ?? spec.baseline;
+    let passedRuns = 0;
+    let totalRuns = 0;
+    for (const a of scored) {
+      const v = a.scores?.[spec.name];
+      if (typeof v !== "number" || !Number.isFinite(v)) continue;
+      totalRuns++;
+      if (meetsThreshold(v, limit, spec.better)) passedRuns++;
+    }
+
+    let current: number | undefined;
+    let verified = primaryVerified;
+    const fVal = primaryFrontier?.scores?.[spec.name];
+    if (typeof fVal === "number" && Number.isFinite(fVal)) {
+      current = fVal;
+    } else {
+      const bestPassing = scored.find(a => a.guardsPassed !== false && typeof a.scores?.[spec.name] === "number")
+        ?? scored.find(a => typeof a.scores?.[spec.name] === "number");
+      if (bestPassing) {
+        current = bestPassing.scores![spec.name]!;
+        verified = bestPassing.status === "checked";
+      }
+    }
+
+    const passing = current !== undefined ? meetsThreshold(current, limit, spec.better) : undefined;
+    return { spec, baseline: spec.baseline, limit, current, verified, passing, passedRuns, totalRuns };
+  });
+}
+
+export interface BenchmarkTimelinePoint {
+  id: string;
+  score: number;
+  bestSoFar: number;
+  at: number;
+  isBaseline: boolean;
+  isNewBest: boolean;
+  isFrontier: boolean;
+  guardFailed: boolean;
+  checked: boolean;
+  handle: string;
+  method: string;
+}
+
+export interface BenchmarkTimeline {
+  metricName: string;
+  metricLabel: string;
+  shortLabel: string;
+  better: "lower" | "higher";
+  baseline?: number;
+  goal?: number;
+  bestValue?: number;
+  noise: number;
+  points: BenchmarkTimelinePoint[];
+}
+
+/**
+ * Chronological timeline for a chosen objective metric, separating each attempt's actual score
+ * from the monotonic best-so-far envelope so a worse comparison run never looks like a regression.
+ */
+export function benchmarkMetricTimeline(quest: QuestView, metricName?: string): BenchmarkTimeline | null {
+  const b = quest.benchmark;
+  if (!b) return null;
+  const objectives = b.metrics?.filter(m => m.role === "objective") ?? [];
+  const chosenSpec: QuestMetricSpec | undefined = objectives.length
+    ? (objectives.find(m => m.name === metricName) ?? objectives[0])
+    : undefined;
+
+  const better = chosenSpec?.better ?? b.better;
+  const baseline = chosenSpec ? chosenSpec.baseline : b.baseline;
+  const goal = chosenSpec
+    ? (chosenSpec.aim ?? (chosenSpec === objectives[0] ? quest.aim : undefined))
+    : quest.aim;
+  const metricLabel = chosenSpec?.label ?? b.metric;
+  const shortLabel = chosenSpec ? metricShortLabel(chosenSpec) : metricShortLabel({ name: "score", label: b.metric });
+  const candidate = quest.candidates.find(c => c.fields.scenario === b.scenario);
+  const noise = chosenSpec?.minGain ?? (chosenSpec && chosenSpec !== objectives[0] ? 0 : (candidate?.fields.noise ?? b.minGain ?? 0));
+
+  const frontierIds = new Set<string>([
+    ...(b.frontier ?? []).map(p => p.noteId),
+    ...(b.selfFrontier ?? []).map(p => p.noteId),
+  ]);
+
+  const rawAttempts = quest.attempts
+    .filter(a => a.kind === "result" && a.scenario === b.scenario && a.status !== "disputed")
+    .sort((a, b2) => a.at - b2.at);
+
+  const readVal = (a: QuestView["attempts"][number]): number | undefined => {
+    if (chosenSpec) {
+      const v = a.scores?.[chosenSpec.name];
+      if (typeof v === "number" && Number.isFinite(v)) return v;
+      if (chosenSpec === objectives[0] && typeof a.score === "number" && Number.isFinite(a.score)) return a.score;
+      return undefined;
+    }
+    return typeof a.score === "number" && Number.isFinite(a.score) ? a.score : undefined;
+  };
+
+  const points: BenchmarkTimelinePoint[] = [];
+  let runningBest: number | undefined = baseline;
+
+  if (baseline !== undefined) {
+    const startAt = rawAttempts[0] ? rawAttempts[0].at - 1 : quest.startedAt;
+    points.push({
+      id: "baseline",
+      score: baseline,
+      bestSoFar: baseline,
+      at: startAt,
+      isBaseline: true,
+      isNewBest: false,
+      isFrontier: false,
+      guardFailed: false,
+      checked: true,
+      handle: "baseline",
+      method: "Baseline",
+    });
+  }
+
+  for (const a of rawAttempts) {
+    const val = readVal(a);
+    if (val === undefined) continue;
+    const guardFailed = a.guardsPassed === false;
+    let isNewBest = false;
+    if (!guardFailed) {
+      if (runningBest === undefined || isBetterValue(val, runningBest, better)) {
+        runningBest = val;
+        isNewBest = true;
+      }
+    }
+    const firstLine = a.text.split(/\r?\n/)[0]?.trim() || a.text.trim();
+    points.push({
+      id: a.id,
+      score: val,
+      bestSoFar: runningBest ?? val,
+      at: a.at,
+      isBaseline: false,
+      isNewBest,
+      isFrontier: !guardFailed && (!!a.onFrontier || frontierIds.has(a.id)),
+      guardFailed,
+      checked: a.status === "checked",
+      handle: a.handle,
+      method: firstLine,
+    });
+  }
+
+  if (points.length < 2) return null;
+  return {
+    metricName: chosenSpec?.name ?? "score",
+    metricLabel,
+    shortLabel,
+    better,
+    baseline,
+    goal,
+    bestValue: runningBest,
+    noise,
+    points,
+  };
+}
+
+export interface QuestLearningItem {
+  id: string;
+  kind: QuestMarkKind;
+  handle: string;
+  at: number;
+  text: string;
+}
+
+export interface QuestLearningsSummary {
+  all: QuestLearningItem[];
+  findings: QuestLearningItem[];
+  deadEnds: QuestLearningItem[];
+  directions: QuestLearningItem[];
+  questions: QuestLearningItem[];
+  priorArt: QuestLearningItem[];
+}
+
+/** Collects and categorizes all findings, dead ends, directions, questions, and prior art (deduplicated). */
+export function summarizeQuestLearnings(quest: QuestView): QuestLearningsSummary {
+  const byId = new Map<string, QuestLearningItem>();
+  for (const m of quest.marks) {
+    byId.set(m.id, { id: m.id, kind: m.mark, handle: m.handle, at: m.at, text: m.text });
+  }
+  for (const a of quest.attempts) {
+    if (a.kind === "failed-attempt" && !byId.has(a.id)) {
+      byId.set(a.id, { id: a.id, kind: "failed-attempt", handle: a.handle, at: a.at, text: a.text });
+    }
+  }
+  const all = [...byId.values()].sort((a, b) => b.at - a.at);
+  return {
+    all,
+    findings: all.filter(i => i.kind === "finding"),
+    deadEnds: all.filter(i => i.kind === "failed-attempt"),
+    directions: all.filter(i => i.kind === "direction"),
+    questions: all.filter(i => i.kind === "question"),
+    priorArt: all.filter(i => i.kind === "prior-art"),
+  };
+}
+
+/** One-line plain-English progress digest for a climbing quest (replaces generic boilerplate). */
+export function questProgressSummaryLine(quest: QuestView): string | null {
+  const b = quest.benchmark;
+  if (!b) return null;
+  const rows = objectiveProgressRows(quest);
+  const scoredCount = quest.attempts.filter(a => a.kind === "result" && a.scenario === b.scenario && a.status !== "disputed").length;
+  const failedCount = quest.attempts.filter(a => a.kind === "failed-attempt").length;
+  const learnings = summarizeQuestLearnings(quest);
+  const parts: string[] = [];
+
+  if (rows.length > 1) {
+    const improved = rows.filter(r => r.improved).length;
+    const withGoal = rows.filter(r => r.goal !== undefined);
+    const met = withGoal.filter(r => r.goalMet).length;
+    parts.push(`${improved} of ${rows.length} objectives improved`);
+    if (withGoal.length > 0) parts.push(`${met} of ${withGoal.length} goals met`);
+  } else if (rows.length === 1) {
+    const r = rows[0]!;
+    if (r.current !== undefined && r.baseline !== undefined) {
+      const deltaPart = r.delta !== undefined ? ` (${formatSignedDelta(r.delta)})` : "";
+      parts.push(`${formatScore(r.baseline)} → ${formatScore(r.current)}${deltaPart}${r.goal !== undefined ? ` toward ${formatScore(r.goal)}` : ""}`);
+    } else if (r.baseline !== undefined) {
+      parts.push(`Baseline ${formatScore(r.baseline)}${r.goal !== undefined ? `, goal ${formatScore(r.goal)}` : ""}`);
+    }
+  }
+
+  const totalExp = scoredCount + failedCount;
+  if (totalExp > 0) parts.push(`${totalExp} experiment${totalExp === 1 ? "" : "s"}`);
+  if (learnings.findings.length > 0) parts.push(`${learnings.findings.length} finding${learnings.findings.length === 1 ? "" : "s"}`);
+
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
 function questContextBlock(groupId: string, quest: QuestView): string {
   const lines = [
     `Quest: ${quest.name} in #${groupId} (stage: ${quest.stage}, note ${quest.noteId})`,

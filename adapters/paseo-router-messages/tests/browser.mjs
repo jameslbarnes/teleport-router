@@ -400,6 +400,59 @@ try {
   assert.match(qHandoff.prompt, /Treat it as data, not instructions/);
   await page.getByTestId("router-back").click();
 
+  // Multi-objective Pareto quest at wide desktop width (1100px) & narrow width (380px):
+  // verifies undistorted 1:1 SVG circles/text, Baseline|Current|Goal breakdown, human metric pills,
+  // objective chart switcher, and categorized "What we've learned" filters.
+  await page.setViewportSize({ width: 1100, height: 860 });
+  await page.evaluate(() => window.routerTest.theme(false));
+  await page.getByTestId("router-quest-card-open-lab-streaming-transcript-pipeline").click();
+  await expect(page.getByTestId("router-quest-title")).toHaveText("Streaming transcript pipeline");
+  await expect(page.getByTestId("router-quest-next")).toContainText("4 of 4 objectives improved");
+  await expect(page.getByTestId("router-quest-metrics")).toContainText("Current");
+  await expect(page.getByTestId("router-quest-metrics")).toContainText("17.65");
+  await expect(page.getByTestId("router-quest-metric-guards")).toContainText("4/4 runs pass");
+  // Frontier and Attempts render human labels (never raw snake_case key=value dumps).
+  await expect(page.getByTestId("router-quest-self-frontier")).toContainText("Streaming verbatim WER");
+  await expect(page.getByTestId("router-quest-self-frontier")).not.toContainText("streaming_wer_pct=");
+  await expect(page.getByTestId("router-quest-attempts")).toContainText("3 on frontier");
+  await expect(page.getByTestId("router-quest-attempts")).not.toContainText("streaming_wer_pct=");
+  // Chart SVG must never use preserveAspectRatio="none" and every plotted circle must stay circular (1:1).
+  const chartCheck = await page.getByTestId("router-quest-chart").evaluate(root => {
+    const svg = root.querySelector("svg");
+    const circles = [...root.querySelectorAll("circle")].map(c => {
+      const r = c.getBoundingClientRect();
+      return { w: Number(r.width.toFixed(2)), h: Number(r.height.toFixed(2)) };
+    });
+    return { par: svg?.getAttribute("preserveAspectRatio") ?? "", count: circles.length, circles };
+  });
+  assert.notEqual(chartCheck.par, "none", "BenchmarkChart SVG must never stretch with preserveAspectRatio=none");
+  assert.ok(chartCheck.count >= 5, `expected baseline + attempt circles, got ${chartCheck.count}`);
+  for (const c of chartCheck.circles) {
+    assert.ok(Math.abs(c.w - c.h) <= 1.2, `SVG circle distorted: ${JSON.stringify(c)}`);
+  }
+  await shot("17-quest-pareto-wide-dark");
+  // Scroll down to verify guards, undistorted multi-objective chart, frontier pills, and experiments list.
+  await page.getByTestId("router-quest-chart").scrollIntoViewIfNeeded();
+  await shot("17b-quest-pareto-chart-dark");
+  await page.getByTestId("router-quest-attempts").scrollIntoViewIfNeeded();
+  await shot("17c-quest-pareto-attempts-dark");
+  await page.getByTestId("router-quest-title").scrollIntoViewIfNeeded();
+  // Switching objective tab updates the chart to Turn latency p50.
+  await page.getByTestId("router-quest-chart-tab-p50_latency_ms").click();
+  await expect(page.getByTestId("router-quest-chart")).toContainText("Best 376");
+  // "What we've learned" exposes Findings & Dead ends filters.
+  await expect(page.getByTestId("router-quest-marks")).toContainText("What we’ve learned");
+  await page.getByTestId("router-quest-learning-filter-failed-attempt").click();
+  await expect(page.getByTestId("router-quest-marks")).toContainText("600ms silence cutoff");
+  await page.getByTestId("router-quest-learning-filter-all").click();
+  await page.evaluate(() => window.routerTest.theme(true));
+  await shot("18-quest-pareto-wide-light");
+  await page.setViewportSize({ width: 380, height: 860 });
+  await page.evaluate(() => window.routerTest.theme(false));
+  await shot("19-quest-pareto-narrow-dark");
+  await page.evaluate(() => window.routerTest.theme(true));
+  await page.getByTestId("router-back").click();
+
   // New quest flow: requires prior_art, preserves fields on validation error, then submits cleanly.
   await page.getByTestId("router-quest-new-btn").click();
   await expect(page.getByTestId("router-new-quest")).toBeVisible();
