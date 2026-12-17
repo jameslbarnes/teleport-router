@@ -8,7 +8,7 @@ import { RouterPanel, openUrlDefault } from "./client/panel";
 import { Store, type Source } from "./client/store";
 import type { AgentBridge, ChatChoice } from "./client/handoff";
 import {
-  deleteMessage, findPeople, markBadgesSeen, markConversationRead, messageShown, messagesSettings, publishMessage, sendMessage, sendQuestNote, syncMessages, undoMessage,
+  deleteMessage, findPeople, listQuestShares, markBadgesSeen, markConversationRead, messageShown, messagesSettings, publishMessage, revokeQuestShare, sendMessage, sendQuestNote, shareQuest, syncMessages, undoMessage,
 } from "./shared/contracts";
 
 /**
@@ -30,13 +30,19 @@ export default function contribute(client: PluginClientContext) {
     sync: input => client.rpc(syncMessages, input), send: input => client.rpc(sendMessage, input), shown: input => client.rpc(messageShown, input),
     undo: input => client.rpc(undoMessage, input), publish: input => client.rpc(publishMessage, input), remove: input => client.rpc(deleteMessage, input),
     read: input => client.rpc(markConversationRead, input), people: input => client.rpc(findPeople, input), questNote: input => client.rpc(sendQuestNote, input),
+    listQuestShares: input => client.rpc(listQuestShares, input), shareQuest: input => client.rpc(shareQuest, input), revokeQuestShare: input => client.rpc(revokeQuestShare, input),
     badgesSeen: input => client.rpc(markBadgesSeen, input),
   } as Source);
 
   function Panel(props: PluginWorkspacePanelProps) {
     const sync = useRpc(syncMessages), send = useRpc(sendMessage), shown = useRpc(messageShown), undo = useRpc(undoMessage);
     const publish = useRpc(publishMessage), remove = useRpc(deleteMessage), read = useRpc(markConversationRead), people = useRpc(findPeople), questNote = useRpc(sendQuestNote), badgesSeen = useRpc(markBadgesSeen);
-    const source = useMemo<Source>(() => ({ sync, send, shown, undo, publish, remove, read, people, questNote, badgesSeen }), [sync, send, shown, undo, publish, remove, read, people, questNote, badgesSeen]);
+    const questSharesList = useRpc(listQuestShares), questShareCreate = useRpc(shareQuest), questShareRevoke = useRpc(revokeQuestShare);
+    const source = useMemo<Source>(() => ({
+      sync, send, shown, undo, publish, remove, read, people, questNote,
+      listQuestShares: questSharesList, shareQuest: questShareCreate, revokeQuestShare: questShareRevoke,
+      badgesSeen,
+    }), [sync, send, shown, undo, publish, remove, read, people, questNote, questSharesList, questShareCreate, questShareRevoke, badgesSeen]);
     store.attach(source);
     useEffect(() => { store.attach(source); }, [source]);
     // One of your agents' notes can open the chat that wrote it, where the app lets a plugin open a chat.

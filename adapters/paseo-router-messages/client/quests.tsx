@@ -2,7 +2,7 @@ import { createElement, useEffect, useMemo, useState, type ReactNode } from "rea
 import { Platform, Pressable, ScrollView, Text, TextInput as NativeTextInput, View } from "react-native";
 import * as hostUi from "@getpaseo/plugin/client/ui";
 import type {
-  QuestAttempt, QuestCandidate, QuestDataRequest, QuestFrontierPoint, QuestGroup, QuestMarkKind, QuestMetricSpec, QuestStage, QuestView, QuestsPayload,
+  QuestAttempt, QuestCandidate, QuestDataRequest, QuestFrontierPoint, QuestGroup, QuestMarkKind, QuestMetricSpec, QuestShareInvite, QuestShareSummary, QuestStage, QuestView, QuestsPayload,
 } from "../shared/contracts";
 import { alpha, initials, shortWhen, tint, type Colors } from "./format";
 import { ActivityHeaderPill } from "./activity";
@@ -661,7 +661,17 @@ export function QuestDetailView({
   const [adoptingId, setAdoptingId] = useState<string | null>(null);
   const [adoptError, setAdoptError] = useState<string | null>(null);
   const [adoptPending, setAdoptPending] = useState<{ message: string; waiting?: boolean } | null>(null);
-  const [panel, setPanel] = useState<null | "edit" | "finish" | "ask-group" | "log-score">(null);
+  const [panel, setPanel] = useState<null | "edit" | "finish" | "ask-group" | "log-score" | "share">(null);
+  const [shareIntro, setShareIntro] = useState("");
+  const [shareWithInvite, setShareWithInvite] = useState(true);
+  const [shareInviteUses, setShareInviteUses] = useState<1 | 5 | 10>(1);
+  const [shareIncludeOthers, setShareIncludeOthers] = useState(false);
+  const [shareLoading, setShareLoading] = useState(false);
+  const [shareBusy, setShareBusy] = useState(false);
+  const [shareError, setShareError] = useState<string | null>(null);
+  const [shares, setShares] = useState<QuestShareSummary[]>([]);
+  const [latestShare, setLatestShare] = useState<{ share: QuestShareSummary; invite?: QuestShareInvite } | null>(null);
+  const [copiedTag, setCopiedTag] = useState<string | null>(null);
   const [editGoal, setEditGoal] = useState("");
   const [editAim, setEditAim] = useState("");
   const [editBudget, setEditBudget] = useState("");
@@ -684,6 +694,7 @@ export function QuestDetailView({
   const quest = group?.quests.find(q => q.name === questName);
   const canDirectWrite = payload?.capabilities.questWrites === true;
   const canSoloAdopt = payload?.capabilities.soloQuests === true;
+  const canShareQuest = payload?.capabilities.questShares === true;
   const isAdmin = group?.viewerIsAdmin !== false;
   const viewerHandle = state.data?.me.handle;
   const { count: elsewhereCount, forMe: elsewhereForMe } = newElsewhere(state.data, `group:${groupId}`);
@@ -752,6 +763,76 @@ export function QuestDetailView({
     setScoreError(null);
     setScoreMode("result");
     setPanel("log-score");
+  };
+
+  const copyShareText = async (value: string, tag: string, label: string) => {
+    try {
+      const clip = (globalThis as { navigator?: { clipboard?: { writeText?: (text: string) => Promise<void> } } }).navigator?.clipboard;
+      if (clip?.writeText) {
+        await clip.writeText(value);
+        setCopiedTag(tag);
+        store.flash(`${label} copied.`, "info");
+        setTimeout(() => setCopiedTag(prev => (prev === tag ? null : prev)), 2500);
+        return;
+      }
+    } catch { /* fall through */ }
+    store.flash("Select and copy the link shown below.", "info");
+  };
+
+  const loadShares = async () => {
+    setShareLoading(true);
+    setShareError(null);
+    const res = await store.listQuestShares(groupId, quest.name);
+    setShareLoading(false);
+    if (res.ok) setShares(res.shares);
+    else setShareError(res.message);
+  };
+
+  const openSharePanel = () => {
+    if (panel === "share") { setPanel(null); return; }
+    setShareError(null);
+    setLatestShare(null);
+    setCopiedTag(null);
+    setPanel("share");
+    void loadShares();
+  };
+
+  const submitShare = async (refreshId?: string) => {
+    if (shareBusy) return;
+    setShareBusy(true);
+    setShareError(null);
+    const res = await store.shareQuest({
+      groupId,
+      questName: quest.name,
+      ...(refreshId ? { shareId: refreshId } : {}),
+      ...(shareIntro.trim() ? { intro: shareIntro.trim() } : {}),
+      includeOtherMembers: shareIncludeOthers,
+      includeInvite: shareWithInvite,
+      ...(shareWithInvite ? { inviteMaxUses: shareInviteUses, inviteExpiresInHours: 14 * 24 } : {}),
+    });
+    setShareBusy(false);
+    if (!res.ok) {
+      setShareError(res.message);
+      return;
+    }
+    setLatestShare({ share: res.share, ...(res.invite ? { invite: res.invite } : {}) });
+    setShares(prev => [res.share, ...prev.filter(s => s.id !== res.share.id)]);
+    store.flash(refreshId ? "Shared quest snapshot refreshed." : "Shared quest link ready.", "info");
+  };
+
+  const handleRevokeShare = async (shareId: string) => {
+    if (shareBusy) return;
+    setShareBusy(true);
+    setShareError(null);
+    const res = await store.revokeQuestShare(groupId, quest.name, shareId);
+    setShareBusy(false);
+    if (!res.ok) {
+      setShareError(res.message);
+      return;
+    }
+    setShares(prev => prev.filter(s => s.id !== shareId));
+    setLatestShare(prev => (prev?.share.id === shareId ? null : prev));
+    store.flash("Shared quest link revoked.", "info");
   };
 
   const submitScore = async () => {
@@ -1056,11 +1137,12 @@ export function QuestDetailView({
       </Pressable>
       <View style={{ flex: 1 }} />
       <ActivityHeaderPill summary={state.data?.activitySummary} scope="quests" groupId={groupId} onPress={() => store.openActivity("quests", groupId)} colors={colors} compact />
-      {canManage && <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-        <ActionButton testID="router-quest-edit-btn" label="Edit" onPress={openEditPanel} colors={colors} />
-        {quest.status === "open"
+      {isAdmin && (canManage || canShareQuest) && <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+        {canShareQuest && <ActionButton testID="router-quest-share-btn" label="Share" outlined={panel === "share"} onPress={openSharePanel} colors={colors} />}
+        {canManage && <ActionButton testID="router-quest-edit-btn" label="Edit" onPress={openEditPanel} colors={colors} />}
+        {canManage && (quest.status === "open"
           ? <ActionButton testID="router-quest-finish-btn" label="Close" onPress={openFinishPanel} colors={colors} />
-          : <ActionButton testID="router-quest-reopen-btn" label={savingMeta ? "Reopening…" : "Reopen"} disabled={savingMeta} onPress={() => { void submitStatus("open"); }} colors={colors} />}
+          : <ActionButton testID="router-quest-reopen-btn" label={savingMeta ? "Reopening…" : "Reopen"} disabled={savingMeta} onPress={() => { void submitStatus("open"); }} colors={colors} />)}
       </View>}
     </View>
 
@@ -1136,6 +1218,116 @@ export function QuestDetailView({
               <Text style={{ fontSize: 12.5, color: colors.foregroundMuted }}>Cancel</Text>
             </Pressable>
           </View>
+        </View>}
+
+        {panel === "share" && <View testID="router-quest-share-panel" style={{ marginTop: 4, padding: 14, borderRadius: 8, backgroundColor: colors.surface1, borderWidth: 1, borderColor: colors.border, gap: 12 }}>
+          <View style={{ gap: 4 }}>
+            <Eyebrow colors={colors}>Share quest externally</Eyebrow>
+            <Text style={{ fontSize: 13.5, lineHeight: 19, color: colors.foregroundMuted }}>
+              Publishes a revocable snapshot anyone can read in a browser or paste into their AI without joining Router, optionally paired with a bounded invite to #{groupId}.
+            </Text>
+          </View>
+
+          <HostTextInput testID="router-quest-share-intro" value={shareIntro} onChangeText={setShareIntro} multiline
+            placeholder="Optional note for the person you’re sharing this with…" placeholderTextColor={colors.foregroundMuted}
+            style={{ minHeight: 46, padding: 8, borderRadius: 6, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0, color: colors.foreground, fontSize: 13, textAlignVertical: "top" } as object} />
+
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+            <Pressable testID="router-quest-share-invite-toggle" accessibilityRole="button"
+              onPress={() => setShareWithInvite(v => !v)}
+              style={{
+                paddingHorizontal: 10, paddingVertical: 5, borderRadius: 999, borderWidth: 1,
+                borderColor: shareWithInvite ? colors.accent : colors.border,
+                backgroundColor: shareWithInvite ? alpha(colors.accent, 0.12, colors.surface0) : colors.surface0,
+              }}>
+              <Text style={{ fontSize: 12.5, fontWeight: "500", color: shareWithInvite ? colors.accent : colors.foregroundMuted }}>
+                {shareWithInvite ? "✓ Attach group invite (14d)" : "Read-only (no invite)"}
+              </Text>
+            </Pressable>
+
+            {shareWithInvite && ([1, 5, 10] as const).map(n => <Pressable key={n} testID={`router-quest-share-uses-${n}`} accessibilityRole="button"
+              onPress={() => setShareInviteUses(n)}
+              style={{
+                paddingHorizontal: 9, paddingVertical: 5, borderRadius: 999, borderWidth: 1,
+                borderColor: shareInviteUses === n ? colors.foreground : colors.border,
+                backgroundColor: shareInviteUses === n ? colors.surface2 : colors.surface0,
+              }}>
+              <Text style={{ fontSize: 12, fontWeight: "500", color: shareInviteUses === n ? colors.foreground : colors.foregroundMuted }}>
+                {n === 1 ? "1 join" : `${n} joins`}
+              </Text>
+            </Pressable>)}
+
+            {memberCount > 1 && <Pressable testID="router-quest-share-others-toggle" accessibilityRole="button"
+              onPress={() => setShareIncludeOthers(v => !v)}
+              style={{
+                paddingHorizontal: 10, paddingVertical: 5, borderRadius: 999, borderWidth: 1,
+                borderColor: shareIncludeOthers ? colors.statusWarning : colors.border,
+                backgroundColor: shareIncludeOthers ? alpha(colors.statusWarning, 0.12, colors.surface0) : colors.surface0,
+              }}>
+              <Text style={{ fontSize: 12.5, fontWeight: "500", color: shareIncludeOthers ? colors.statusWarning : colors.foregroundMuted }}>
+                {shareIncludeOthers ? "Include other members’ prose" : "Own notes + scoreboard only"}
+              </Text>
+            </Pressable>}
+          </View>
+
+          {shareError && <Text testID="router-quest-share-error" style={{ fontSize: 12.5, color: colors.statusDanger }}>{shareError}</Text>}
+
+          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+            <ActionButton testID="router-quest-share-submit" primary disabled={shareBusy}
+              label={shareBusy ? "Creating…" : shares.length ? "Create new share link" : "Create share link"}
+              onPress={() => { void submitShare(); }} colors={colors} />
+            <Pressable accessibilityRole="button" onPress={() => setPanel(null)}>
+              <Text style={{ fontSize: 13, color: colors.foregroundMuted }}>Close</Text>
+            </Pressable>
+          </View>
+
+          {latestShare && <View testID="router-quest-share-result" style={{ padding: 12, borderRadius: 8, backgroundColor: colors.surface0, borderWidth: 1, borderColor: colors.border, gap: 8 }}>
+            <Text style={{ fontSize: 12.5, fontWeight: "600", color: colors.foreground }}>
+              {latestShare.invite ? "Invite + Quest link (read without joining, or click to join)" : "Read-only Quest link"}
+            </Text>
+            <Text selectable testID="router-quest-share-url" style={{ fontFamily: mono, fontSize: 12.5, lineHeight: 18, color: colors.accent }}>
+              {latestShare.invite ? latestShare.invite.combinedUrl : latestShare.share.shareUrl}
+            </Text>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+              {latestShare.invite && <ActionButton testID="router-quest-share-copy-combined" primary
+                label={copiedTag === "combined" ? "Copied ✓" : "Copy invite + quest link"}
+                onPress={() => { void copyShareText(latestShare.invite!.combinedUrl, "combined", "Invite + quest link"); }} colors={colors} />}
+              <ActionButton testID="router-quest-share-copy-readonly" outlined
+                label={copiedTag === "readonly" ? "Copied ✓" : "Copy read-only link"}
+                onPress={() => { void copyShareText(latestShare.share.shareUrl, "readonly", "Read-only link"); }} colors={colors} />
+              {latestShare.invite && <ActionButton testID="router-quest-share-copy-agent" outlined
+                label={copiedTag === "agent" ? "Copied ✓" : "Copy for their AI agent"}
+                onPress={() => { void copyShareText(latestShare.invite!.agentMessage, "agent", "Agent invite message"); }} colors={colors} />}
+            </View>
+            {latestShare.share.omittedOtherMemberNotes > 0 && <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+              {latestShare.share.omittedOtherMemberNotes} private note{latestShare.share.omittedOtherMemberNotes === 1 ? "" : "s"} by other members omitted from this snapshot.
+            </Text>}
+          </View>}
+
+          {shareLoading && <Text style={{ fontSize: 12.5, color: colors.foregroundMuted }}>Loading active shares…</Text>}
+          {!shareLoading && shares.length > 0 && <View testID="router-quest-share-list" style={{ paddingTop: 8, borderTopWidth: 1, borderColor: colors.border, gap: 8 }}>
+            <Eyebrow colors={colors}>Active shared briefs · {shares.length}</Eyebrow>
+            {shares.map(s => <View key={s.id} testID={`router-quest-share-item-${s.id}`}
+              style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8, paddingVertical: 6, borderTopWidth: 1, borderColor: colors.border }}>
+              <View style={{ flex: 1, minWidth: 160, gap: 2 }}>
+                <Text selectable numberOfLines={1} style={{ fontFamily: mono, fontSize: 12.5, color: colors.foreground }}>{s.shareUrl}</Text>
+                <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>
+                  Snapshot {shortWhen(s.capturedAt, now)} · {s.noteScope === "all-group-notes" ? "all group notes" : "own notes + scoreboard"}
+                </Text>
+              </View>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+                <Pressable accessibilityRole="button" onPress={() => { void copyShareText(s.shareUrl, `copy-${s.id}`, "Read-only link"); }}>
+                  <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.accent }}>{copiedTag === `copy-${s.id}` ? "Copied" : "Copy"}</Text>
+                </Pressable>
+                <Pressable testID={`router-quest-share-refresh-${s.id}`} accessibilityRole="button" disabled={shareBusy} onPress={() => { void submitShare(s.id); }}>
+                  <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.foreground }}>Refresh</Text>
+                </Pressable>
+                <Pressable testID={`router-quest-share-revoke-${s.id}`} accessibilityRole="button" disabled={shareBusy} onPress={() => { void handleRevokeShare(s.id); }}>
+                  <Text style={{ fontSize: 12.5, fontWeight: "500", color: colors.statusDanger }}>Revoke</Text>
+                </Pressable>
+              </View>
+            </View>)}
+          </View>}
         </View>}
       </View>
 

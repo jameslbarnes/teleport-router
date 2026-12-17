@@ -1,7 +1,7 @@
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type {
-  Alert, Conversation, ConversationKey, Home, Live, Message, MessageState, OpenConversation, QuestsPayload, QuestGroup, QuestView, Thread,
-  deleteMessage, findPeople, markBadgesSeen, markConversationRead, messageShown, publishMessage, sendMessage, sendQuestNote, syncMessages, undoMessage,
+  Alert, Conversation, ConversationKey, Home, Live, Message, MessageState, OpenConversation, QuestsPayload, QuestGroup, QuestShareInvite, QuestShareSummary, QuestView, Thread,
+  deleteMessage, findPeople, listQuestShares, markBadgesSeen, markConversationRead, messageShown, publishMessage, revokeQuestShare, sendMessage, sendQuestNote, shareQuest, syncMessages, undoMessage,
 } from "../shared/contracts";
 import { computeActivity } from "./activity";
 import { ActivityState } from "./activity-state";
@@ -748,6 +748,75 @@ export class RouterMessages {
     } catch (error) { return failed(error); }
   }
 
+  /** Lists active revocable external Quest Brief shares for one quest (group admin only). */
+  async listQuestShares(input: RpcInput<typeof listQuestShares>): Promise<RpcOutput<typeof listQuestShares>> {
+    try {
+      await this.ready();
+      const groupId = input.groupId.trim().toLowerCase().replace(/^#/, "");
+      const questName = input.questName.trim().toLowerCase();
+      let body: Raw;
+      try {
+        body = await this.call("GET", `/api/channels/${encodeURIComponent(groupId)}/quests/${encodeURIComponent(questName)}/shares`);
+      } catch (error) {
+        if (error instanceof HttpStatus && error.status === 404) throw problem("not_found", error.detail ?? "Quest shares are not available on this server.");
+        if (error instanceof HttpStatus && error.status < 500) throw problem("refused", error.detail ?? `Couldn't list quest shares (HTTP ${error.status}).`);
+        throw error;
+      }
+      const shares = (Array.isArray(body.shares) ? body.shares : [])
+        .map(normalizeQuestShareSummary)
+        .filter((s): s is QuestShareSummary => s !== null);
+      return { ok: true, shares };
+    } catch (error) { return failed(error); }
+  }
+
+  /** Creates or refreshes a revocable external Quest Brief snapshot, optionally paired with a bounded group invite. */
+  async shareQuest(input: RpcInput<typeof shareQuest>): Promise<RpcOutput<typeof shareQuest>> {
+    try {
+      await this.ready();
+      const groupId = input.groupId.trim().toLowerCase().replace(/^#/, "");
+      const questName = input.questName.trim().toLowerCase();
+      let body: Raw;
+      try {
+        body = await this.call("POST", `/api/channels/${encodeURIComponent(groupId)}/quests/${encodeURIComponent(questName)}/share`, {
+          body: {
+            ...(input.shareId ? { share_id: input.shareId } : {}),
+            ...(input.intro !== undefined ? { intro: input.intro } : {}),
+            ...(input.includeOtherMembers !== undefined ? { include_other_members: input.includeOtherMembers } : {}),
+            ...(input.includeInvite !== undefined ? { include_invite: input.includeInvite } : {}),
+            ...(input.inviteMaxUses !== undefined ? { invite_max_uses: input.inviteMaxUses } : {}),
+            ...(input.inviteExpiresInHours !== undefined ? { invite_expires_in_hours: input.inviteExpiresInHours } : {}),
+          },
+        });
+      } catch (error) {
+        if (error instanceof HttpStatus && error.status === 404) throw problem("not_found", error.detail ?? "Quest sharing is not available for this quest.");
+        if (error instanceof HttpStatus && error.status < 500) throw problem("refused", error.detail ?? `Couldn't share the quest (HTTP ${error.status}).`);
+        throw error;
+      }
+      const share = normalizeQuestShareSummary(body.share);
+      if (!share) throw problem("unreachable", "The Router's answer didn't include the shared quest details.");
+      const invite = normalizeQuestShareInvite(body.invite);
+      return { ok: true, share, ...(invite ? { invite } : {}) };
+    } catch (error) { return failed(error); }
+  }
+
+  /** Revokes an external Quest Brief share so its link stops working immediately. */
+  async revokeQuestShare(input: RpcInput<typeof revokeQuestShare>): Promise<RpcOutput<typeof revokeQuestShare>> {
+    try {
+      await this.ready();
+      const groupId = input.groupId.trim().toLowerCase().replace(/^#/, "");
+      const questName = input.questName.trim().toLowerCase();
+      const shareId = input.shareId.trim();
+      try {
+        await this.call("DELETE", `/api/channels/${encodeURIComponent(groupId)}/quests/${encodeURIComponent(questName)}/shares/${encodeURIComponent(shareId)}`);
+      } catch (error) {
+        if (error instanceof HttpStatus && error.status === 404) throw problem("not_found", error.detail ?? "That shared quest link was already revoked or not found.");
+        if (error instanceof HttpStatus && error.status < 500) throw problem("refused", error.detail ?? `Couldn't revoke the shared quest (HTTP ${error.status}).`);
+        throw error;
+      }
+      return { ok: true, id: shareId };
+    } catch (error) { return failed(error); }
+  }
+
   // ── Writes to the Router ───────────────────────────────────────────────────
 
   private async recordNotice(entry: Entry, conversationRef: string) {
@@ -1453,8 +1522,41 @@ export function normalizeQuestsPayload(body: Raw): QuestsPayload {
       soloQuests: caps?.soloQuests === true,
       questTraceRequests: caps?.questTraceRequests === true,
       ...(caps?.paretoQuests === true ? { paretoQuests: true } : {}),
+      ...(caps?.questShares === true ? { questShares: true } : {}),
     },
   };
+}
+
+function normalizeQuestShareSummary(raw: unknown): QuestShareSummary | null {
+  const s = asObj(raw);
+  if (!s) return null;
+  const id = asStr(s.id, 64), groupId = asStr(s.groupId, 64), questName = asStr(s.questName, 80), createdBy = asStr(s.createdBy, 40);
+  const createdAt = asNum(s.createdAt), updatedAt = asNum(s.updatedAt), capturedAt = asNum(s.capturedAt);
+  const shareUrl = asStr(s.shareUrl, 500), markdownUrl = asStr(s.markdownUrl, 500);
+  const noteScope = s.noteScope === "all-group-notes" ? "all-group-notes" as const : s.noteScope === "own-notes" ? "own-notes" as const : undefined;
+  const omittedOtherMemberNotes = asNum(s.omittedOtherMemberNotes);
+  if (!id || !groupId || !questName || !createdBy || createdAt === undefined || updatedAt === undefined || capturedAt === undefined || !shareUrl || !markdownUrl || !noteScope || omittedOtherMemberNotes === undefined) {
+    return null;
+  }
+  const intro = asStr(s.intro, 2000);
+  return {
+    id, groupId, questName, createdBy, createdAt, updatedAt, capturedAt, noteScope,
+    omittedOtherMemberNotes: Math.max(0, Math.floor(omittedOtherMemberNotes)),
+    shareUrl, markdownUrl,
+    ...(intro ? { intro } : {}),
+  };
+}
+
+function normalizeQuestShareInvite(raw: unknown): QuestShareInvite | undefined {
+  const i = asObj(raw);
+  if (!i) return undefined;
+  const token = asStr(i.token, 120), expiresAt = asNum(i.expiresAt), maxUses = asNum(i.maxUses);
+  const combinedUrl = asStr(i.combinedUrl, 800), desktopUrl = asStr(i.desktopUrl, 500), inviteUrl = asStr(i.inviteUrl, 500);
+  const agentUrl = asStr(i.agentUrl, 500), agentMessage = asStr(i.agentMessage, 4000), message = asStr(i.message, 6000);
+  if (!token || expiresAt === undefined || maxUses === undefined || !combinedUrl || !desktopUrl || !inviteUrl || !agentUrl || !agentMessage || !message) {
+    return undefined;
+  }
+  return { token, expiresAt, maxUses: Math.max(1, Math.floor(maxUses)), combinedUrl, desktopUrl, inviteUrl, agentUrl, agentMessage, message };
 }
 
 /** Matches local Paseo agents to a quest by structured quest labels first, then slug or spaced words in title. */

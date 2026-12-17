@@ -532,6 +532,18 @@ export interface Storage {
   /** Persist the private spark room for a pair of handles */
   setSparkPairRoom(handleA: string, handleB: string, roomId: string): Promise<void>;
 
+  /** Save or update a revocable external Quest Brief snapshot */
+  saveQuestShare(share: import('./quest-shares.js').QuestShareRecord): Promise<import('./quest-shares.js').QuestShareRecord>;
+
+  /** Fetch a shared Quest Brief by ID (returns null when absent) */
+  getQuestShare(id: string): Promise<import('./quest-shares.js').QuestShareRecord | null>;
+
+  /** List Quest Brief shares for one quest in a group, newest first */
+  listQuestSharesByQuest(groupId: string, questName: string): Promise<import('./quest-shares.js').QuestShareRecord[]>;
+
+  /** Revoke a Quest Brief share so it is no longer publicly readable */
+  revokeQuestShare(id: string, revokedAt: number): Promise<import('./quest-shares.js').QuestShareRecord | null>;
+
 }
 
 function getSparkPairKey(handleA: string, handleB: string): string {
@@ -799,6 +811,7 @@ export class MemoryStorage implements Storage {
 
   private channels: Map<string, Channel> = new Map();
   private invites: Map<string, ChannelInvite> = new Map();
+  private questShares: Map<string, import('./quest-shares.js').QuestShareRecord> = new Map();
 
   async createChannel(channel: Channel): Promise<Channel> {
     if (this.channels.has(channel.id)) {
@@ -905,6 +918,34 @@ export class MemoryStorage implements Storage {
 
   async setSparkPairRoom(handleA: string, handleB: string, roomId: string): Promise<void> {
     this.sparkPairRooms.set(getSparkPairKey(handleA, handleB), roomId);
+  }
+
+  async saveQuestShare(share: import('./quest-shares.js').QuestShareRecord): Promise<import('./quest-shares.js').QuestShareRecord> {
+    const copy = JSON.parse(JSON.stringify(share)) as import('./quest-shares.js').QuestShareRecord;
+    this.questShares.set(copy.id, copy);
+    return copy;
+  }
+
+  async getQuestShare(id: string): Promise<import('./quest-shares.js').QuestShareRecord | null> {
+    const found = this.questShares.get(id);
+    return found ? JSON.parse(JSON.stringify(found)) as import('./quest-shares.js').QuestShareRecord : null;
+  }
+
+  async listQuestSharesByQuest(groupId: string, questName: string): Promise<import('./quest-shares.js').QuestShareRecord[]> {
+    const g = groupId.toLowerCase();
+    const q = questName.toLowerCase();
+    return Array.from(this.questShares.values())
+      .filter(s => s.groupId.toLowerCase() === g && s.questName.toLowerCase() === q)
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .map(s => JSON.parse(JSON.stringify(s)) as import('./quest-shares.js').QuestShareRecord);
+  }
+
+  async revokeQuestShare(id: string, revokedAt: number): Promise<import('./quest-shares.js').QuestShareRecord | null> {
+    const found = this.questShares.get(id);
+    if (!found) return null;
+    const updated = { ...found, revokedAt, updatedAt: revokedAt };
+    this.questShares.set(id, updated);
+    return JSON.parse(JSON.stringify(updated)) as import('./quest-shares.js').QuestShareRecord;
   }
 
   private summaries = new Map<string, Summary>();
@@ -1708,6 +1749,7 @@ export class FirestoreStorage implements Storage {
 
   private channelsCollection = 'channels';
   private invitesCollection = 'channel_invites';
+  private questSharesCollection = 'quest_shares';
   private sparkPairRoomsCollection = 'spark_pair_rooms';
 
   async createChannel(channel: Channel): Promise<Channel> {
@@ -1888,6 +1930,39 @@ export class FirestoreStorage implements Storage {
         roomId,
         updatedAt: Date.now(),
       });
+  }
+
+  async saveQuestShare(share: import('./quest-shares.js').QuestShareRecord): Promise<import('./quest-shares.js').QuestShareRecord> {
+    const clean = JSON.parse(JSON.stringify(share)) as import('./quest-shares.js').QuestShareRecord;
+    const { id, ...rest } = clean;
+    await this.db.collection(this.questSharesCollection).doc(id).set(rest);
+    return clean;
+  }
+
+  async getQuestShare(id: string): Promise<import('./quest-shares.js').QuestShareRecord | null> {
+    const doc = await this.db.collection(this.questSharesCollection).doc(id).get();
+    if (!doc.exists) return null;
+    return { id: doc.id, ...doc.data() } as import('./quest-shares.js').QuestShareRecord;
+  }
+
+  async listQuestSharesByQuest(groupId: string, questName: string): Promise<import('./quest-shares.js').QuestShareRecord[]> {
+    const snapshot = await this.db
+      .collection(this.questSharesCollection)
+      .where('groupId', '==', groupId.toLowerCase())
+      .get();
+    const target = questName.toLowerCase();
+    return snapshot.docs
+      .map(doc => ({ id: doc.id, ...doc.data() } as import('./quest-shares.js').QuestShareRecord))
+      .filter(s => s.questName.toLowerCase() === target)
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  async revokeQuestShare(id: string, revokedAt: number): Promise<import('./quest-shares.js').QuestShareRecord | null> {
+    const ref = this.db.collection(this.questSharesCollection).doc(id);
+    const doc = await ref.get();
+    if (!doc.exists) return null;
+    await ref.update({ revokedAt, updatedAt: revokedAt });
+    return { id: doc.id, ...doc.data(), revokedAt, updatedAt: revokedAt } as import('./quest-shares.js').QuestShareRecord;
   }
 
 }
@@ -2483,6 +2558,22 @@ export class StagedStorage implements Storage {
 
   async setSparkPairRoom(handleA: string, handleB: string, roomId: string): Promise<void> {
     return this.published.setSparkPairRoom(handleA, handleB, roomId);
+  }
+
+  async saveQuestShare(share: import('./quest-shares.js').QuestShareRecord): Promise<import('./quest-shares.js').QuestShareRecord> {
+    return this.published.saveQuestShare(share);
+  }
+
+  async getQuestShare(id: string): Promise<import('./quest-shares.js').QuestShareRecord | null> {
+    return this.published.getQuestShare(id);
+  }
+
+  async listQuestSharesByQuest(groupId: string, questName: string): Promise<import('./quest-shares.js').QuestShareRecord[]> {
+    return this.published.listQuestSharesByQuest(groupId, questName);
+  }
+
+  async revokeQuestShare(id: string, revokedAt: number): Promise<import('./quest-shares.js').QuestShareRecord | null> {
+    return this.published.revokeQuestShare(id, revokedAt);
   }
 
 }

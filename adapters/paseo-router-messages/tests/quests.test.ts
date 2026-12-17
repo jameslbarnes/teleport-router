@@ -410,4 +410,63 @@ describe("quest UI helpers and prompt hand-offs", () => {
       store.dispose();
     }
   });
+
+  it("creates, lists, refreshes, and revokes shared Quest Briefs with optional invite links", async () => {
+    let t = 1_700_000_000_000;
+    const router = new FakeRouter();
+    router.now = () => t;
+    router.user("ada", KEYS.ada, "Ada").group("field-notes", ["ada", "ben"]);
+    router.questsResponse = {
+      capabilities: { questWrites: true, soloQuests: true, questTraceRequests: true, questShares: true },
+      groups: [{ groupId: "field-notes", name: "field notes", viewerIsAdmin: true, memberCount: 2, quests: [SAMPLE_QUEST] }],
+    };
+    const { service, cleanup } = makeService(router, () => t);
+    try {
+      const synced = await service.sync({ home: true, limit: 50, pace: "open" });
+      assert.equal(synced.ok, true);
+      assert.ok("quests" in synced && synced.quests?.capabilities.questShares === true);
+
+      const created = await service.shareQuest({
+        groupId: "field-notes",
+        questName: "agent-naming",
+        intro: "Take a look at our naming quest",
+        includeInvite: true,
+        inviteMaxUses: 1,
+        inviteExpiresInHours: 336,
+      });
+      if (!created.ok) assert.fail(created.message);
+      assert.equal(created.share.noteScope, "own-notes");
+      assert.equal(created.share.omittedOtherMemberNotes, 1);
+      assert.ok(created.invite?.combinedUrl.includes("#invite="));
+      assert.ok(created.invite?.desktopUrl.startsWith("router://invite/"));
+
+      const listed = await service.listQuestShares({ groupId: "field-notes", questName: "agent-naming" });
+      if (!listed.ok) assert.fail(listed.message);
+      assert.equal(listed.shares.length, 1);
+      assert.equal(listed.shares[0]!.id, created.share.id);
+
+      t += 60_000;
+      const refreshed = await service.shareQuest({
+        groupId: "field-notes",
+        questName: "agent-naming",
+        shareId: created.share.id,
+        includeOtherMembers: true,
+        includeInvite: false,
+      });
+      if (!refreshed.ok) assert.fail(refreshed.message);
+      assert.equal(refreshed.share.id, created.share.id);
+      assert.equal(refreshed.share.noteScope, "all-group-notes");
+      assert.equal(refreshed.invite, undefined);
+
+      const revoked = await service.revokeQuestShare({ groupId: "field-notes", questName: "agent-naming", shareId: created.share.id });
+      assert.equal(revoked.ok, true);
+
+      const listedAfter = await service.listQuestShares({ groupId: "field-notes", questName: "agent-naming" });
+      if (!listedAfter.ok) assert.fail(listedAfter.message);
+      assert.equal(listedAfter.shares.length, 0);
+      assert.ok(router.calls.every(c => !c.keyInUrl));
+    } finally {
+      cleanup();
+    }
+  });
 });
