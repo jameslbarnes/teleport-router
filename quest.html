@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <!-- QUEST_META -->
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/router.css?v=1">
+  <style>
+    /* Layout for the shared Quest Brief page. Colours, type and components come from router.css. */
+    .q-page { max-width: 820px; }
+    .q-header-actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--s-2); font-family: var(--font-ui); font-size: var(--t-sm); }
+    .q-copy-state { font-family: var(--font-ui); font-size: var(--t-xs); color: var(--fg-muted); }
+
+    .q-invite {
+      margin: 0 0 var(--s-5);
+      padding: var(--s-4) var(--s-5);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--accent);
+      border-radius: var(--r-md);
+      font-family: var(--font-ui);
+    }
+    .q-invite--muted { border-left-color: var(--border-strong); background: var(--surface-sunk); }
+    .q-invite h2 { margin: 0 0 var(--s-2); font-family: var(--font-read); font-size: var(--t-h3); font-weight: 500; }
+    .q-invite p { margin: 0 0 var(--s-3); font-size: var(--t-sm); line-height: 1.55; color: var(--fg-muted); }
+    .q-invite .r-actions { margin-top: var(--s-2); }
+    .q-invite-details { margin-top: var(--s-3); padding-top: var(--s-3); border-top: 1px solid var(--border); font-size: var(--t-sm); }
+    .q-invite-details summary { cursor: pointer; font-weight: 500; color: var(--fg); }
+    .q-invite-details pre {
+      margin: var(--s-2) 0;
+      padding: var(--s-3);
+      background: var(--surface-sunk);
+      border: 1px solid var(--border);
+      border-radius: var(--r-sm);
+      font-size: var(--t-xs);
+      line-height: 1.5;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    .q-stage {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: var(--s-2);
+      margin: 0 0 var(--s-2);
+      font-family: var(--font-ui);
+      font-size: var(--t-xs);
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--fg-muted);
+    }
+    .q-stage-active { color: var(--fg); font-weight: 600; }
+    .q-stage-stopped { color: var(--danger); font-weight: 600; }
+
+    .q-hero h1 { margin: 0 0 var(--s-3); font-family: var(--font-read); font-size: var(--t-h1); font-weight: 500; line-height: 1.15; letter-spacing: -0.02em; }
+    .q-goal { margin: 0 0 var(--s-3); font-family: var(--font-read); font-size: var(--t-h3); line-height: 1.5; color: var(--fg); }
+    .q-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: var(--s-2) var(--s-4);
+      margin: 0 0 var(--s-5);
+      font-family: var(--font-mono);
+      font-size: var(--t-xs);
+      color: var(--fg-muted);
+    }
+
+    .q-intro {
+      margin: 0 0 var(--s-5);
+      padding: var(--s-4) var(--s-5);
+      background: var(--surface-sunk);
+      border: 1px solid var(--border);
+      border-radius: var(--r-md);
+    }
+    .q-intro-label {
+      margin: 0 0 var(--s-2);
+      font-family: var(--font-ui);
+      font-size: var(--t-xs);
+      font-weight: 600;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      color: var(--fg-muted);
+    }
+
+    .q-section { margin: 0 0 var(--s-6); padding-top: var(--s-5); border-top: 1px solid var(--border); }
+    .q-section-head { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: var(--s-2); margin: 0 0 var(--s-3); }
+    .q-section h2 { margin: 0; font-family: var(--font-read); font-size: var(--t-h2); font-weight: 500; }
+    .q-sub { margin: 0 0 var(--s-3); font-family: var(--font-ui); font-size: var(--t-sm); color: var(--fg-muted); }
+
+    .q-score-banner {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: var(--s-3);
+      margin: 0 0 var(--s-4);
+    }
+    .q-stat {
+      padding: var(--s-3) var(--s-4);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--r-md);
+    }
+    .q-stat-label { font-family: var(--font-ui); font-size: var(--t-xs); text-transform: uppercase; letter-spacing: 0.05em; color: var(--fg-muted); margin: 0 0 var(--s-1); }
+    .q-stat-value { font-family: var(--font-mono); font-size: 1.35rem; font-weight: 500; color: var(--fg); margin: 0; }
+    .q-stat-note { font-family: var(--font-ui); font-size: var(--t-xs); color: var(--fg-muted); margin: var(--s-1) 0 0; }
+
+    .q-table-wrap { overflow-x: auto; margin: 0 0 var(--s-4); border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface); }
+    .q-table { width: 100%; border-collapse: collapse; font-family: var(--font-ui); font-size: var(--t-sm); }
+    .q-table th, .q-table td { padding: var(--s-3) var(--s-4); text-align: left; border-bottom: 1px solid var(--border); vertical-align: top; }
+    .q-table tr:last-child td { border-bottom: 0; }
+    .q-table th { font-size: var(--t-xs); font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--fg-muted); background: var(--surface-sunk); }
+    .q-table td.num, .q-table th.num { text-align: right; font-family: var(--font-mono); white-space: nowrap; }
+    .q-table-sub { display: block; font-size: var(--t-xs); color: var(--fg-muted); margin-top: 2px; }
+
+    .q-chart-card {
+      margin: 0 0 var(--s-4);
+      padding: var(--s-4);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--r-md);
+    }
+    .q-chart-title { margin: 0 0 var(--s-2); font-family: var(--font-ui); font-size: var(--t-xs); font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--fg-muted); }
+    .q-chart-svg { width: 100%; height: auto; display: block; }
+
+    .q-filters { display: flex; flex-wrap: wrap; gap: var(--s-2); margin: 0 0 var(--s-4); }
+    .q-filter {
+      padding: var(--s-1) var(--s-3);
+      font-family: var(--font-ui);
+      font-size: var(--t-sm);
+      color: var(--fg-muted);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      cursor: pointer;
+    }
+    .q-filter[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 500; }
+
+    .q-list { display: flex; flex-direction: column; gap: var(--s-3); }
+    .q-card {
+      padding: var(--s-4);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--r-md);
+    }
+    .q-card-head {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: var(--s-2);
+      margin: 0 0 var(--s-2);
+      font-family: var(--font-mono);
+      font-size: var(--t-xs);
+      color: var(--fg-muted);
+    }
+    .q-card-score { font-family: var(--font-mono); font-size: var(--t-sm); font-weight: 500; color: var(--fg); }
+    .q-card-title { margin: 0 0 var(--s-2); font-family: var(--font-read); font-size: var(--t-h3); font-weight: 500; }
+
+    .q-badge {
+      display: inline-block;
+      padding: 1px 8px;
+      border-radius: 999px;
+      font-family: var(--font-ui);
+      font-size: var(--t-xs);
+      font-weight: 500;
+      background: var(--surface-sunk);
+      color: var(--fg-muted);
+    }
+    .q-badge--accent { background: var(--accent-soft); color: var(--accent); }
+    .q-badge--success { background: var(--success-soft); color: var(--success); }
+    .q-badge--waiting { background: var(--waiting-soft); color: var(--waiting); }
+    .q-badge--danger { background: var(--danger-soft); color: var(--danger); }
+
+    .q-prose { font-family: var(--font-read); font-size: var(--t-base); line-height: 1.65; overflow-wrap: anywhere; }
+    .q-prose p { margin: 0 0 var(--s-3); }
+    .q-prose p:last-child { margin-bottom: 0; }
+    .q-prose pre { overflow-x: auto; padding: var(--s-3); background: var(--surface-sunk); border-radius: var(--r-sm); font-size: var(--t-xs); }
+    .q-prose ul, .q-prose ol { margin: 0 0 var(--s-3); padding-left: 1.4em; }
+
+    .q-sources { list-style: none; margin: var(--s-3) 0 0; padding: var(--s-2) 0 0; border-top: 1px solid var(--border); font-family: var(--font-ui); font-size: var(--t-xs); display: flex; flex-direction: column; gap: var(--s-1); }
+    .q-sources a { overflow-wrap: anywhere; }
+
+    .q-details { margin-top: var(--s-3); font-family: var(--font-ui); font-size: var(--t-sm); color: var(--fg-muted); }
+    .q-details summary { cursor: pointer; font-weight: 500; color: var(--fg); }
+    .q-details p { margin: var(--s-2) 0 0; }
+
+    .q-privacy-note {
+      margin: var(--s-5) 0 0;
+      padding: var(--s-3) var(--s-4);
+      background: var(--surface-sunk);
+      border: 1px solid var(--border);
+      border-radius: var(--r-md);
+      font-family: var(--font-ui);
+      font-size: var(--t-sm);
+      color: var(--fg-muted);
+    }
+
+    .q-footer {
+      margin-top: var(--s-6);
+      padding-top: var(--s-5);
+      border-top: 1px solid var(--border);
+      font-family: var(--font-ui);
+      font-size: var(--t-sm);
+      color: var(--fg-muted);
+    }
+    .q-footer p { margin: 0 0 var(--s-3); line-height: 1.55; }
+  </style>
+  <script src="/vendor/marked.min.js" defer></script>
+  <script src="/vendor/purify.min.js" defer></script>
+  <script src="/safe-html.js" defer></script>
+  <script src="/quest.js" defer></script>
+</head>
+<body>
+  <main class="r-page q-page">
+    <header class="r-header">
+      <a class="r-brand" href="/">Router</a>
+      <div class="q-header-actions" id="header-actions" hidden>
+        <span id="copy-state" class="q-copy-state" role="status" aria-live="polite"></span>
+        <button id="copy-ai-btn" type="button" class="r-btn">Copy for your AI</button>
+        <a id="md-link" class="r-btn" href="#">Markdown</a>
+      </div>
+    </header>
+
+    <div id="status" class="r-status" role="status" aria-live="polite">Loading quest brief…</div>
+    <section id="invite-banner" hidden></section>
+    <article id="quest-root" hidden></article>
+  </main>
+</body>
+</html>

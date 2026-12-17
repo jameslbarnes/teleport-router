@@ -5,6 +5,8 @@ import { b64, encryptBackup, decryptBackup } from './recovery.mjs';
 const $ = id => document.getElementById(id), params = new URLSearchParams(location.search);
 const screens = ['account', 'storage', 'discord', 'rules', 'connect', 'ready'];
 let groupId = params.get('group'), invite = params.get('channelinvite'), key = localStorage.getItem('router_key');
+const rawQuestParam = (params.get('quest') || '').trim().toLowerCase();
+const inviteQuest = /^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]?$/.test(rawQuestParam) ? rawQuestParam : '';
 let identity, context, storage, discord, rules, backup, envelope, step = 0, busy = false;
 let pairing;
 const retryText = 'This step did not finish. Try again.';
@@ -64,7 +66,7 @@ async function groupContext() {
     catch (error) { if (!invite) throw error; }
   }
   if (!invite) throw Error('To join a group, open its invitation link.');
-  return request('/api/group-onboarding?channelinvite=' + encodeURIComponent(invite) + (groupId ? '&group=' + encodeURIComponent(groupId) : ''));
+  return request('/api/group-onboarding?channelinvite=' + encodeURIComponent(invite) + (groupId ? '&group=' + encodeURIComponent(groupId) : '') + (inviteQuest ? '&quest=' + encodeURIComponent(inviteQuest) : ''));
 }
 function showGroup() {
   groupId = context.group.id;
@@ -86,7 +88,7 @@ function showGroup() {
           : 'Download Router';
       }
       const openApp = $('open-router-app');
-      if (openApp) openApp.href = 'router://invite/' + encodeURIComponent(invite);
+      if (openApp) openApp.href = 'router://invite/' + encodeURIComponent(invite) + (inviteQuest ? '?quest=' + encodeURIComponent(inviteQuest) : '');
       const copyCode = $('copy-invite-code');
       if (copyCode && !copyCode.dataset.bound) {
         copyCode.dataset.bound = '1';

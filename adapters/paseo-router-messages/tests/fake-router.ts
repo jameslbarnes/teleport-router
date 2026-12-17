@@ -20,7 +20,11 @@ export class FakeRouter {
   notes: Note[] = [];
   pending = new Set<string>();
   /** When null, GET /api/quests answers 404 (quests off on this server). */
-  questsResponse: { groups: unknown[]; capabilities?: { questWrites: boolean; soloQuests: boolean; questTraceRequests: boolean } } | null = null;
+  questsResponse: { groups: unknown[]; capabilities?: { questWrites: boolean; soloQuests: boolean; questTraceRequests: boolean; questShares?: boolean } } | null = null;
+  questShares: Array<{
+    id: string; groupId: string; questName: string; createdBy: string; createdAt: number; updatedAt: number; capturedAt: number;
+    intro?: string; noteScope: "own-notes" | "all-group-notes"; omittedOtherMemberNotes: number; shareUrl: string; markdownUrl: string; revoked?: boolean;
+  }> = [];
   calls: { method: string; path: string; auth: boolean; keyInUrl: boolean; limit?: string }[] = [];
   /** While true, every request fails as if the Router were restarting. */
   down = false;
@@ -116,6 +120,50 @@ export class FakeRouter {
       if (!this.questsResponse) return this.json(404, { error: "Quests are switched off on this server." });
       if (!viewer) return this.json(401, { error: "Sign in with your Router key to see quests." });
       return this.json(200, { viewer: viewer.handle, ...(this.questsResponse.capabilities ? { capabilities: this.questsResponse.capabilities } : {}), groups: this.questsResponse.groups });
+    }
+    const listShares = path.match(/^\/api\/channels\/([^/]+)\/quests\/([^/]+)\/shares$/);
+    if (method === "GET" && listShares) {
+      if (!viewer) return this.json(401, { error: "Sign in required." });
+      const [, gid, qname] = listShares;
+      return this.json(200, { shares: this.questShares.filter(s => !s.revoked && s.groupId === gid && s.questName === qname) });
+    }
+    const sharePost = path.match(/^\/api\/channels\/([^/]+)\/quests\/([^/]+)\/share$/);
+    if (method === "POST" && sharePost) {
+      if (!viewer) return this.json(401, { error: "Sign in required." });
+      const [, gid, qname] = sharePost;
+      const now = this.now();
+      const existing = body.share_id ? this.questShares.find(s => s.id === body.share_id && !s.revoked) : undefined;
+      const id = existing ? existing.id : `share${String(this.next++).padStart(6, "0")}`;
+      const summary = {
+        id, groupId: gid, questName: qname, createdBy: existing?.createdBy ?? viewer.handle,
+        createdAt: existing?.createdAt ?? now, updatedAt: now, capturedAt: now,
+        ...(body.intro ? { intro: String(body.intro) } : {}),
+        noteScope: body.include_other_members ? "all-group-notes" as const : "own-notes" as const,
+        omittedOtherMemberNotes: body.include_other_members ? 0 : 1,
+        shareUrl: `https://router.test/q/${id}`,
+        markdownUrl: `https://router.test/q/${id}.md`,
+      };
+      this.questShares = [summary, ...this.questShares.filter(s => s.id !== id)];
+      const invite = body.include_invite ? {
+        token: `inv-${id}`,
+        expiresAt: now + (body.invite_expires_in_hours ?? 336) * 3600_000,
+        maxUses: body.invite_max_uses ?? 1,
+        combinedUrl: `https://router.test/q/${id}#invite=inv-${id}`,
+        desktopUrl: `router://invite/inv-${id}?quest=${qname}`,
+        inviteUrl: `https://router.test/join?channelinvite=inv-${id}&quest=${qname}`,
+        agentUrl: `https://router.test/agent-invite/inv-${id}?quest=${qname}`,
+        agentMessage: `Fetch https://router.test/agent-invite/inv-${id}?quest=${qname}`,
+        message: `You're invited to ${qname}`,
+      } : undefined;
+      return this.json(existing ? 200 : 201, { share: summary, ...(invite ? { invite } : {}) });
+    }
+    const shareDel = path.match(/^\/api\/channels\/([^/]+)\/quests\/([^/]+)\/shares\/([^/]+)$/);
+    if (method === "DELETE" && shareDel) {
+      if (!viewer) return this.json(401, { error: "Sign in required." });
+      const target = this.questShares.find(s => s.id === shareDel[3] && !s.revoked);
+      if (!target) return this.json(404, { error: "Not found" });
+      target.revoked = true;
+      return this.json(200, { revoked: true, id: target.id });
     }
     if (method === "POST" && path === "/api/entries") {
       const user = this.byKey(body.secret_key);

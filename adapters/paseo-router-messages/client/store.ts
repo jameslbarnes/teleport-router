@@ -1,7 +1,7 @@
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type {
   ActivityScope, ActivityWindow, Alert, ConversationKey, Live, Message,
-  deleteMessage, findPeople, markBadgesSeen, markConversationRead, messageShown, publishMessage, sendMessage, sendQuestNote, syncMessages, undoMessage,
+  deleteMessage, findPeople, listQuestShares, markBadgesSeen, markConversationRead, messageShown, publishMessage, revokeQuestShare, sendMessage, sendQuestNote, shareQuest, syncMessages, undoMessage,
 } from "../shared/contracts";
 import type { QuestHandoff } from "./quest-handoff";
 
@@ -16,6 +16,9 @@ export interface Source {
   read(input: RpcInput<typeof markConversationRead>): Promise<RpcOutput<typeof markConversationRead>>;
   people(input: RpcInput<typeof findPeople>): Promise<RpcOutput<typeof findPeople>>;
   questNote?(input: RpcInput<typeof sendQuestNote>): Promise<RpcOutput<typeof sendQuestNote>>;
+  listQuestShares?(input: RpcInput<typeof listQuestShares>): Promise<RpcOutput<typeof listQuestShares>>;
+  shareQuest?(input: RpcInput<typeof shareQuest>): Promise<RpcOutput<typeof shareQuest>>;
+  revokeQuestShare?(input: RpcInput<typeof revokeQuestShare>): Promise<RpcOutput<typeof revokeQuestShare>>;
   badgesSeen?(input: RpcInput<typeof markBadgesSeen>): Promise<RpcOutput<typeof markBadgesSeen>>;
 }
 
@@ -545,6 +548,21 @@ export class Store {
 
   dismissQuestNotice() {
     if (this.state.questNotice) this.set({ questNotice: null });
+  }
+
+  async listQuestShares(groupId: string, questName: string) {
+    if (!this.source?.listQuestShares) return { ok: false as const, code: "unavailable" as const, message: "Quest sharing isn't available in this client yet." };
+    return this.source.listQuestShares({ groupId, questName }).catch(() => ({ ok: false as const, code: "unreachable" as const, message: "Couldn't load quest shares." }));
+  }
+
+  async shareQuest(input: RpcInput<typeof shareQuest>) {
+    if (!this.source?.shareQuest) return { ok: false as const, code: "unavailable" as const, message: "Quest sharing isn't available in this client yet." };
+    return this.source.shareQuest(input).catch(() => ({ ok: false as const, code: "unreachable" as const, message: "Couldn't share this quest right now." }));
+  }
+
+  async revokeQuestShare(groupId: string, questName: string, shareId: string) {
+    if (!this.source?.revokeQuestShare) return { ok: false as const, code: "unavailable" as const, message: "Quest sharing isn't available in this client yet." };
+    return this.source.revokeQuestShare({ groupId, questName, shareId }).catch(() => ({ ok: false as const, code: "unreachable" as const, message: "Couldn't revoke that share right now." }));
   }
 
   flash(text: string, tone: "info" | "error") {
