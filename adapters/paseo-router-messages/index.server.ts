@@ -1,6 +1,6 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
-  deleteMessage, findPeople, markBadgesSeen, markConversationRead, messageShown, messagesSettings, publishMessage, sendMessage, sendQuestNote, syncMessages, undoMessage,
+  deleteMessage, findPeople, listQuestShares, markBadgesSeen, markConversationRead, messageShown, messagesSettings, publishMessage, revokeQuestShare, sendMessage, sendQuestNote, shareQuest, syncMessages, undoMessage,
 } from "./shared/contracts";
 import { LocalChats } from "./server/chats";
 import { RouterMessages } from "./server/service";
@@ -25,6 +25,9 @@ export default function contribute(server: PluginServerContext) {
   server.handle(markConversationRead, input => messages.markRead(input));
   server.handle(findPeople, input => messages.people(input));
   server.handle(sendQuestNote, input => messages.questNote(input));
+  server.handle(listQuestShares, input => messages.listQuestShares(input));
+  server.handle(shareQuest, input => messages.shareQuest(input));
+  server.handle(revokeQuestShare, input => messages.revokeQuestShare(input));
   server.handle(markBadgesSeen, input => messages.markBadgesSeen(input));
   return () => messages.close();
 }

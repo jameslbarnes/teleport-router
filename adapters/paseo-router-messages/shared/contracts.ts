@@ -433,9 +433,39 @@ export const questsPayloadSchema = z.object({
     soloQuests: z.boolean(),
     questTraceRequests: z.boolean(),
     paretoQuests: z.boolean().optional(),
+    questShares: z.boolean().optional(),
   }),
 });
 export type QuestsPayload = z.infer<typeof questsPayloadSchema>;
+
+export const questShareSummarySchema = z.object({
+  id: z.string(),
+  groupId: z.string(),
+  questName: z.string(),
+  createdBy: z.string(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+  capturedAt: z.number(),
+  intro: z.string().optional(),
+  noteScope: z.enum(["own-notes", "all-group-notes"]),
+  omittedOtherMemberNotes: z.number().int().nonnegative(),
+  shareUrl: z.string(),
+  markdownUrl: z.string(),
+});
+export type QuestShareSummary = z.infer<typeof questShareSummarySchema>;
+
+export const questShareInviteSchema = z.object({
+  token: z.string(),
+  expiresAt: z.number(),
+  maxUses: z.number().int().positive(),
+  combinedUrl: z.string(),
+  desktopUrl: z.string(),
+  inviteUrl: z.string(),
+  agentUrl: z.string(),
+  agentMessage: z.string(),
+  message: z.string(),
+});
+export type QuestShareInvite = z.infer<typeof questShareInviteSchema>;
 
 // ── Activity, leaderboards, and milestone badges ─────────────────────────────
 
@@ -697,6 +727,56 @@ export const sendQuestNote = defineRpc({
       notice: z.object({ noticeId: z.string(), noticeSha256: z.string() }).nullable(),
       preview: z.string().optional(),
     }),
+    failureSchema,
+  ]),
+});
+
+/** Lists active revocable external Quest Brief shares for one quest (group admin only). */
+export const listQuestShares = defineRpc({
+  name: "router-messages.quest.shares",
+  input: z.object({
+    groupId: z.string().min(2).max(64),
+    questName: z.string().min(1).max(64),
+  }).strict(),
+  output: z.discriminatedUnion("ok", [
+    z.object({ ok, shares: z.array(questShareSummarySchema) }),
+    failureSchema,
+  ]),
+});
+
+/** Creates or refreshes a revocable external Quest Brief snapshot, optionally paired with a bounded group invite. */
+export const shareQuest = defineRpc({
+  name: "router-messages.quest.share",
+  input: z.object({
+    groupId: z.string().min(2).max(64),
+    questName: z.string().min(1).max(64),
+    shareId: z.string().min(8).max(40).optional(),
+    intro: z.string().max(2000).optional(),
+    includeOtherMembers: z.boolean().optional(),
+    includeInvite: z.boolean().optional(),
+    inviteMaxUses: z.number().int().min(1).max(100).optional(),
+    inviteExpiresInHours: z.number().int().min(1).max(720).optional(),
+  }).strict(),
+  output: z.discriminatedUnion("ok", [
+    z.object({
+      ok,
+      share: questShareSummarySchema,
+      invite: questShareInviteSchema.optional(),
+    }),
+    failureSchema,
+  ]),
+});
+
+/** Revokes an external Quest Brief share so its URL is immediately disabled. */
+export const revokeQuestShare = defineRpc({
+  name: "router-messages.quest.revoke",
+  input: z.object({
+    groupId: z.string().min(2).max(64),
+    questName: z.string().min(1).max(64),
+    shareId: z.string().min(8).max(40),
+  }).strict(),
+  output: z.discriminatedUnion("ok", [
+    z.object({ ok, id: z.string() }),
     failureSchema,
   ]),
 });

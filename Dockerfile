@@ -51,7 +51,7 @@ COPY server/scripts/recover-kms-identity.mjs ./scripts/recover-kms-identity.mjs
 
 # Copy legacy static files (except index, now built by Astro)
 COPY prompt.html setup.html profile.html entry.html dashboard.html join.html settings.html connect.html trace-access.html release.html RELEASE_NOTES.md docs.html DOCS.md docs-overview.svg /app/
-COPY posting-rules.html posting-rules.js sharing-notice.js safe-html.js map.html map.js /app/
+COPY posting-rules.html posting-rules.js sharing-notice.js safe-html.js map.html map.js quest.html quest.js /app/
 # Pinned local copies of the markdown renderer and HTML sanitizer: pages load no third-party script.
 COPY vendor/ /app/vendor/
 COPY group-setup.html group-setup.css agent-setup.mjs /app/

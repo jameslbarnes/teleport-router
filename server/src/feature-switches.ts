@@ -57,7 +57,7 @@ export function switchedOffTool(name: string): string | undefined {
   if (name === 'router_use_skill' && !skillNotesOn()) return SKILL_NOTES_OFF_MESSAGE;
   if (name === 'router_benchmarks' && !benchmarksOn()) return BENCHMARKS_OFF_MESSAGE;
   if (name === 'router_map' && !researchMapsOn()) return RESEARCH_MAPS_OFF_MESSAGE;
-  if (name === 'router_quests' && !questsOnAnywhere()) return QUESTS_OFF_MESSAGE;
+  if ((name === 'router_quests' || name === 'router_share_quest') && !questsOnAnywhere()) return QUESTS_OFF_MESSAGE;
   return undefined;
 }
 

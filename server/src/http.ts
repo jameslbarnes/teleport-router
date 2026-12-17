@@ -28,8 +28,9 @@ const TRACE_MODEL_PROVIDERS = enabledTraceModels();
 import { createServer } from 'http';
 import { randomUUID, createHash, randomBytes, createHmac } from 'crypto';
 import { readFile } from 'fs/promises';
-import { existsSync, readFileSync, writeFileSync, unlinkSync, mkdirSync, accessSync, statSync, constants } from 'fs';
-import { join, extname, dirname } from 'path';
+import { existsSync, readFileSync, writeFileSync, unlinkSync, mkdirSync, accessSync, statSync, realpathSync, constants } from 'fs';
+import { join, extname, dirname, resolve } from 'path';
+import { fileURLToPath } from 'url';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -78,6 +79,10 @@ import { normalizeSkillNote, currentSkills, isSkillNote, skillKey, renderSkillIn
 import { normalizeBenchmarkNote, computeBoard, renderBoard, benchmarkWriteProblem, previewBenchmarkNote, isQuestKind, touchesQuest,
   type BenchmarkNote } from './benchmarks.js';
 import { computeQuests, renderQuests, questWriteProblem, previewQuestNote, QUEST_HISTORY_LIMIT, type QuestView, type QuestDataRequest } from './quests.js';
+import {
+  buildQuestShareSnapshot, generateQuestShareId, isValidQuestShareId, isValidQuestSlug, normalizeShareIntro,
+  renderQuestShareMarkdown, renderQuestShareMetaTags, type QuestShareRecord,
+} from './quest-shares.js';
 import { normalizeTerritoryNote, normalizePlaceRef, normalizeMark, computeMaps, renderMaps, placeWriteProblem,
   type TerritoryNote, type MarkKind, type MapView } from './research-map.js';
 import { skillNotesOn, benchmarksOn, researchMapsOn, switchedOffTool, switchedOffWriteFields, switchedOffFieldMessage, writeSchemaFor,
@@ -786,6 +791,29 @@ export const SYSTEM_SKILLS: Skill[] = [
         group_id: { type: 'string', description: 'Optional. One private group, for example "lab-notes". Leave it out for every group of the person’s that has quests.' },
         quest: { type: 'string', description: 'Optional, with group_id. One quest’s name, for its candidates, attempts, findings and how to take part.' },
       },
+    },
+    createdAt: 0,
+  },
+  {
+    id: 'system_router_share_quest',
+    name: 'router_share_quest',
+    description: 'Create, refresh, list, or revoke a revocable external Quest Brief snapshot (/q/<id> and /q/<id>.md) so someone outside Router can read and understand a quest without joining, optionally paired with a bounded group invitation in the URL fragment (#invite=...). Group admins only. Defaults to including the benchmark/scoreboard and the sharer’s own notes while omitting other members’ private note prose unless include_other_members is explicitly true.',
+    instructions: '',
+    handlerType: 'builtin',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['share', 'list', 'revoke'], description: 'share (default): create or refresh a Quest Brief snapshot. list: list active shares for a quest. revoke: disable a shared link immediately.' },
+        group_id: { type: 'string', description: 'Private group ID (e.g. "lab-notes").' },
+        quest: { type: 'string', description: 'Quest slug (e.g. "agent-naming").' },
+        share_id: { type: 'string', description: 'Optional for action "share" to refresh an existing share in place; required for action "revoke".' },
+        intro: { type: 'string', description: 'Optional personal note shown at the top of the shared Quest Brief (up to 2000 chars).' },
+        include_other_members: { type: 'boolean', description: 'Default false. When false, other group members’ private note prose is omitted from the snapshot (scoreboard numbers still appear). Set true only when other contributors agreed to share their quest notes.' },
+        include_invite: { type: 'boolean', description: 'Default true for action "share". Also creates a bounded private-group invite and returns a combined /q/<id>#invite=<token> URL plus agent invite instructions.' },
+        invite_max_uses: { type: 'integer', description: 'Optional when include_invite is true: maximum joins allowed (1–100, default 1).' },
+        invite_expires_in_hours: { type: 'integer', description: 'Optional when include_invite is true: invite lifetime in hours (1–720, default 336 = 14 days).' },
+      },
+      required: ['group_id', 'quest'],
     },
     createdAt: 0,
   },
@@ -1504,6 +1532,7 @@ export const TOOL_EFFECTS: Record<string, [title: string, effect: ToolEffect]> =
   router_benchmarks: ['Read benchmark leaderboards and points', 'read'],
   router_map: ['Read a group research map', 'read'],
   router_quests: ['Read quests in a group', 'read'],
+  router_share_quest: ['Share a quest externally', 'write'],
   router_delete_entry: ['Delete a note', 'destructive'],
   router_label_entry: ['Label a note', 'write'],
   router_settings: ['Read or change settings', 'write'],
@@ -2770,6 +2799,182 @@ async function groupQuestData(
   return { groups };
 }
 
+function questShareSummary(record: QuestShareRecord) {
+  const shareUrl = `${BASE_URL}/q/${encodeURIComponent(record.id)}`;
+  const markdownUrl = `${BASE_URL}/q/${encodeURIComponent(record.id)}.md`;
+  return {
+    id: record.id,
+    groupId: record.groupId,
+    questName: record.questName,
+    createdBy: record.createdBy,
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+    capturedAt: record.snapshot.capturedAt,
+    ...(record.intro ? { intro: record.intro } : {}),
+    noteScope: record.noteScope,
+    omittedOtherMemberNotes: record.snapshot.omittedOtherMemberNotes,
+    shareUrl,
+    markdownUrl,
+  };
+}
+
+async function requireQuestAdminChannel(handle: string, rawGroupId: string): Promise<{ channel: Channel; groupId: string } | { error: string; status: number }> {
+  const groupId = rawGroupId.trim().toLowerCase().replace(/^#/, '');
+  if (!isValidChannelId(groupId)) return { error: 'Invalid group ID.', status: 400 };
+  if (!questsOnIn(groupId)) return { error: `Quests are not switched on in #${groupId}.`, status: 403 };
+  const channel = await storage.getChannel(groupId);
+  if (!channel || !channel.subscribers.some(s => s.handle === handle)) {
+    return { error: 'The person must be a current member of that group.', status: 403 };
+  }
+  if (!isInviteOnlyGroup(channel)) {
+    return { error: `#${groupId} is an open group. Quests are kept only in private groups.`, status: 403 };
+  }
+  const sub = channel.subscribers.find(s => s.handle === handle);
+  if (!sub || sub.role !== 'admin') {
+    return { error: 'Only group admins can share or revoke a quest.', status: 403 };
+  }
+  return { channel, groupId };
+}
+
+async function createOrRefreshQuestShare(opts: {
+  handle: string;
+  rawGroupId: string;
+  rawQuestName: string;
+  shareId?: string;
+  intro?: unknown;
+  includeOtherMembers?: boolean;
+  includeInvite?: boolean;
+  inviteMaxUses?: unknown;
+  inviteExpiresInHours?: unknown;
+}): Promise<
+  | {
+      status: number;
+      share: ReturnType<typeof questShareSummary>;
+      invite?: {
+        token: string;
+        expiresAt: number;
+        maxUses: number;
+        combinedUrl: string;
+        desktopUrl: string;
+        inviteUrl: string;
+        agentUrl: string;
+        agentMessage: string;
+        message: string;
+      };
+    }
+  | { error: string; status: number }
+> {
+  const check = await requireQuestAdminChannel(opts.handle, opts.rawGroupId);
+  if ('error' in check) return check;
+  const { groupId } = check;
+  const questName = opts.rawQuestName.trim().toLowerCase();
+  if (!isValidQuestSlug(questName)) return { error: 'Invalid quest name.', status: 400 };
+
+  let inviteBounds: { expiresAt: number; maxUses: number } | undefined;
+  if (opts.includeInvite) {
+    try {
+      inviteBounds = inviteLimits({
+        max_uses: opts.inviteMaxUses ?? 1,
+        expires_in_hours: opts.inviteExpiresInHours ?? 14 * 24,
+      });
+    } catch (err) {
+      if (err instanceof GroupOnboardingError) return { error: err.message, status: err.status };
+      throw err;
+    }
+  }
+
+  let existing: QuestShareRecord | null = null;
+  if (opts.shareId !== undefined && opts.shareId !== '') {
+    if (!isValidQuestShareId(opts.shareId)) return { error: 'Invalid share ID.', status: 400 };
+    existing = await storage.getQuestShare(opts.shareId);
+    if (!existing || existing.revokedAt || existing.groupId !== groupId || existing.questName !== questName) {
+      return { error: 'Active quest share not found for this quest.', status: 404 };
+    }
+  }
+
+  const entries = (await storage.getChannelEntries(groupId, QUEST_HISTORY_LIMIT)).filter(e => !storage.isPending(e.id));
+  // Re-verify membership & admin status after remote storage read.
+  const current = await storage.getChannel(groupId);
+  const currentSub = current?.subscribers.find(s => s.handle === opts.handle);
+  if (!current || !currentSub || currentSub.role !== 'admin') {
+    return { error: 'The person’s group admin status changed. Nothing was shared.', status: 403 };
+  }
+  const admins = current.subscribers.filter(s => s.role === 'admin').map(s => s.handle);
+  const foundQuest = computeQuests(entries, admins).find(q => q.name === questName);
+  if (!foundQuest) {
+    return { error: `No quest "${questName}" found in #${groupId}.`, status: 404 };
+  }
+
+  const now = Date.now();
+  const includeOtherMembers = opts.includeOtherMembers !== undefined
+    ? opts.includeOtherMembers === true
+    : (existing ? existing.noteScope === 'all-group-notes' : false);
+  const intro = opts.intro !== undefined
+    ? normalizeShareIntro(opts.intro)
+    : existing?.intro;
+
+  const snapshot = buildQuestShareSnapshot({
+    groupId,
+    groupName: current.name,
+    quest: foundQuest,
+    entries,
+    sharedBy: opts.handle,
+    includeOtherMembers,
+    now,
+  });
+
+  const record: QuestShareRecord = {
+    id: existing ? existing.id : generateQuestShareId(),
+    groupId,
+    questName,
+    createdBy: existing ? existing.createdBy : opts.handle,
+    createdAt: existing ? existing.createdAt : now,
+    updatedAt: now,
+    ...(intro ? { intro } : {}),
+    noteScope: snapshot.noteScope,
+    snapshot,
+  };
+
+  await storage.saveQuestShare(record);
+  const summary = questShareSummary(record);
+
+  if (!opts.includeInvite || !inviteBounds) {
+    return { status: existing ? 200 : 201, share: summary };
+  }
+
+  const token = generateEntryId();
+  const channelInvite: ChannelInvite = {
+    token,
+    channelId: groupId,
+    createdBy: opts.handle,
+    createdAt: now,
+    ...inviteBounds,
+    uses: 0,
+  };
+  await storage.createInvite(channelInvite);
+  const forms = inviteForms(current, BASE_URL, token, {
+    name: questName,
+    goal: foundQuest.goal,
+    shareUrl: summary.shareUrl,
+  });
+
+  return {
+    status: existing ? 200 : 201,
+    share: summary,
+    invite: {
+      token,
+      expiresAt: inviteBounds.expiresAt,
+      maxUses: inviteBounds.maxUses,
+      combinedUrl: `${summary.shareUrl}#invite=${encodeURIComponent(token)}`,
+      desktopUrl: `router://invite/${encodeURIComponent(token)}?quest=${encodeURIComponent(questName)}`,
+      inviteUrl: forms.invite_url,
+      agentUrl: forms.agent_url,
+      agentMessage: forms.agent_message,
+      message: forms.message,
+    },
+  };
+}
+
 type SkillEntry = JournalEntry & { skill: SkillNote; handle: string };
 interface VisibleSkills {
   /** The current version of each skill, for the list. */
@@ -3110,7 +3315,7 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
       .filter(skill => {
         if (skill.handlerType !== 'builtin') return false;
         if (switchedOffTool(skill.name)) return false;
-        if (skill.name === 'router_quests' && !questMember) return false;
+        if ((skill.name === 'router_quests' || skill.name === 'router_share_quest') && !questMember) return false;
         if (skill.name === 'router_daily_question') {
           if (!user) return false;
           const last = user.lastDailyQuestionAt;
@@ -4035,6 +4240,87 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
       return { content: [{ type: 'text' as const, text: loaded.groups.map(g => renderQuests(g.quests, { group: g.groupId, quest })).join('\n\n') }] };
     }
 
+    if (name === 'router_share_quest') {
+      const a = (args || {}) as {
+        action?: string;
+        group_id?: string;
+        quest?: string;
+        share_id?: string;
+        intro?: string;
+        include_other_members?: boolean;
+        include_invite?: boolean;
+        invite_max_uses?: number;
+        invite_expires_in_hours?: number;
+      };
+      const say = (text: string, isError = false, structured?: Record<string, unknown>) => ({
+        content: [{ type: 'text' as const, text }],
+        ...(structured ? { structuredContent: structured } : {}),
+        ...(isError ? { isError: true } : {}),
+      });
+      const viewer = await storage.getUserByKeyHash(keyHash);
+      if (!viewer?.handle) return say(`Quests are kept in private groups, which need a handle. The person can choose one at ${BASE_URL}/join.`, true);
+      const action = a.action || 'share';
+      if (!['share', 'list', 'revoke'].includes(action)) return say('action must be share, list or revoke.', true);
+      if (typeof a.group_id !== 'string' || !a.group_id.trim() || typeof a.quest !== 'string' || !a.quest.trim()) {
+        return say('group_id and quest are required.', true);
+      }
+
+      if (action === 'list') {
+        const check = await requireQuestAdminChannel(viewer.handle, a.group_id);
+        if ('error' in check) return say(check.error, true);
+        const questName = a.quest.trim().toLowerCase();
+        if (!isValidQuestSlug(questName)) return say('Invalid quest name.', true);
+        const shares = (await storage.listQuestSharesByQuest(check.groupId, questName))
+          .filter(s => !s.revokedAt)
+          .map(questShareSummary);
+        if (!shares.length) return say(`No active shared briefs for quest "${questName}" in #${check.groupId}.`, false, { shares: [] });
+        const lines = shares.map(s =>
+          `- ${s.id}: ${s.shareUrl} (Markdown: ${s.markdownUrl}) · ${s.noteScope}, updated ${new Date(s.updatedAt).toISOString().slice(0, 10)}${s.omittedOtherMemberNotes ? `, ${s.omittedOtherMemberNotes} other-member notes omitted` : ''}`,
+        );
+        return say(`Active shared briefs for "${questName}" in #${check.groupId}:\n${lines.join('\n')}`, false, { shares });
+      }
+
+      if (action === 'revoke') {
+        const check = await requireQuestAdminChannel(viewer.handle, a.group_id);
+        if ('error' in check) return say(check.error, true);
+        const questName = a.quest.trim().toLowerCase();
+        const shareId = typeof a.share_id === 'string' ? a.share_id.trim() : '';
+        if (!isValidQuestShareId(shareId)) return say('Provide a valid share_id to revoke.', true);
+        const existing = await storage.getQuestShare(shareId);
+        if (!existing || existing.revokedAt || existing.groupId !== check.groupId || existing.questName !== questName) {
+          return say('Active quest share not found for this quest.', true);
+        }
+        await storage.revokeQuestShare(shareId, Date.now());
+        return say(`Revoked shared quest brief ${shareId}. Its link is no longer readable.`, false, { revoked: true, id: shareId });
+      }
+
+      const result = await createOrRefreshQuestShare({
+        handle: viewer.handle,
+        rawGroupId: a.group_id,
+        rawQuestName: a.quest,
+        shareId: a.share_id,
+        intro: a.intro,
+        includeOtherMembers: a.include_other_members,
+        includeInvite: a.include_invite !== false,
+        inviteMaxUses: a.invite_max_uses,
+        inviteExpiresInHours: a.invite_expires_in_hours,
+      });
+      if ('error' in result) return say(result.error, true);
+      const parts = [
+        `Shared Quest Brief for "${result.share.questName}" in #${result.share.groupId}:`,
+        `- Read-only link (works without Router, safe to forward): ${result.share.shareUrl}`,
+        `- Markdown for AI agents: ${result.share.markdownUrl}`,
+      ];
+      if (result.invite) {
+        parts.push(`- Invite + Quest link (read the quest AND join #${result.share.groupId}; max ${result.invite.maxUses} use${result.invite.maxUses === 1 ? '' : 's'}, expires ${new Date(result.invite.expiresAt).toISOString().slice(0, 10)}): ${result.invite.combinedUrl}`);
+      }
+      if (result.share.omittedOtherMemberNotes > 0) {
+        parts.push(`- Privacy: ${result.share.omittedOtherMemberNotes} private note${result.share.omittedOtherMemberNotes === 1 ? '' : 's'} by other members were omitted (note_scope: ${result.share.noteScope}).`);
+      }
+      parts.push(`- Share ID (for refresh or revoke): ${result.share.id}`);
+      return say(parts.join('\n'), false, { share: result.share, ...(result.invite ? { invite: result.invite } : {}) });
+    }
+
     if (name === 'router_use_skill') {
       const a = (args || {}) as { action?: string; name?: string; author?: string; outcome?: string; group?: string; entry_id?: string };
       const action = a.action || 'read';
@@ -4870,7 +5156,7 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
         }
         const systemSkillsList = SYSTEM_SKILLS
           .filter(s => s.handlerType === 'builtin' && !switchedOffTool(s.name)) // switched-off features are not listed
-          .filter(s => s.name !== 'router_quests' || questMember)
+          .filter(s => (s.name !== 'router_quests' && s.name !== 'router_share_quest') || questMember)
           .map(s => {
             const hasOverride = skillOverrides[s.name];
             const status = hasOverride ? ' [CUSTOMIZED]' : '';
@@ -9622,10 +9908,12 @@ const server = createServer(async (req, res) => {
     if (req.method === 'GET' && (url.pathname.startsWith('/agent-invite/')
         || (url.pathname === '/join' && url.searchParams.has('channelinvite') && !(req.headers.accept || '').includes('text/html')))) {
       const inviteToken = url.pathname === '/join' ? url.searchParams.get('channelinvite') || '' : decodeURIComponent(url.pathname.slice('/agent-invite/'.length));
+      const rawQuest = (url.searchParams.get('quest') || '').trim().toLowerCase();
+      const questContext = isValidQuestSlug(rawQuest) ? { name: rawQuest } : undefined;
       res.setHeader('Content-Type', 'text/plain; charset=utf-8'); res.setHeader('Cache-Control', 'no-store'); res.setHeader('Referrer-Policy', 'no-referrer');
       try {
         const { channel } = await resolveOnboardingGroup(storage, { inviteToken: inviteToken || 'missing' });
-        res.writeHead(200); res.end(agentInviteText(channel, BASE_URL, inviteToken));
+        res.writeHead(200); res.end(agentInviteText(channel, BASE_URL, inviteToken, questContext));
       } catch (err) {
         res.writeHead(err instanceof GroupOnboardingError ? err.status : 500);
         res.end(err instanceof GroupOnboardingError ? err.message : 'The invitation could not be loaded. Try again.');
@@ -9635,6 +9923,8 @@ const server = createServer(async (req, res) => {
 
     // GET /api/invites/:token/resolve - Resolve invite token to channel info (no auth required)
     if (req.method === 'GET' && url.pathname.match(/^\/api\/invites\/[^/]+\/resolve$/)) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Referrer-Policy', 'no-referrer');
       const token = decodeURIComponent(url.pathname.split('/')[3]);
       const invite = await storage.getInvite(token);
       if (!invite) {
@@ -9658,6 +9948,8 @@ const server = createServer(async (req, res) => {
         channelId: invite.channelId,
         channelName: channel?.name || invite.channelId,
         channelDescription: channel?.description || null,
+        ...(invite.expiresAt ? { expiresAt: invite.expiresAt } : {}),
+        ...(invite.maxUses ? { usesRemaining: Math.max(0, invite.maxUses - invite.uses) } : {}),
       }));
       return;
     }
@@ -10076,10 +10368,256 @@ const server = createServer(async (req, res) => {
       res.writeHead(200, { 'Cache-Control': 'no-store' });
       res.end(JSON.stringify({
         viewer: viewer.handle,
-        capabilities: { questWrites: true, soloQuests: true, questTraceRequests: true, paretoQuests: true, questDatasets: true },
+        capabilities: { questWrites: true, soloQuests: true, questTraceRequests: true, paretoQuests: true, questDatasets: true, questShares: true },
         groups: loaded.groups,
       }));
       return;
+    }
+
+    // GET /api/channels/:id/quests/:quest/shares - List active shared Quest Briefs (group admin only)
+    const questSharesListMatch = req.method === 'GET' && url.pathname.match(/^\/api\/channels\/([^/]+)\/quests\/([^/]+)\/shares$/);
+    if (questSharesListMatch) {
+      res.setHeader('Cache-Control', 'no-store');
+      if (!questsOnAnywhere()) {
+        res.writeHead(404);
+        res.end(JSON.stringify({ error: QUESTS_OFF_MESSAGE }));
+        return;
+      }
+      const auth = req.headers.authorization || '';
+      const key = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+      const viewer = key && isValidSecretKey(key) ? await storage.getUserByKeyHash(hashSecretKey(key)) : null;
+      if (!viewer?.handle) {
+        res.writeHead(401);
+        res.end(JSON.stringify({ error: 'Sign in with your Router key to manage quest shares.' }));
+        return;
+      }
+      let groupId: string, questName: string;
+      try {
+        groupId = decodeURIComponent(questSharesListMatch[1]);
+        questName = decodeURIComponent(questSharesListMatch[2]).trim().toLowerCase();
+      } catch {
+        res.writeHead(400);
+        res.end(JSON.stringify({ error: 'Invalid group or quest name.' }));
+        return;
+      }
+      if (!isValidQuestSlug(questName)) {
+        res.writeHead(400);
+        res.end(JSON.stringify({ error: 'Invalid quest name.' }));
+        return;
+      }
+      const check = await requireQuestAdminChannel(viewer.handle, groupId);
+      if ('error' in check) {
+        res.writeHead(check.status);
+        res.end(JSON.stringify({ error: check.error }));
+        return;
+      }
+      const shares = (await storage.listQuestSharesByQuest(check.groupId, questName))
+        .filter(s => !s.revokedAt)
+        .map(questShareSummary);
+      res.writeHead(200);
+      res.end(JSON.stringify({ shares }));
+      return;
+    }
+
+    // POST /api/channels/:id/quests/:quest/share - Create or refresh a Quest Brief share, optionally with a group invite (group admin only)
+    const questSharePostMatch = req.method === 'POST' && url.pathname.match(/^\/api\/channels\/([^/]+)\/quests\/([^/]+)\/share$/);
+    if (questSharePostMatch) {
+      res.setHeader('Cache-Control', 'no-store');
+      if (!questsOnAnywhere()) {
+        res.writeHead(404);
+        res.end(JSON.stringify({ error: QUESTS_OFF_MESSAGE }));
+        return;
+      }
+      const auth = req.headers.authorization || '';
+      const key = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+      const viewer = key && isValidSecretKey(key) ? await storage.getUserByKeyHash(hashSecretKey(key)) : null;
+      if (!viewer?.handle) {
+        res.writeHead(401);
+        res.end(JSON.stringify({ error: 'Sign in with your Router key to share a quest.' }));
+        return;
+      }
+      let groupId: string, questName: string;
+      try {
+        groupId = decodeURIComponent(questSharePostMatch[1]);
+        questName = decodeURIComponent(questSharePostMatch[2]);
+      } catch {
+        res.writeHead(400);
+        res.end(JSON.stringify({ error: 'Invalid group or quest name.' }));
+        return;
+      }
+      const rawBody = await readBody(req);
+      const parsed = rawBody.trim() ? JSON.parse(rawBody) as {
+        share_id?: string;
+        intro?: string;
+        include_other_members?: boolean;
+        include_invite?: boolean;
+        invite_max_uses?: number;
+        invite_expires_in_hours?: number;
+      } : {};
+      const result = await createOrRefreshQuestShare({
+        handle: viewer.handle,
+        rawGroupId: groupId,
+        rawQuestName: questName,
+        shareId: parsed.share_id,
+        intro: parsed.intro,
+        includeOtherMembers: parsed.include_other_members,
+        includeInvite: parsed.include_invite === true,
+        inviteMaxUses: parsed.invite_max_uses,
+        inviteExpiresInHours: parsed.invite_expires_in_hours,
+      });
+      if ('error' in result) {
+        res.writeHead(result.status);
+        res.end(JSON.stringify({ error: result.error }));
+        return;
+      }
+      res.writeHead(result.status);
+      res.end(JSON.stringify({ share: result.share, ...(result.invite ? { invite: result.invite } : {}) }));
+      return;
+    }
+
+    // DELETE /api/channels/:id/quests/:quest/shares/:shareId (or POST .../revoke) - Revoke a shared Quest Brief (group admin only)
+    const questShareRevokeMatch =
+      (req.method === 'DELETE' && url.pathname.match(/^\/api\/channels\/([^/]+)\/quests\/([^/]+)\/shares\/([^/]+)$/))
+      || (req.method === 'POST' && url.pathname.match(/^\/api\/channels\/([^/]+)\/quests\/([^/]+)\/shares\/([^/]+)\/revoke$/));
+    if (questShareRevokeMatch) {
+      res.setHeader('Cache-Control', 'no-store');
+      if (!questsOnAnywhere()) {
+        res.writeHead(404);
+        res.end(JSON.stringify({ error: QUESTS_OFF_MESSAGE }));
+        return;
+      }
+      const auth = req.headers.authorization || '';
+      const key = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+      const viewer = key && isValidSecretKey(key) ? await storage.getUserByKeyHash(hashSecretKey(key)) : null;
+      if (!viewer?.handle) {
+        res.writeHead(401);
+        res.end(JSON.stringify({ error: 'Sign in with your Router key to revoke a quest share.' }));
+        return;
+      }
+      let groupId: string, questName: string, shareId: string;
+      try {
+        groupId = decodeURIComponent(questShareRevokeMatch[1]);
+        questName = decodeURIComponent(questShareRevokeMatch[2]).trim().toLowerCase();
+        shareId = decodeURIComponent(questShareRevokeMatch[3]).trim();
+      } catch {
+        res.writeHead(400);
+        res.end(JSON.stringify({ error: 'Invalid group, quest, or share ID.' }));
+        return;
+      }
+      if (!isValidQuestSlug(questName) || !isValidQuestShareId(shareId)) {
+        res.writeHead(400);
+        res.end(JSON.stringify({ error: 'Invalid quest or share ID.' }));
+        return;
+      }
+      const check = await requireQuestAdminChannel(viewer.handle, groupId);
+      if ('error' in check) {
+        res.writeHead(check.status);
+        res.end(JSON.stringify({ error: check.error }));
+        return;
+      }
+      const existing = await storage.getQuestShare(shareId);
+      if (!existing || existing.revokedAt || existing.groupId !== check.groupId || existing.questName !== questName) {
+        res.writeHead(404);
+        res.end(JSON.stringify({ error: 'Active quest share not found for this quest.' }));
+        return;
+      }
+      await storage.revokeQuestShare(shareId, Date.now());
+      res.writeHead(200);
+      res.end(JSON.stringify({ revoked: true, id: shareId }));
+      return;
+    }
+
+    // GET /api/quest-shares/:id - Public read-only JSON for an active shared Quest Brief (no auth required)
+    const publicQuestShareMatch = req.method === 'GET' && url.pathname.match(/^\/api\/quest-shares\/([^/]+)$/);
+    if (publicQuestShareMatch) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      let shareId: string;
+      try { shareId = decodeURIComponent(publicQuestShareMatch[1]); }
+      catch {
+        res.writeHead(400);
+        res.end(JSON.stringify({ error: 'Invalid share ID.' }));
+        return;
+      }
+      if (!isValidQuestShareId(shareId)) {
+        res.writeHead(404);
+        res.end(JSON.stringify({ error: 'Shared quest not found.' }));
+        return;
+      }
+      const record = await storage.getQuestShare(shareId);
+      if (!record || record.revokedAt) {
+        res.writeHead(404);
+        res.end(JSON.stringify({ error: 'Shared quest not found.' }));
+        return;
+      }
+      res.writeHead(200);
+      res.end(JSON.stringify({
+        share: {
+          id: record.id,
+          createdBy: record.createdBy,
+          createdAt: record.createdAt,
+          updatedAt: record.updatedAt,
+          ...(record.intro ? { intro: record.intro } : {}),
+          noteScope: record.noteScope,
+          snapshot: record.snapshot,
+        },
+        urls: {
+          page: `${BASE_URL}/q/${encodeURIComponent(record.id)}`,
+          markdown: `${BASE_URL}/q/${encodeURIComponent(record.id)}.md`,
+          base: BASE_URL,
+        },
+      }));
+      return;
+    }
+
+    // GET /q/:id.md or GET /q/:id (Markdown for agents or HTML Quest Brief page with Open Graph previews)
+    const questPageMatch = req.method === 'GET' && url.pathname.match(/^\/q\/([^/]+?)(?:\.(md))?$/);
+    if (questPageMatch) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      let shareId: string;
+      try { shareId = decodeURIComponent(questPageMatch[1]); }
+      catch {
+        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Invalid share ID.');
+        return;
+      }
+      const wantsMarkdown = questPageMatch[2] === 'md'
+        || (!(req.headers.accept || '').includes('text/html') && /(?:text\/markdown|text\/plain)/i.test(req.headers.accept || ''));
+      const record = isValidQuestShareId(shareId) ? await storage.getQuestShare(shareId) : null;
+      const active = record && !record.revokedAt ? record : null;
+
+      if (wantsMarkdown) {
+        if (!active) {
+          res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('This shared quest brief is unavailable or has been revoked.\n');
+          return;
+        }
+        const md = renderQuestShareMarkdown(active, BASE_URL);
+        res.writeHead(200, { 'Content-Type': questPageMatch[2] === 'md' ? 'text/markdown; charset=utf-8' : 'text/plain; charset=utf-8' });
+        res.end(md);
+        return;
+      }
+
+      try {
+        const htmlRaw = (await readFile(join(STATIC_DIR, 'quest.html'))).toString('utf8');
+        const metaBlock = active
+          ? renderQuestShareMetaTags(active, BASE_URL).ogTags
+          : '<title>Shared quest unavailable · Router</title>\n  <meta name="description" content="This shared quest brief is unavailable or has been revoked.">';
+        let rendered = htmlRaw.replace(/<!-- QUEST_META_START -->[\s\S]*?<!-- QUEST_META_END -->/, metaBlock);
+        if (keyRecovery) {
+          rendered = rendered.replace(/<body\b[^>]*>/i, body => `${body}<aside role="status">${KEY_RECOVERY_MESSAGE}</aside>`);
+        }
+        res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
+        res.writeHead(active ? 200 : 404, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(rendered);
+        return;
+      } catch (err) {
+        console.error('Failed to serve quest.html:', err);
+        res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Could not load the quest page.');
+        return;
+      }
     }
 
     // GET /api/channels/:id/entries - Get channel entries
@@ -11618,8 +12156,10 @@ const server = createServer(async (req, res) => {
         const { channel, member } = await resolveOnboardingGroup(storage, {
           groupId: url.searchParams.get('group'), inviteToken, handle: user?.handle,
         });
+        const rawQuest = (url.searchParams.get('quest') || '').trim().toLowerCase();
+        const questContext = isValidQuestSlug(rawQuest) ? { name: rawQuest } : undefined;
         res.writeHead(200);
-        res.end(JSON.stringify(groupOnboardingView(channel, member, BASE_URL, inviteToken)));
+        res.end(JSON.stringify(groupOnboardingView(channel, member, BASE_URL, inviteToken, questContext)));
       } catch (err) {
         res.writeHead(err instanceof GroupOnboardingError ? err.status : 500);
         res.end(JSON.stringify({ error: err instanceof GroupOnboardingError ? err.message : 'Group setup could not load. Please retry.' }));
@@ -12242,7 +12782,7 @@ Keep the energy up. Follow their curiosity. This is the beginning of something.`
         // In production every page sits in STATIC_DIR. In a checkout the home page is built by Astro into
         // web/dist (npm --prefix web run build), so look there second. That folder does not exist in the image.
         const content = await readFile(fullPath).catch(() => readFile(join(STATIC_DIR, 'web', 'dist', filePath)));
-        if (filePath === '/map.html') {
+        if (filePath === '/map.html' || filePath === '/quest.html') {
           res.setHeader('Referrer-Policy', 'no-referrer');
           res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
         }
@@ -12380,8 +12920,22 @@ async function seedDefaultChannels() {
   }
 }
 
-// LISTEN_HOST (optional) binds one interface, e.g. 127.0.0.1 or a tailnet IP for local demos; unset = all
-server.listen(Number(PORT), process.env.LISTEN_HOST || undefined, async () => {
+// Only bind the HTTP port and register process shutdown handlers when run directly as the entrypoint.
+// Unit tests that import constants/helpers from ./http.js run in parallel workers and would otherwise
+// race on port 3000 (EADDRINUSE).
+const isMainModule = (() => {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return realpathSync(resolve(entry)) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return resolve(entry) === fileURLToPath(import.meta.url);
+  }
+})();
+
+if (isMainModule) {
+  // LISTEN_HOST (optional) binds one interface, e.g. 127.0.0.1 or a tailnet IP for local demos; unset = all
+  server.listen(Number(PORT), process.env.LISTEN_HOST || undefined, async () => {
   console.log(`Router server running on port ${PORT}`);
   if (keyRecovery) return;
   seedDefaultChannels();
@@ -12563,3 +13117,4 @@ process.on('SIGTERM', () => {
     process.exit(0);
   }, 5000);
 });
+}

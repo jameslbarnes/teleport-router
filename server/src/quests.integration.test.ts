@@ -178,7 +178,7 @@ describe('quests in chosen groups', () => {
     expect((await api('/api/quests')).status).toBe(401);
     const all = await (await api('/api/quests', undefined, member.key)).json() as any;
     expect(all.viewer).toBe(member.handle);
-    expect(all.capabilities).toEqual({ questWrites: true, soloQuests: true, questTraceRequests: true, paretoQuests: true, questDatasets: true });
+    expect(all.capabilities).toEqual({ questWrites: true, soloQuests: true, questTraceRequests: true, paretoQuests: true, questDatasets: true, questShares: true });
     expect(all.groups.map((g: any) => g.groupId)).toEqual([lab]);
     expect(all.groups[0].viewerIsAdmin).toBe(false);
     expect(all.groups[0].memberCount).toBe(3);
