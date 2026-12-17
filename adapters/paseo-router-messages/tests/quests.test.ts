@@ -347,6 +347,13 @@ describe("quest UI helpers and prompt hand-offs", () => {
     assert.equal(questNextStep({ ...SAMPLE_QUEST, aimReached: true }, opts).kind, "aim-reached");
     assert.equal(questNextStep({ ...SAMPLE_QUEST, stage: "done", status: "done" }, opts).kind, "finished");
     assert.equal(questNextStep({ ...SAMPLE_QUEST, stage: "stopped", status: "stopped" }, opts).kind, "finished");
+
+    // Opening a quest from inside a group conversation returns to that group on Back.
+    const navStore = new Store(60_000);
+    navStore.go({ view: "quest", groupId: "field-notes", name: "agent-naming", back: { view: "conversation", key: "group:field-notes" } });
+    assert.equal(navStore.getState().route.view, "quest");
+    navStore.back();
+    assert.deepEqual(navStore.getState().route, { view: "conversation", key: "group:field-notes" });
   });
 
   it("does not record sharing notice before display and exposes retry/delete when recording fails", async () => {

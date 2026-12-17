@@ -34,11 +34,7 @@ export function defaultKeyLoader(): KeyLoader {
     return key;
   };
   const file = credentialsPath();
-  return () => new Promise((resolve, reject) => {
-    if (process.platform !== "win32" || !fs.existsSync(file)) {
-      reject(new KeyProblem("No Router key is saved on this machine. Set ROUTER_KEY_FILE to a protected file holding your key."));
-      return;
-    }
+  const decryptOnce = () => new Promise<string>((resolve, reject) => {
     execFile("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", DECRYPT],
       { env: { ...process.env, ROUTER_CREDENTIALS: file }, windowsHide: true, timeout: 30_000, maxBuffer: 64 * 1024 }, (error, stdout) => {
         const key = String(stdout ?? "").trim();
@@ -47,6 +43,18 @@ export function defaultKeyLoader(): KeyLoader {
         else resolve(key);
       });
   });
+  return async () => {
+    if (process.platform !== "win32" || !fs.existsSync(file)) {
+      throw new KeyProblem("No Router key is saved on this machine. Set ROUTER_KEY_FILE to a protected file holding your key.");
+    }
+    try {
+      return await decryptOnce();
+    } catch {
+      // One short retry guards against transient PowerShell startup/DPAPI hiccups during plugin reload.
+      await new Promise(resolve => setTimeout(resolve, 400));
+      return await decryptOnce();
+    }
+  };
 }
 
 /** The Router's address: ROUTER_BASE_URL, else the one saved with the key, else the public Router. HTTPS only. */

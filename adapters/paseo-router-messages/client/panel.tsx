@@ -8,7 +8,7 @@ import { firstSentence, foldBlocks, hiddenCount, type Block } from "./fold";
 import { DEFAULT_ASK, handoffPrompt, handoffTitle, type AgentBridge, type ChatChoice } from "./handoff";
 import type { QuestHandoff } from "./quest-handoff";
 import { activeMention, applyMention, mentionChoices, ROUTER_AGENT, type Person } from "./mentions";
-import { NewQuestView, QuestDetailView, QuestNeedRows, QuestNoticeBanner, QuestsSection } from "./quests";
+import { GroupQuestsStrip, NewQuestView, QuestDetailView, QuestNeedRows, QuestNoticeBanner, QuestsSection } from "./quests";
 import { ActivityHeaderPill, ActivityViewPanel } from "./activity";
 import { conversationUnder, newElsewhere, type Full, type Outgoing, type ReplyRef, type Route, type State, type Store } from "./store";
 
@@ -135,7 +135,7 @@ export function RouterPanel({ store, colors, compact, openUrl, openChat, agents 
       <ThreadView key={route.id} state={state} store={store} colors={colors} compact={compact} openUrl={openUrl} openChat={openChat} rootId={route.id} />
     </View>}
     {route.view === "new" && <NewMessageView store={store} colors={colors} />}
-    {route.view === "quest" && <QuestDetailView key={`${route.groupId}:${route.name}`} groupId={route.groupId} questName={route.name} state={state} store={store} colors={colors} openChat={openChat} />}
+    {route.view === "quest" && <QuestDetailView key={`${route.groupId}:${route.name}`} groupId={route.groupId} questName={route.name} state={state} store={store} colors={colors} compact={compact} openChat={openChat} />}
     {route.view === "new-quest" && <NewQuestView initialGroupId={route.groupId} state={state} store={store} colors={colors} />}
     {route.view === "activity" && <ActivityViewPanel route={route} state={state} store={store} colors={colors} />}
     {state.handoff && agents && <View testID="router-handoff" style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, backgroundColor: colors.surface0 }}>
@@ -574,6 +574,7 @@ function ConversationView({ state, store, colors, compact, openUrl, openChat, co
       />}
       <LiveBadge state={state} colors={colors} />
     </Header>
+    {conversationKey.startsWith("group:") && <GroupQuestsStrip groupId={conversationKey.slice(6)} state={state} store={store} colors={colors} />}
     <MessageStream key={conversationKey} state={state} store={store} colors={colors} compact={compact} openUrl={openUrl} openChat={openChat}
       messages={messages} extra={extra} draftKey={draftKey} loaded={!!open} hasMore={!!open?.hasMore} fold={kindOfKey(conversationKey) === "group"}
       divider={state.divider?.key === conversationKey ? state.divider.cursor : null} covered={covered}
