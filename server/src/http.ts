@@ -28,8 +28,9 @@ const TRACE_MODEL_PROVIDERS = enabledTraceModels();
 import { createServer } from 'http';
 import { randomUUID, createHash, randomBytes, createHmac } from 'crypto';
 import { readFile } from 'fs/promises';
-import { existsSync, readFileSync, writeFileSync, unlinkSync, mkdirSync, accessSync, statSync, constants } from 'fs';
-import { join, extname, dirname } from 'path';
+import { existsSync, readFileSync, writeFileSync, unlinkSync, mkdirSync, accessSync, statSync, realpathSync, constants } from 'fs';
+import { join, extname, dirname, resolve } from 'path';
+import { fileURLToPath } from 'url';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -12919,8 +12920,22 @@ async function seedDefaultChannels() {
   }
 }
 
-// LISTEN_HOST (optional) binds one interface, e.g. 127.0.0.1 or a tailnet IP for local demos; unset = all
-server.listen(Number(PORT), process.env.LISTEN_HOST || undefined, async () => {
+// Only bind the HTTP port and register process shutdown handlers when run directly as the entrypoint.
+// Unit tests that import constants/helpers from ./http.js run in parallel workers and would otherwise
+// race on port 3000 (EADDRINUSE).
+const isMainModule = (() => {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return realpathSync(resolve(entry)) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return resolve(entry) === fileURLToPath(import.meta.url);
+  }
+})();
+
+if (isMainModule) {
+  // LISTEN_HOST (optional) binds one interface, e.g. 127.0.0.1 or a tailnet IP for local demos; unset = all
+  server.listen(Number(PORT), process.env.LISTEN_HOST || undefined, async () => {
   console.log(`Router server running on port ${PORT}`);
   if (keyRecovery) return;
   seedDefaultChannels();
@@ -13102,3 +13117,4 @@ process.on('SIGTERM', () => {
     process.exit(0);
   }, 5000);
 });
+}
