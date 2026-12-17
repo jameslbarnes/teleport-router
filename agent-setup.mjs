@@ -10,9 +10,12 @@
 //       and saves their posting rules: with --rules-file, the rules the person approved, from that file;
 //       with --approve-rules, the ones the group suggests ("group-only" posts to this group and never
 //       publicly; "group" posts to this group and asks before anything public). Running the same
-//       command again continues where an earlier run stopped.
+//       command again continues where an earlier run stopped. It exits with status 1 when storage could
+//       not be connected (and --no-storage was not given), after printing the same summary.
 //   node agent-setup.mjs status --handle <name>
-//       What is set up: group membership, storage, posting rules, Discord.
+//       What is set up: group membership, storage, posting rules, Discord. Also what this machine still lacks for
+//       Router to work as the person chose (the plugin's version, auto-update, whether Claude Code may post, an
+//       unverified email), with what to do about each. It reads three local settings files and changes nothing.
 //   node agent-setup.mjs discord --handle <name> --link "<private link from /router-link>" [--confirm]
 //       Shows which Discord account asked to connect. With --confirm, connects it.
 //   node agent-setup.mjs connect --handle <name>
@@ -232,6 +235,38 @@ async function overview(handle, key, groupId) {
   return out;
 }
 
+// ── What this machine and account still lack, for `status`. It only reads: the account record, Router's public
+// plugin version, Claude Code's plugin list, and three local files. Setup can look finished while each of these
+// quietly stops Router working: an old plugin, a post Claude Code refuses, an address nobody verified.
+const WRITE_TOOL = 'mcp__plugin_teleport-router_router__router_write_entry';
+const readJson = path => readFile(path, 'utf8').then(JSON.parse, () => null);
+async function machineChecks(key, postingMode) {
+  const out = {}, todo = [];
+  const who = await api('/api/identity/lookup', { body: { secret_key: key } }).catch(() => null);
+  out.email = !who ? 'unknown' : !who.email ? 'not set' : who.emailVerified ? 'verified' : 'unverified';
+  if (out.email === 'unverified') todo.push('The email address is not verified. The person opens the link Router emailed them; saving the address again with router_settings sends another.');
+  const listed = spawnSync('claude plugin list', { shell: true, encoding: 'utf8', timeout: 60_000 });
+  if (listed.status !== 0) out.claude_code = 'not found on this machine';
+  else {
+    const installed = /teleport-router@\S+\s+Version:\s*(\d+\.\d+\.\d+)/.exec(clean((listed.stdout || '') + (listed.stderr || '')))?.[1] || null;
+    const current = (await api('/api/plugin-version').catch(() => ({}))).version || null;
+    const settings = await readJson(join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'settings.json')) || {};
+    const autoUpdate = settings.extraKnownMarketplaces?.['teleport-router']?.autoUpdate === true;
+    const mayPost = Array.isArray(settings.permissions?.allow) && settings.permissions.allow.includes(WRITE_TOOL);
+    out.claude_code = { plugin: installed || 'not installed', router_is_on: current || 'unknown', auto_update: autoUpdate, post_tool_allowed: mayPost };
+    if (!installed) todo.push(`Router is not connected to Claude Code. Run: node ${self} connect --handle <name>`);
+    else {
+      if (current && installed !== current) todo.push(`The plugin is ${installed} and Router is on ${current}. Run: claude plugin marketplace update teleport-router, then claude plugin update teleport-router@teleport-router. Sessions already running keep the old version until they are restarted.`);
+      if (!autoUpdate) todo.push('Plugin auto-update is off. Add "autoUpdate": true to the teleport-router entry under extraKnownMarketplaces in ~/.claude/settings.json.');
+      if (postingMode === 'automatic' && !mayPost) todo.push(`The posting rules say automatic, but Claude Code has no allow rule for Router's post tool, so in auto mode it can refuse posts without telling the person. Add "${WRITE_TOOL}" to permissions.allow in ~/.claude/settings.json.`);
+    }
+  }
+  const local = await readJson(join(home, 'privacy.json'));
+  out.where_router_works = local ? { default: local.default || 'on', folder_rules: Object.keys(local.folders || {}).length } : { default: 'on', folder_rules: 0 };
+  out.trace_upload_rules = (await readJson(join(home, 'traces', 'rules.json')))?.never_upload_tools ? 'set' : 'not set (asked for at the first upload)';
+  return { this_machine: out, still_to_do: todo };
+}
+
 async function run() {
   if (command === 'suggest-rules') {
     const invite = (value('--invite') || '').replace(/^.*(?:[?&]channelinvite=|\/agent-invite\/)([^&#/]+).*$/, (_, t) => decodeURIComponent(t));
@@ -314,12 +349,18 @@ async function run() {
       keys: { folder: dir, files: ['router-key', ...(state.storage === 'connected' ? ['storage-key', 'storage-grant.json'] : [])],
         note: 'These files are the account. Router cannot recover them. Tell the person to back this folder up somewhere private. Never print or post their contents.' },
       rules_in_words: (await api('/api/posting-rules', { key })).rules?.instructions || 'none saved', next }, null, 1));
+    // A run that leaves storage unconnected has not finished. Say so in the exit status too, so that a caller which
+    // checks only that does not go on to post notes that would be kept unencrypted. --no-storage is a choice.
+    if (!flag('--no-storage') && state.storage !== 'connected') process.exitCode = 1;
     return;
   }
 
   if (command === 'status') {
     const handle = handleArg(), { key, info } = await account(handle);
-    console.log(JSON.stringify(await overview(handle, key, value('--group') || info.group), null, 1));
+    const state = await overview(handle, key, value('--group') || info.group);
+    const checks = await machineChecks(key, state.posting_rules.mode);
+    if (state.storage !== 'connected') checks.still_to_do.unshift('Storage is not connected, so notes would be kept unencrypted in Router\'s older database. Run the join command again before posting.');
+    console.log(JSON.stringify({ ...state, ...checks }, null, 1));
     return;
   }
 

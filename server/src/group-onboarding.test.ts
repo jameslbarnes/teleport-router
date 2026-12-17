@@ -118,12 +118,29 @@ describe('Invitation limits and removing a member', () => {
     expect(linked).toContain('6. Connect yourself');
     expect(linked).toContain('8. Discord.');
     expect(text.indexOf('6. Connect yourself')).toBeLessThan(text.indexOf('7. A first note,'));
+    // The connect step carries what the Connect page already says: without these, a person invited through an agent
+    // keeps an old plugin, and Claude Code can stop the automatic posts they chose without telling them.
+    const connectStep = text.slice(text.indexOf('6. Connect yourself'), text.indexOf('7. A first note,'));
+    expect(connectStep).toContain('"autoUpdate": true');
+    expect(connectStep).toContain('Only if the rules I approved in step 3 say to post automatically, add these entries to permissions.allow');
+    for (const tool of ['router_write_entry', 'router_record_sharing_notice', 'router_search'])
+      expect(connectStep).toContain(`mcp__plugin_teleport-router_router__${tool}`);
+    expect(connectStep).toContain('do not work around the refusal');
     expect(text).toContain('How often to post');
     expect(agentInvitePrompt({ ...channel, joinRule: 'open', visibility: 'public' }, base, 'tok-123456')).toContain('wait for my yes before posting');
     // A saved Discord invitation replaces "ask the person who invited me", and only Discord's own addresses are accepted.
     const withInvite = { ...channel, discordInviteUrl: 'https://discord.gg/abc123', discord: { guildId: '1'.repeat(18), botHandle: 'bot', version: '1' } };
     expect(agentInvitePrompt(withInvite, base, 'tok-123456')).toContain('a. join the Discord server at https://discord.gg/abc123;');
     expect(linked).toContain('ask me for it if I have not given it to you');
+    // People confused the two invitations, and took the bot's reply to hold no link because its address is hidden.
+    expect(linked).toContain('It is a different link from the Router invitation that brought me here');
+    expect(linked).toContain('the blue text "Connect your Router account"');
+    expect(linked).toContain('choose Copy Link');
+    // A note posted through the setup script has no plugin hook to record its notice, so the steps give the command.
+    expect(text).toContain('node router-setup.mjs call --handle HANDLE router_record_sharing_notice --args-file notice.json');
+    expect(text).toContain('or the note waits for ever and never reaches the group');
+    // Nothing is posted while storage is unconnected, when it would be kept unencrypted.
+    expect(text).toContain('do not post anything for me until it says connected');
     expect(discordInvite(' https://discord.com/invite/abc-123 ')).toBe('https://discord.com/invite/abc-123');
     for (const bad of ['https://discord.gg.evil.example/abc', 'http://discord.gg/abc123', 'https://discord.gg/abc123?x=1', 'javascript:alert(1)', 7]) expect(() => discordInvite(bad)).toThrow(/Discord invitation link/);
   });

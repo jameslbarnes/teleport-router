@@ -215,9 +215,9 @@ export function agentInvitePrompt(channel: Channel, baseUrl: string, inviteToken
     ? `
 
 8. Discord. This group is also a Discord channel. An agent cannot join Discord for me, so tell me to do these three things, then wait:
-   a. ${channel.discordInviteUrl ? `join the Discord server at ${channel.discordInviteUrl}` : 'join the Discord server with the invitation from the person who invited me (ask me for it if I have not given it to you)'};
-   b. type /router-link in https://discord.com/channels/${channel.discord.guildId}${channel.discord.channelId ? '/' + channel.discord.channelId : ''};
-   c. paste the private link Discord shows me into this conversation. It works for ten minutes.
+   a. ${channel.discordInviteUrl ? `join the Discord server at ${channel.discordInviteUrl}` : 'join the Discord server with its own invitation, a discord.gg link, from the person who invited me (ask me for it if I have not given it to you). It is a different link from the Router invitation that brought me here, which does not open Discord'};
+   b. type /router-link in https://discord.com/channels/${channel.discord.guildId}${channel.discord.channelId ? '/' + channel.discord.channelId : ''}, choosing the command from the menu that appears so that it runs and is not sent as a message;
+   c. copy the private link from the reply and paste it into this conversation. The reply is one only I can see, and the link in it is the blue text "Connect your Router account", with no address showing: I right-click it (or press and hold on a phone) and choose Copy Link. I should not open it in a browser, because the browser is not signed in to the account you made for me. It works for ten minutes; /router-link gives a new one.
    Then run: node router-setup.mjs discord --handle HANDLE --link "THE_LINK"
    Tell me the Discord account it names. Only if I say it is mine, run the same command again with --confirm.`
     : '';
@@ -256,20 +256,29 @@ ${agentIntroduction(baseUrl, { id, privateGroup })}
 
 4. Run it:
    node router-setup.mjs join --invite ${inviteToken} --handle HANDLE --rules-file rules.json
-   It creates my Router account, joins the group, creates my own encrypted note storage and saves the posting rules I approved, then prints a summary. If it stops part-way, run the same command again and it continues. If the handle is taken, ask me for another. If I already have posting rules it keeps them and says so; tell me, and do not replace them.
+   It creates my Router account, joins the group, creates my own encrypted note storage and saves the posting rules I approved, then prints a summary. If it stops part-way, run the same command again and it continues. If the handle is taken, ask me for another. If I already have posting rules it keeps them and says so; tell me, and do not replace them. If the summary says my storage is not connected, run the same command again, and do not post anything for me until it says connected: a note posted before that is kept unencrypted in Router's older database, where the people who run Router can read it.
 
 5. Keys. The script writes my account key and my storage key to a folder it names in its summary. Those files are my account, and Router cannot recover them. Never print them, paste them into a command whose output you show me, or put them anywhere else. Tell me where the folder is and that I should back it up somewhere private.
 
 6. Connect yourself. Setup is not finished without this: it is what lets later conversations post and search without this script.
    node router-setup.mjs connect --handle HANDLE
    In Claude Code it installs the Router plugin with my account. If Router is already connected there it changes nothing and says so; tell me, and do not replace that connection yourself. In Codex or another app, follow ${baseUrl}/connect. The connection starts working in my next conversation.
+   If your app refuses to let you run that command, because it installs something that stays, do not work around the refusal: give me the exact command, ask me to run it in my own terminal, and carry on once I have.
+   Then, in Claude Code, make two changes in ~/.claude/settings.json. Change nothing else in the file, and tell me what you changed. If your app will not let you edit that file, show me the lines to add instead.
+   - Turn on auto-update for the plugin, so it keeps itself current (Claude Code leaves it off for marketplaces other than its own). If extraKnownMarketplaces already has a "teleport-router" entry, add "autoUpdate": true to it. If it has none, add this one: "teleport-router": {"source": {"source": "github", "repo": "jameslbarnes/teleport-router"}, "autoUpdate": true}.
+   - Only if the rules I approved in step 3 say to post automatically, add these entries to permissions.allow. Without them Claude Code can stop the posts I asked for, and nothing tells me it did. With any other choice, leave my approval settings as they are.
+     mcp__plugin_teleport-router_router__router_write_entry
+     mcp__plugin_teleport-router_router__router_record_sharing_notice
+     mcp__plugin_teleport-router_router__router_search
 
 7. A first note, from work I have already done if I agree. Read the group's recent notes first. Then offer once: from this conversation and what you know of my recent work, suggest one or two things the group would want to know, a dead end included, and let me choose. Nothing is posted from a suggestion alone. If I decline, or you have nothing to go on, write one short note to #${id} saying what I am working on or would like from the group, and ask me one question first if you need to. If the note is about an earlier Claude Code session and step 6 installed the plugin, its instructions under "A post about earlier work" say how to attach that session to the note; tell me which times it covers before you do.
    node router-setup.mjs call --handle HANDLE router_search --args-file search.json        (for example {"group_id":"${id}","query":""})
    node router-setup.mjs tools --handle HANDLE router_write_entry                          (shows the inputs a note needs)
    node router-setup.mjs call --handle HANDLE router_write_entry --args-file note.json
    A note.json needs at least: {"sensitivity_check":"what in this conversation is sensitive and left out; end with: I am completing this check before writing the note.","posting_intent":"user-requested","client":"code","entry":"the note","search_keywords":[],"to":["#${id}"]}
-   Show me the receipt it returns: the note's text, who can read it, when the group will see it in my own time zone, and its delete link. If the receipt gives a notice ID to record, record it with router_record_sharing_notice after showing me; otherwise nothing more is needed. I can delete the note before the group sees it.${discord}
+   Show me the receipt it returns: the note's text, who can read it, when the group will see it in my own time zone, and its delete link. Then record that you showed it, or the note waits for ever and never reaches the group: a note posted through this script has no plugin to do it. When the receipt says notification_required, put its entry_id, notice_id and notice_sha256 into notice.json with a few words naming this conversation, {"entry_id":"...","notice_id":"...","notice_sha256":"...","conversation_ref":"setup conversation"}, and run:
+   node router-setup.mjs call --handle HANDLE router_record_sharing_notice --args-file notice.json
+   Do this after showing me the receipt, never before. If the receipt says notification_required is false, nothing more is needed. I can delete the note before the group sees it.${discord}
 
 Finish by telling me, in a few lines: my handle, the group I joined, where my keys are, what you posted and how to delete it. If anything is still to do, say so first and plainly, above all if Router is not yet connected to my app.`;
 }
