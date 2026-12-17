@@ -24,7 +24,7 @@ export type Route =
   | { view: "list" }
   | { view: "conversation"; key: ConversationKey }
   | { view: "thread"; id: string; back: Route }
-  | { view: "quest"; groupId: string; name: string }
+  | { view: "quest"; groupId: string; name: string; back?: Route }
   | { view: "new-quest"; groupId?: string }
   | { view: "activity"; scope: ActivityScope; groupId?: string; window: ActivityWindow; back: Route }
   | { view: "new" };
@@ -86,9 +86,11 @@ const BADGE_MS = 30_000;
 const routeKey = (route: Route) => JSON.stringify(
   route.view === "thread"
     ? { view: "thread", id: route.id }
-    : route.view === "activity"
-      ? { view: "activity", scope: route.scope, groupId: route.groupId ?? null, window: route.window }
-      : route,
+    : route.view === "quest"
+      ? { view: "quest", groupId: route.groupId, name: route.name }
+      : route.view === "activity"
+        ? { view: "activity", scope: route.scope, groupId: route.groupId ?? null, window: route.window }
+        : route,
 );
 /** The conversation on screen: the open one, or the one a note or thread was opened from. */
 export const conversationUnder = (route: Route): ConversationKey | undefined =>
@@ -180,7 +182,7 @@ export class Store {
   }
   back() {
     const route = this.state.route;
-    this.go(route.view === "thread" || route.view === "activity" ? route.back : { view: "list" });
+    this.go(route.view === "thread" || route.view === "activity" ? route.back : route.view === "quest" && route.back ? route.back : { view: "list" });
   }
   openActivity(scope: ActivityScope = "all", groupId?: string, window: ActivityWindow = "7d") {
     const current = this.state.route;
