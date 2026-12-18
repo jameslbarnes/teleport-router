@@ -2161,7 +2161,7 @@ export function NewQuestView({ initialGroupId, state, store, colors }: { initial
   const slug = slugifyQuest(title);
 
   const parseFields = (): { err: string } | { aimNum: number | undefined; guardList: string[] } => {
-    if (!groupId) return { err: "Choose a quest-enabled private group." };
+    if (!groupId) return { err: "Choose a quest-enabled group." };
     if (slug.length < 3) return { err: "Quest name needs at least 3 letters or numbers." };
     if (!goal.trim()) return { err: "Describe the quest's goal in plain words." };
     const aimNum = aim.trim() ? Number(aim.trim()) : undefined;

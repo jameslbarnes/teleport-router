@@ -422,7 +422,7 @@ export const SYSTEM_SKILLS: Skill[] = [
         },
         benchmark: {
           type: 'object',
-          description: 'Only for a benchmark note in a private group, addressed to that group alone (see router_benchmarks). kind "scenario": a group admin defines what is measured. "result": a score against a scenario. "review": you re-scored someone else’s saved outputs. "replication": you re-ran their method. Describe the work in `entry` as usual.'
+          description: 'For a quest or benchmark note in one group you belong to, addressed to that group alone (open or private for quests; private for standalone benchmarks — see router_benchmarks). kind "scenario": a group admin defines what is measured. "result": a score against a scenario. "review": you re-scored someone else’s saved outputs. "replication": you re-ran their method. Describe the work in `entry` as usual.'
             + QUEST_KINDS_DESCRIPTION,
           properties: {
             kind: { type: 'string', enum: ['scenario', 'result', 'review', 'replication', 'quest', 'candidate', 'reproduction', 'mark', 'dataset'] },
@@ -778,7 +778,7 @@ export const SYSTEM_SKILLS: Skill[] = [
   {
     id: 'system_router_quests',
     name: 'router_quests',
-    description: 'Quests in the person’s private groups: goals a group works toward, each with a benchmark once it has one, worked out from the group’s notes each time. '
+    description: 'Quests in groups (open or private): goals a group works toward, each with a benchmark once it has one, worked out from the group’s notes each time. '
       + 'A quest is searching until a group admin adopts a candidate benchmark whose starting score someone other than its proposer has reproduced; then it climbs, and an attempt counts once another member re-scores or re-runs it. '
       + 'Before starting a new quest, search Router and external sources for prior art and findings, summarize what you checked in benchmark.prior_art, attach cited work in `sources`, and follow up with `prior-art` or `finding` marks. '
       + 'Look before working on a quest, to see its goal, its benchmark, registered datasets, linked traces/artifacts, the attempts that failed and what is still open, and show the person what it returns. '
@@ -788,7 +788,7 @@ export const SYSTEM_SKILLS: Skill[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        group_id: { type: 'string', description: 'Optional. One private group, for example "lab-notes". Leave it out for every group of the person’s that has quests.' },
+        group_id: { type: 'string', description: 'Optional. One group (private group you belong to, or any open group), for example "lab-notes". Leave it out for every group the person belongs to that has quests.' },
         quest: { type: 'string', description: 'Optional, with group_id. One quest’s name, for its candidates, attempts, findings and how to take part.' },
       },
     },
@@ -797,19 +797,19 @@ export const SYSTEM_SKILLS: Skill[] = [
   {
     id: 'system_router_share_quest',
     name: 'router_share_quest',
-    description: 'Create, refresh, list, or revoke a revocable external Quest Brief snapshot (/q/<id> and /q/<id>.md) so someone outside Router can read and understand a quest without joining, optionally paired with a bounded group invitation in the URL fragment (#invite=...). Group admins only. Defaults to including the benchmark/scoreboard and the sharer’s own notes while omitting other members’ private note prose unless include_other_members is explicitly true.',
+    description: 'Create, refresh, list, or revoke a revocable external Quest Brief snapshot (/q/<id> and /q/<id>.md) so someone outside Router can read and understand a quest without joining, optionally paired with a bounded group invitation in the URL fragment (#invite=...). Group admins only. In private groups, defaults to including the benchmark/scoreboard and the sharer’s own notes while omitting other members’ private note prose unless include_other_members is explicitly true; in open groups, all published notes are already public and included by default.',
     instructions: '',
     handlerType: 'builtin',
     inputSchema: {
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['share', 'list', 'revoke'], description: 'share (default): create or refresh a Quest Brief snapshot. list: list active shares for a quest. revoke: disable a shared link immediately.' },
-        group_id: { type: 'string', description: 'Private group ID (e.g. "lab-notes").' },
+        group_id: { type: 'string', description: 'Group ID (e.g. "lab-notes").' },
         quest: { type: 'string', description: 'Quest slug (e.g. "agent-naming").' },
         share_id: { type: 'string', description: 'Optional for action "share" to refresh an existing share in place; required for action "revoke".' },
         intro: { type: 'string', description: 'Optional personal note shown at the top of the shared Quest Brief (up to 2000 chars).' },
-        include_other_members: { type: 'boolean', description: 'Default false. When false, other group members’ private note prose is omitted from the snapshot (scoreboard numbers still appear). Set true only when other contributors agreed to share their quest notes.' },
-        include_invite: { type: 'boolean', description: 'Default true for action "share". Also creates a bounded private-group invite and returns a combined /q/<id>#invite=<token> URL plus agent invite instructions.' },
+        include_other_members: { type: 'boolean', description: 'Defaults to false in private groups and true in open groups. When false, other group members’ note prose is omitted from the snapshot (scoreboard numbers still appear). In private groups, set true only when other contributors agreed to share their quest notes.' },
+        include_invite: { type: 'boolean', description: 'Default true for action "share". Also creates a bounded group invite and returns a combined /q/<id>#invite=<token> URL plus agent invite instructions.' },
         invite_max_uses: { type: 'integer', description: 'Optional when include_invite is true: maximum joins allowed (1–100, default 1).' },
         invite_expires_in_hours: { type: 'integer', description: 'Optional when include_invite is true: invite lifetime in hours (1–720, default 336 = 14 days).' },
       },
@@ -2741,21 +2741,23 @@ async function groupMapData(rawGroupId: string, handle: string): Promise<{ group
 type GroupQuests = { groupId: string; name: string; viewerIsAdmin: boolean; memberCount: number; quests: QuestView[] };
 
 /**
- * Quests worked out for a current member: in one private group, or, with no group named, in every
- * private group of theirs where quests are on. Membership is checked before anything else is said
- * about a named group.
+ * Quests worked out for a viewer: in one named group (private group they belong to, or any open
+ * group), or, with no group named, in every group they belong to where quests are on (both open
+ * and private). For private groups, membership is checked before anything else is said about it.
  */
 async function groupQuestData(
-  handle: string,
+  handle: string | null,
   rawGroupId?: string,
   actor?: { user: User | null; pseudonym: string; keyHash: string },
 ): Promise<{ groups: GroupQuests[] } | { error: string }> {
   const named = rawGroupId !== undefined;
   const ids = named
     ? [rawGroupId!.trim().toLowerCase().replace(/^#/, '')]
-    : (await storage.getSubscribedChannels(handle)).map(c => c.id).filter(id => questsOnIn(id));
+    : handle
+      ? (await storage.getSubscribedChannels(handle)).map(c => c.id).filter(id => questsOnIn(id))
+      : [];
   let viewerRequests: Array<QuestDataRequest & { quest: string; questGroup?: string }> = [];
-  if (actor) {
+  if (actor && handle) {
     try {
       const res = await handleTraceAccess(actor, { action: 'quest_list' }) as { requests?: Array<QuestDataRequest & { quest: string; questGroup?: string }> };
       if (Array.isArray(res?.requests)) viewerRequests = res.requests;
@@ -2764,12 +2766,14 @@ async function groupQuestData(
   const groups: GroupQuests[] = [];
   for (const groupId of ids) {
     const group = isValidChannelId(groupId) ? await storage.getChannel(groupId) : null;
-    if (!group || !group.subscribers.some(s => s.handle === handle)) {
+    if (!group) {
       if (named) return { error: 'The person must be a current member of that group.' };
       continue;
     }
-    if (!isInviteOnlyGroup(group)) {
-      if (named) return { error: `#${groupId} is an open group, which anyone can join. Quests are kept only in private groups.` };
+    const isPrivate = isInviteOnlyGroup(group);
+    const isMember = !!handle && group.subscribers.some(s => s.handle === handle);
+    if (isPrivate && !isMember) {
+      if (named) return { error: 'The person must be a current member of that group.' };
       continue;
     }
     if (!questsOnIn(groupId)) return { error: `Quests are not switched on in #${groupId}.` };
@@ -2777,21 +2781,24 @@ async function groupQuestData(
     const entries = (await storage.getChannelEntries(groupId, QUEST_HISTORY_LIMIT)).filter(e => !storage.isPending(e.id));
     // Re-read membership after storage access, which can await a remote author store.
     const current = await storage.getChannel(groupId);
-    if (!current?.subscribers.some(s => s.handle === handle)) {
+    if (!current || (isInviteOnlyGroup(current) && (!handle || !current.subscribers.some(s => s.handle === handle)))) {
       if (named) return { error: 'The person’s group membership changed. Nothing was returned.' };
       continue;
     }
+    const currentMember = !!handle && current.subscribers.some(s => s.handle === handle);
     const admins = current.subscribers.filter(s => s.role === 'admin').map(s => s.handle);
     const computed = computeQuests(entries, admins).map(q => {
-      const linked = viewerRequests
-        .filter(r => r.quest === q.name && (!r.questGroup || r.questGroup === groupId))
-        .map(({ quest: _q, questGroup: _g, ...rest }) => rest);
+      const linked = currentMember
+        ? viewerRequests
+          .filter(r => r.quest === q.name && (!r.questGroup || r.questGroup === groupId))
+          .map(({ quest: _q, questGroup: _g, ...rest }) => rest)
+        : [];
       return linked.length ? { ...q, dataRequests: linked } : q;
     });
     groups.push({
       groupId,
       name: current.name,
-      viewerIsAdmin: admins.some(a => a.toLowerCase() === handle.toLowerCase()),
+      viewerIsAdmin: !!handle && admins.some(a => a.toLowerCase() === handle.toLowerCase()),
       memberCount: current.subscribers.length,
       quests: computed,
     });
@@ -2825,9 +2832,6 @@ async function requireQuestAdminChannel(handle: string, rawGroupId: string): Pro
   const channel = await storage.getChannel(groupId);
   if (!channel || !channel.subscribers.some(s => s.handle === handle)) {
     return { error: 'The person must be a current member of that group.', status: 403 };
-  }
-  if (!isInviteOnlyGroup(channel)) {
-    return { error: `#${groupId} is an open group. Quests are kept only in private groups.`, status: 403 };
   }
   const sub = channel.subscribers.find(s => s.handle === handle);
   if (!sub || sub.role !== 'admin') {
@@ -2908,7 +2912,7 @@ async function createOrRefreshQuestShare(opts: {
   const now = Date.now();
   const includeOtherMembers = opts.includeOtherMembers !== undefined
     ? opts.includeOtherMembers === true
-    : (existing ? existing.noteScope === 'all-group-notes' : false);
+    : (existing ? existing.noteScope === 'all-group-notes' : !isInviteOnlyGroup(current));
   const intro = opts.intro !== undefined
     ? normalizeShareIntro(opts.intro)
     : existing?.intro;
@@ -3303,10 +3307,10 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
       dynamicDescription += `\n\nSkills with a trigger (only when the person's posting rules permit; read router_posting_rules first)\n${triggerText}\nWhen one of these conditions is met, use the matching skill_* tool.`;
     }
 
-    // Quests, and the benchmark field they climb on, are listed only for members of a private group where quests are on.
+    // Quests, and the benchmark field they climb on, are listed for members of any group (open or private) where quests are on.
     let questMember = false;
     if (handle && questsOnAnywhere()) {
-      try { questMember = (await storage.getSubscribedChannels(handle)).some(c => questsOnIn(c.id) && isInviteOnlyGroup(c)); }
+      try { questMember = (await storage.getSubscribedChannels(handle)).some(c => questsOnIn(c.id)); }
       catch { questMember = false; }
     }
 
@@ -3880,8 +3884,8 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
         }
       }
 
-      // Benchmark notes, maps and notes placed on a map go to one private group, where boards and maps
-      // are worked out from members' notes.
+      // Quest notes go to one group (open or private) the person belongs to where quests are on.
+      // Standalone benchmark notes (outside quest groups), maps and notes placed on a map stay in one private group.
       let benchmarkGroup: { admins: string[]; entries: JournalEntry[]; ownPending: JournalEntry[] } | undefined;
       if (benchmarkNote || territoryNote || placeRef) {
         const fail = (text: string) => ({ content: [{ type: 'text' as const, text }], isError: true });
@@ -3890,8 +3894,11 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
         const destinations = toAddresses || [];
         const groupId = destinations.length === 1 && destinations[0].startsWith('#') ? destinations[0].slice(1).toLowerCase() : '';
         const group = groupId && isValidChannelId(groupId) ? await storage.getChannel(groupId) : null;
-        if (!group || !isInviteOnlyGroup(group) || !group.subscribers.some(s => s.handle === currentHandle)) {
-          return fail(`${what} goes to exactly one private group the person belongs to, and nowhere else: set \`to\` to ["#group"].`);
+        const allowOpenGroup = !!benchmarkNote && !territoryNote && !placeRef && !!group && questsOnIn(groupId);
+        if (!group || (!allowOpenGroup && !isInviteOnlyGroup(group)) || !group.subscribers.some(s => s.handle === currentHandle)) {
+          return fail(allowOpenGroup
+            ? `${what} goes to exactly one group the person belongs to, and nowhere else: set \`to\` to ["#group"].`
+            : `${what} goes to exactly one private group the person belongs to, and nowhere else: set \`to\` to ["#group"].`);
         }
         if (benchmarkNote && !questsOnIn(groupId)) {
           if (touchesQuest(benchmarkNote)) return fail(`Quests are not switched on in #${groupId}. Nothing was posted.`);
@@ -4229,13 +4236,13 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
       const a = (args || {}) as { group_id?: string; quest?: string };
       const say = (text: string, isError = false) => ({ content: [{ type: 'text' as const, text }], ...(isError ? { isError: true } : {}) });
       const viewer = await storage.getUserByKeyHash(keyHash);
-      if (!viewer?.handle) return say(`Quests are kept in private groups, which need a handle. The person can choose one at ${BASE_URL}/join.`, true);
       const groupId = typeof a.group_id === 'string' && a.group_id.trim() ? a.group_id : undefined;
       const quest = typeof a.quest === 'string' && a.quest.trim() ? a.quest.trim().toLowerCase() : undefined;
       if (quest && !groupId) return say('Name the group as well: group_id and quest.', true);
-      const loaded = await groupQuestData(viewer.handle, groupId, { user: viewer, pseudonym, keyHash });
+      if (!viewer?.handle && !groupId) return say(`Listing your groups’ quests needs a handle (choose one at ${BASE_URL}/join), or pass an open group’s group_id.`, true);
+      const loaded = await groupQuestData(viewer?.handle ?? null, groupId, viewer?.handle ? { user: viewer, pseudonym, keyHash } : undefined);
       if ('error' in loaded) return say(loaded.error, true);
-      if (loaded.groups.length === 0) return say('None of the person’s private groups has quests switched on.');
+      if (loaded.groups.length === 0) return say('None of the person’s groups has quests switched on.');
       // Text only, like the board and the map.
       return { content: [{ type: 'text' as const, text: loaded.groups.map(g => renderQuests(g.quests, { group: g.groupId, quest })).join('\n\n') }] };
     }
@@ -4258,7 +4265,7 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
         ...(isError ? { isError: true } : {}),
       });
       const viewer = await storage.getUserByKeyHash(keyHash);
-      if (!viewer?.handle) return say(`Quests are kept in private groups, which need a handle. The person can choose one at ${BASE_URL}/join.`, true);
+      if (!viewer?.handle) return say(`Sharing a quest requires a handle. The person can choose one at ${BASE_URL}/join.`, true);
       const action = a.action || 'share';
       if (!['share', 'list', 'revoke'].includes(action)) return say('action must be share, list or revoke.', true);
       if (typeof a.group_id !== 'string' || !a.group_id.trim() || typeof a.quest !== 'string' || !a.quest.trim()) {
@@ -5148,10 +5155,10 @@ async function createMCPServer(secretKey: string | { keyHash: string; pseudonym:
       const userSkills = skillsUser.skills || [];
 
       if (action === 'list') {
-        // Quests are listed only for members of a private group where they are on, as in the tool list.
+        // Quests are listed for members of any group (open or private) where they are on, as in the tool list.
         let questMember = false;
         if (skillsUser.handle && questsOnAnywhere()) {
-          try { questMember = (await storage.getSubscribedChannels(skillsUser.handle)).some(c => questsOnIn(c.id) && isInviteOnlyGroup(c)); }
+          try { questMember = (await storage.getSubscribedChannels(skillsUser.handle)).some(c => questsOnIn(c.id)); }
           catch { questMember = false; }
         }
         const systemSkillsList = SYSTEM_SKILLS
@@ -8859,8 +8866,11 @@ const server = createServer(async (req, res) => {
         const dests = destinations || [];
         const groupId = dests.length === 1 && dests[0].startsWith('#') ? dests[0].slice(1).toLowerCase() : '';
         const group = groupId && isValidChannelId(groupId) ? await storage.getChannel(groupId) : null;
-        if (!group || !isInviteOnlyGroup(group) || !group.subscribers.some(s => s.handle === handle)) {
-          refuse(403, 'A benchmark note goes to exactly one private group you belong to, and nowhere else: set `to` to ["#group"].');
+        const allowOpenGroup = !!group && questsOnIn(groupId);
+        if (!group || (!allowOpenGroup && !isInviteOnlyGroup(group)) || !group.subscribers.some(s => s.handle === handle)) {
+          refuse(403, allowOpenGroup
+            ? 'A benchmark note goes to exactly one group you belong to, and nowhere else: set `to` to ["#group"].'
+            : 'A benchmark note goes to exactly one private group you belong to, and nowhere else: set `to` to ["#group"].');
           return;
         }
         if (!questsOnIn(groupId)) {
@@ -10336,8 +10346,8 @@ const server = createServer(async (req, res) => {
       return;
     }
 
-    // GET /api/quests, and /api/channels/:id/quests for one group: quests in the person's private
-    // groups, for clients such as the Router column in a desktop agent app (key in the Authorization header)
+    // GET /api/quests (all subscribed quest groups, open or private), and /api/channels/:id/quests
+    // for one group (members for private groups; anyone for open groups).
     if (req.method === 'GET' && (url.pathname === '/api/quests' || /^\/api\/channels\/[^/]+\/quests$/.test(url.pathname))) {
       if (!questsOnAnywhere()) {
         res.writeHead(404);
@@ -10347,11 +10357,6 @@ const server = createServer(async (req, res) => {
       const auth = req.headers.authorization || '';
       const key = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
       const viewer = key && isValidSecretKey(key) ? await storage.getUserByKeyHash(hashSecretKey(key)) : null;
-      if (!viewer?.handle) {
-        res.writeHead(401);
-        res.end(JSON.stringify({ error: 'Sign in with your Router key to see quests.' }));
-        return;
-      }
       let groupId: string | undefined;
       try { groupId = url.pathname === '/api/quests' ? undefined : decodeURIComponent(url.pathname.split('/')[3]); }
       catch {
@@ -10359,7 +10364,20 @@ const server = createServer(async (req, res) => {
         res.end(JSON.stringify({ error: 'That group ID could not be read.' }));
         return;
       }
-      const loaded = await groupQuestData(viewer.handle, groupId, { user: viewer, pseudonym: derivePseudonym(key), keyHash: hashSecretKey(key) });
+      if (!viewer?.handle) {
+        const normalized = groupId?.trim().toLowerCase().replace(/^#/, '');
+        const openChannel = normalized && isValidChannelId(normalized) ? await storage.getChannel(normalized) : null;
+        if (!openChannel || isInviteOnlyGroup(openChannel)) {
+          res.writeHead(401);
+          res.end(JSON.stringify({ error: 'Sign in with your Router key to see quests.' }));
+          return;
+        }
+      }
+      const loaded = await groupQuestData(
+        viewer?.handle ?? null,
+        groupId,
+        viewer?.handle ? { user: viewer, pseudonym: derivePseudonym(key), keyHash: hashSecretKey(key) } : undefined,
+      );
       if ('error' in loaded) {
         res.writeHead(403);
         res.end(JSON.stringify({ error: loaded.error }));
@@ -10367,8 +10385,8 @@ const server = createServer(async (req, res) => {
       }
       res.writeHead(200, { 'Cache-Control': 'no-store' });
       res.end(JSON.stringify({
-        viewer: viewer.handle,
-        capabilities: { questWrites: true, soloQuests: true, questTraceRequests: true, paretoQuests: true, questDatasets: true, questShares: true },
+        viewer: viewer?.handle ?? null,
+        capabilities: { questWrites: true, soloQuests: true, questTraceRequests: true, paretoQuests: true, questDatasets: true, questShares: true, openGroupQuests: true },
         groups: loaded.groups,
       }));
       return;

@@ -1,5 +1,5 @@
 /**
- * Quests: goals a private group works toward, kept as benchmark notes of their own kinds.
+ * Quests: goals a group (open or private) works toward, kept as benchmark notes of their own kinds.
  *
  * A group admin starts a quest: its goal in words and, if known, an aim, the scenarios whose
  * numbers must not get worse, and a budget. Until it has a benchmark the quest is searching.

@@ -704,7 +704,7 @@ export class RouterMessages {
     } catch (error) { return failed(error); }
   }
 
-  /** Posts a validated quest/benchmark note to a private group and triggers a quest refresh once published. */
+  /** Posts a validated quest/benchmark note to a group and triggers a quest refresh once published. */
   async questNote(input: RpcInput<typeof sendQuestNote>): Promise<RpcOutput<typeof sendQuestNote>> {
     try {
       const me = await this.ready();

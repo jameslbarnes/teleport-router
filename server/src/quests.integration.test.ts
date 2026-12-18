@@ -16,7 +16,9 @@ const member = { key: generateSecretKey(), handle: `qme${tag}` };
 const checker = { key: generateSecretKey(), handle: `qch${tag}` };
 const outsider = { key: generateSecretKey(), handle: `qou${tag}` };
 const lab = `quest-lab-${tag}`;
+const publicLab = `public-quest-${tag}`;
 const other = `plain-lab-${tag}`;
+const openOnly = { key: generateSecretKey(), handle: `qop${tag}` };
 let child: ChildProcess;
 const clients: Client[] = [];
 
@@ -76,7 +78,7 @@ describe('quests in chosen groups', () => {
     let startupOutput = '';
     child = spawn(process.execPath, ['--import', 'tsx', 'src/http.ts'], {
       cwd: process.cwd(),
-      env: { ...process.env, ROUTER_BENCHMARKS: '', ROUTER_QUEST_GROUPS: ` #${lab.toUpperCase()} , `, PORT: String(port), BASE_URL: base, STAGED_STORAGE: 'memory', STAGING_DELAY_MS: '3600000', TINYCLOUD_GROUPS: 'memory', TINYCLOUD_AUTHORS: '', MODERATOR_URL: '', TELEGRAM_BOT_TOKEN: '', MATRIX_HOMESERVER_URL: '' },
+      env: { ...process.env, ROUTER_BENCHMARKS: '', ROUTER_QUEST_GROUPS: ` #${lab.toUpperCase()} , ${publicLab} `, PORT: String(port), BASE_URL: base, STAGED_STORAGE: 'memory', STAGING_DELAY_MS: '3600000', TINYCLOUD_GROUPS: 'memory', TINYCLOUD_AUTHORS: '', MODERATOR_URL: '', TELEGRAM_BOT_TOKEN: '', MATRIX_HOMESERVER_URL: '' },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     child.stderr?.on('data', data => { startupOutput = (startupOutput + data.toString()).slice(-2000); });
@@ -88,7 +90,7 @@ describe('quests in chosen groups', () => {
     }
     if (!ready) throw new Error(`Quest test server did not start (exit ${child.exitCode}): ${startupOutput}`);
 
-    for (const user of [admin, member, checker, outsider]) {
+    for (const user of [admin, member, checker, outsider, openOnly]) {
       expect((await api('/api/identity/register', { secret_key: user.key, handle: user.handle })).ok).toBe(true);
     }
     for (const group of [lab, other]) {
@@ -122,7 +124,7 @@ describe('quests in chosen groups', () => {
     expect(outsiderTools.map(t => t.name)).not.toContain('router_quests');
     const outsiderWrite = outsiderTools.find(t => t.name === 'router_write_entry')!;
     expect(Object.keys((outsiderWrite.inputSchema as any).properties)).not.toContain('benchmark');
-    expect(text(await quests(outsiderClient))).toContain('None of the person’s private groups has quests switched on.');
+    expect(text(await quests(outsiderClient))).toContain('None of the person’s groups has quests switched on.');
   });
 
   it('keeps quests and benchmarks out of groups where quests are off', async () => {
@@ -178,7 +180,7 @@ describe('quests in chosen groups', () => {
     expect((await api('/api/quests')).status).toBe(401);
     const all = await (await api('/api/quests', undefined, member.key)).json() as any;
     expect(all.viewer).toBe(member.handle);
-    expect(all.capabilities).toEqual({ questWrites: true, soloQuests: true, questTraceRequests: true, paretoQuests: true, questDatasets: true, questShares: true });
+    expect(all.capabilities).toEqual({ questWrites: true, soloQuests: true, questTraceRequests: true, paretoQuests: true, questDatasets: true, questShares: true, openGroupQuests: true });
     expect(all.groups.map((g: any) => g.groupId)).toEqual([lab]);
     expect(all.groups[0].viewerIsAdmin).toBe(false);
     expect(all.groups[0].memberCount).toBe(3);
@@ -508,6 +510,94 @@ describe('quests in chosen groups', () => {
     expect(mcpText).toContain('Coverage: 25 items · 8 speakers · 300s · modalities audio, video · labels speaker_confirmed · speaker-disjoint yes');
     expect(mcpText).toContain('Stages: capture, transcribe, report');
     expect(mcpText).toContain(`[dataset eval-disjoint-v1 · trace ${traceBundle} · artifact ${artifactRef}]`);
+  });
+
+  it('supports quests in open (public) groups with public reads, member writes, admin gating, and shared briefs', async () => {
+    expect((await api('/api/channels', { secret_key: admin.key, id: publicLab, name: `Public ${publicLab}`, visibility: 'public', join_rule: 'open' })).ok).toBe(true);
+    expect((await api(`/api/channels/${publicLab}/join`, { secret_key: openOnly.key })).ok).toBe(true);
+    expect((await api(`/api/channels/${publicLab}/join`, { secret_key: checker.key })).ok).toBe(true);
+
+    const openOnlyClient = await connect(openOnly.key);
+
+    // A user who belongs ONLY to an open quest group still gets router_quests, router_share_quest, and benchmark write schema.
+    const openTools = (await openOnlyClient.listTools()).tools;
+    expect(openTools.map(t => t.name)).toContain('router_quests');
+    expect(openTools.map(t => t.name)).toContain('router_share_quest');
+    expect(Object.keys((openTools.find(t => t.name === 'router_write_entry')!.inputSchema as any).properties)).toContain('benchmark');
+
+    // Non-members cannot write to the open group; multi-destination writes are rejected; non-admin members cannot start a quest.
+    const pubQuest = { kind: 'quest', quest: 'harness-metrics', goal: 'Cut agent attention tax and silent stalls', prior_art: QUEST_PRIOR_ART, aim: 10 };
+    expect((await write(outsiderClient, outsider.key, pubQuest, [`#${publicLab}`])).error).toMatch(/current group member/);
+    expect((await write(adminClient, admin.key, pubQuest, [`#${publicLab}`, `@${checker.handle}`])).error).toMatch(/exactly one/);
+    expect((await write(openOnlyClient, openOnly.key, pubQuest, [`#${publicLab}`])).error).toMatch(/Only an admin/);
+
+    // Admin starts the quest in the open group; member proposes a candidate & posts a finding; checker reproduces; admin adopts; member logs a result.
+    const started = await write(adminClient, admin.key, pubQuest, [`#${publicLab}`], 'Starting public harness quest');
+    expect(started.error).toBe('');
+    expect(started.text).toContain('Quest: a new quest "harness-metrics"');
+
+    const pubCand = {
+      kind: 'candidate', quest: 'harness-metrics', scenario: 'stall-rate', title: 'Silent stall rate',
+      metric: 'stalled tasks, %', better: 'lower', baseline: 22, noise: 2,
+      how_to_score: 'Percentage of active tasks idling >30m with open CI or merge state.',
+    };
+    const proposed = await write(openOnlyClient, openOnly.key, pubCand, [`#${publicLab}`], 'PUBLIC MEMBER CANDIDATE NOTE');
+    expect(proposed.error).toBe('');
+
+    const repro = await write(checkerClient, checker.key, { kind: 'reproduction', candidate: proposed.id, score: 21 }, [`#${publicLab}`], 'Reproduced baseline');
+    expect(repro.error).toBe('');
+
+    const adopted = await write(adminClient, admin.key, {
+      kind: 'scenario', scenario: 'stall-rate', title: 'Silent stall rate', region: 'harnesses',
+      metric: pubCand.metric, better: 'lower', baseline: 22, how_to_score: pubCand.how_to_score,
+      quest: 'harness-metrics', adopts: proposed.id,
+    }, [`#${publicLab}`], 'Adopting stall-rate benchmark');
+    expect(adopted.error).toBe('');
+
+    const climbed = await write(openOnlyClient, openOnly.key, { kind: 'result', scenario: 'stall-rate', score: 9, method: 'Deterministic open-task watchdog' }, [`#${publicLab}`], 'Cut stall rate to 9%');
+    expect(climbed.error).toBe('');
+
+    // REST POST /api/entries also accepts benchmark/quest writes to an open quest group.
+    const restMark = await api('/api/entries', {
+      secret_key: openOnly.key, content: 'REST mark in open quest group', to: [`#${publicLab}`],
+      posting_intent: 'user-requested', benchmark: { kind: 'mark', quest: 'harness-metrics', mark: 'finding' },
+    });
+    expect(restMark.ok).toBe(true);
+
+    // Public reads work without membership or auth on /api/channels/:id/quests, while private groups stay protected.
+    const anonOpen = await api(`/api/channels/${publicLab}/quests`);
+    expect(anonOpen.status).toBe(200);
+    const anonOpenJson = await anonOpen.json() as any;
+    expect(anonOpenJson.viewer).toBeNull();
+    expect(anonOpenJson.capabilities.openGroupQuests).toBe(true);
+    expect(anonOpenJson.groups[0].groupId).toBe(publicLab);
+    expect(anonOpenJson.groups[0].viewerIsAdmin).toBe(false);
+    expect(anonOpenJson.groups[0].quests[0].name).toBe('harness-metrics');
+    expect(anonOpenJson.groups[0].quests[0].stage).toBe('climbing');
+
+    expect((await api(`/api/channels/${lab}/quests`)).status).toBe(401);
+    expect((await api(`/api/channels/${lab}/quests`, undefined, outsider.key)).status).toBe(403);
+
+    // Signed-in non-member can read the open group's quest by group_id, but calling router_quests() without group_id still only lists subscribed groups.
+    const outsiderOpen = await quests(outsiderClient, { group_id: publicLab, quest: 'harness-metrics' });
+    expect(outsiderOpen.isError).not.toBe(true);
+    expect(text(outsiderOpen)).toContain('harness-metrics');
+    expect(text(await quests(outsiderClient))).toContain('None of the person’s groups has quests switched on.');
+
+    // Subscribed member sees the open quest in GET /api/quests and router_quests().
+    const memberAll = await (await api('/api/quests', undefined, openOnly.key)).json() as any;
+    expect(memberAll.groups.map((g: any) => g.groupId)).toContain(publicLab);
+
+    // Admin can share a Quest Brief for an open group, and it defaults to including other members' already-public notes.
+    const shared = await adminClient.callTool({
+      name: 'router_share_quest',
+      arguments: { group_id: publicLab, quest: 'harness-metrics', include_invite: false },
+    });
+    expect(shared.isError).not.toBe(true);
+    const shareSummary = (shared.structuredContent as any).share;
+    expect(shareSummary.noteScope).toBe('all-group-notes');
+    const briefJson = await (await api(`/api/quest-shares/${shareSummary.id}`)).json() as any;
+    expect(JSON.stringify(briefJson)).toContain('PUBLIC MEMBER CANDIDATE NOTE');
   });
 
   it('keeps a quest in view behind more than 500 newer notes', async () => {

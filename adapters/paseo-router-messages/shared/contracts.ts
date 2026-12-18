@@ -711,7 +711,7 @@ export const findPeople = defineRpc({
   ]),
 });
 
-/** Posts a validated quest/benchmark note to a private group (requires Router server with REST benchmark support). */
+/** Posts a validated quest/benchmark note to a group (requires Router server with REST benchmark support). */
 export const sendQuestNote = defineRpc({
   name: "router-messages.questnote",
   input: z.object({
