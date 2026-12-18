@@ -21,8 +21,8 @@ export function researchMapsOn(): boolean {
 }
 
 /**
- * Quests: the private groups listed in ROUTER_QUEST_GROUPS (group IDs, separated by commas, or
- * "*" / "all" to enable quests in every private group). Unset or empty, quests are off everywhere.
+ * Quests: the groups (open or private) listed in ROUTER_QUEST_GROUPS (group IDs, separated by commas, or
+ * "*" / "all" to enable quests in every group). Unset or empty, quests are off everywhere.
  * In a listed group, benchmark notes work even while ROUTER_BENCHMARKS is off, because a quest
  * climbs on a benchmark.
  */

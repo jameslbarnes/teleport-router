@@ -49,7 +49,7 @@ describe('feature switches', () => {
     expect(writeSchemaFor(schema)).toBe(schema);
   });
 
-  it('supports wildcard "*" and "all" in ROUTER_QUEST_GROUPS for every private group', () => {
+  it('supports wildcard "*" and "all" in ROUTER_QUEST_GROUPS for every group', () => {
     set({});
     expect(questsOnAnywhere()).toBe(false);
     expect(questsOnIn('any-group')).toBe(false);
