@@ -27,6 +27,8 @@ import { listingForAgent } from './trace-request-group.js';
 const TRACE_MODEL_PROVIDERS = enabledTraceModels();
 import { createServer } from 'http';
 import { randomUUID, createHash, randomBytes, createHmac } from 'crypto';
+import { monitorEventLoopDelay } from 'perf_hooks';
+import { getHeapStatistics } from 'v8';
 import { readFile } from 'fs/promises';
 import { existsSync, readFileSync, writeFileSync, unlinkSync, mkdirSync, accessSync, statSync, realpathSync, constants } from 'fs';
 import { join, extname, dirname, resolve } from 'path';
@@ -180,6 +182,12 @@ const mcpSessions = new McpSessionStore<McpSession>({
   },
 });
 mcpSessions.startSweeping();
+const eventLoopMonitor = monitorEventLoopDelay({ resolution: 20 });
+eventLoopMonitor.enable();
+const nsToMs = (ns: number): number =>
+  Number.isFinite(ns) && ns >= 0 && ns < Number.MAX_SAFE_INTEGER
+    ? Math.round((ns / 1e6) * 100) / 100
+    : 0;
 const entryMarkdown = new MarkdownIt({ html: false, linkify: false });
 function entryHtml(content: string): string {
   return sanitizeHtml(entryMarkdown.render(content));
@@ -12742,6 +12750,47 @@ Keep the energy up. Follow their curiosity. This is the beginning of something.`
       return;
     }
 
+    // Moderators see non-sensitive process memory, event-loop lag, session count, and index counts. Never record contents.
+    if (req.method === 'GET' && url.pathname === '/api/runtime-diagnostics') {
+      res.setHeader('Cache-Control', 'no-store');
+      const key = req.headers.authorization?.replace(/^Bearer /i, '');
+      const user = key && isValidSecretKey(key) ? await storage.getUserByKeyHash(hashSecretKey(key)) : null;
+      if (!user?.handle || !MODERATOR_HANDLES.has(user.handle)) {
+        res.writeHead(403); res.end(JSON.stringify({ error: 'Moderator identity required.' })); return;
+      }
+      const mem = process.memoryUsage();
+      const heap = getHeapStatistics();
+      const pendingState = storage instanceof StagedStorage ? storage.getPendingState() : null;
+      res.writeHead(200);
+      res.end(JSON.stringify({
+        uptimeSec: Math.round(process.uptime()),
+        memory: {
+          rss: mem.rss,
+          heapTotal: mem.heapTotal,
+          heapUsed: mem.heapUsed,
+          external: mem.external,
+          arrayBuffers: mem.arrayBuffers,
+          heapSizeLimit: heap.heap_size_limit,
+        },
+        eventLoopDelayMs: {
+          min: nsToMs(eventLoopMonitor.min),
+          mean: nsToMs(eventLoopMonitor.mean),
+          p50: nsToMs(eventLoopMonitor.percentile(50)),
+          p99: nsToMs(eventLoopMonitor.percentile(99)),
+          max: nsToMs(eventLoopMonitor.max),
+        },
+        mcpSessions: {
+          active: mcpSessions.size,
+        },
+        pending: {
+          entries: pendingState ? pendingState.entries.length : 0,
+          conversations: pendingState ? pendingState.conversations.length : 0,
+        },
+        authorIndex: authorLayer ? authorLayer.stats() : null,
+      }));
+      return;
+    }
+
     if (req.method === 'GET' && url.pathname === '/health') {
       res.writeHead(200);
       res.end(JSON.stringify({ status: 'ok', service: 'teleport-router' }));
@@ -13121,6 +13170,7 @@ process.on('SIGTERM', () => {
   }
 
   stopCronJobs();
+  eventLoopMonitor.disable();
   mcpSessions.closeAll();
   stopAllPlatforms().finally(() => {
     server.close(() => {

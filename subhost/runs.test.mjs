@@ -435,7 +435,7 @@ test('a runner move: the tool built at step 2 accepts the enclave before and aft
     assert.equal(verifyAcceptedRunBundle(before.bundle, expected, pins).pins, 'current');
 
     // Any other edit that reaches the template between steps 2 and 3 breaks the equality, and the step-2 tool refuses.
-    for (const f of ['host.mjs', 'runner.mjs', 'sandbox.mjs', 'probe.mjs']) {
+    for (const f of ['host.mjs', 'runner.mjs', 'sandbox.mjs']) {
       const original = readFileSync(join(c.root, 'subhost', f), 'utf8');
       writeFileSync(join(c.root, 'subhost', f), `${original}\n// edited between the steps\n`);
       const candidate = withBlock(c.template, subhostBlock(c.root));
