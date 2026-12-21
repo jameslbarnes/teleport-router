@@ -301,9 +301,12 @@ export async function main(env = process.env) {
   const hostSocket = `${probeDir}/host.sock`;
   const probeSocket = `${probeDir}/probe.sock`;
 
-  const spec = validateSpec(JSON.parse(Buffer.from(env.SUBHOST_PROBE_SPEC || '', 'base64').toString('utf8')));
-  const hash = codeHash(spec);
-  log(`container ${spec.name}, code hash ${hash}`);
+  const spec = env.SUBHOST_PROBE_SPEC
+    ? validateSpec(JSON.parse(Buffer.from(env.SUBHOST_PROBE_SPEC, 'base64').toString('utf8')))
+    : null;
+  const hash = spec ? codeHash(spec) : null;
+  if (spec) log(`container ${spec.name}, code hash ${hash}`);
+  else log('probe container disabled');
 
   const dstack = async (method, payload) => {
     const r = await unixRequest(paths.dstack, 'POST', `/${method}`, payload);
@@ -333,28 +336,31 @@ export async function main(env = process.env) {
   await listenOnSocket(routerServer, routerSocket, 0o666);
   log(`Router key socket ready at ${routerSocket}`);
 
-  // 2. State of the one sub-container.
-  const state = { generation: 0, containerId: null, status: 'starting', publicKey: null, startedAt: null, registeredAt: null, lastError: null, runtime: 'runc' };
+  // 2. State of the optional probe sub-container.
+  const state = { generation: 0, containerId: null, status: spec ? 'starting' : 'disabled', publicKey: null, startedAt: null, registeredAt: null, lastError: null, runtime: 'runc' };
   let info = null; // dstack Info: app id and the measured app-compose file
+  let hostServer = null;
 
-  mkdirSync(probeDir, { recursive: true });
-  chmodSync(probeDir, 0o777); // only the host and the sub-container mount this directory
-  const hostServer = http.createServer(async (req, res) => {
-    try {
-      if (req.method !== 'POST' || req.url !== '/register') { sendJson(res, 404, { error: 'not found' }); return; }
-      const body = JSON.parse(await readBody(req, 4096));
-      if (state.status !== 'running') { sendJson(res, 409, { error: 'no container is running' }); return; }
-      if (state.publicKey) { sendJson(res, 409, { error: 'this container already registered a key' }); return; }
-      if (typeof body?.public_key !== 'string' || !PUBLIC_KEY_RE.test(body.public_key)) { sendJson(res, 400, { error: 'public_key must be 0x04 followed by 128 lowercase hex characters' }); return; }
-      state.publicKey = body.public_key;
-      state.registeredAt = new Date().toISOString();
-      log(`container generation ${state.generation} registered its key`);
-      sendJson(res, 200, { ok: true, generation: state.generation });
-    } catch (err) {
-      sendJson(res, 400, { error: err.message });
-    }
-  });
-  await listenOnSocket(hostServer, hostSocket, 0o666);
+  if (spec) {
+    mkdirSync(probeDir, { recursive: true });
+    chmodSync(probeDir, 0o777); // only the host and the sub-container mount this directory
+    hostServer = http.createServer(async (req, res) => {
+      try {
+        if (req.method !== 'POST' || req.url !== '/register') { sendJson(res, 404, { error: 'not found' }); return; }
+        const body = JSON.parse(await readBody(req, 4096));
+        if (state.status !== 'running') { sendJson(res, 409, { error: 'no container is running' }); return; }
+        if (state.publicKey) { sendJson(res, 409, { error: 'this container already registered a key' }); return; }
+        if (typeof body?.public_key !== 'string' || !PUBLIC_KEY_RE.test(body.public_key)) { sendJson(res, 400, { error: 'public_key must be 0x04 followed by 128 lowercase hex characters' }); return; }
+        state.publicKey = body.public_key;
+        state.registeredAt = new Date().toISOString();
+        log(`container generation ${state.generation} registered its key`);
+        sendJson(res, 200, { ok: true, generation: state.generation });
+      } catch (err) {
+        sendJson(res, 400, { error: err.message });
+      }
+    });
+    await listenOnSocket(hostServer, hostSocket, 0o666);
+  }
 
   async function ensureImage(image) {
     if ((await docker('GET', `/images/${image}/json`)).status === 200) return;
@@ -399,6 +405,7 @@ export async function main(env = process.env) {
         info = { appId: String(i.app_id || '').replace(/^0x/, '').toLowerCase(), appCompose: tcb?.app_compose ?? null };
         log(`app id ${info.appId}`);
       }
+      if (!spec) return;
       if (state.containerId) {
         const r = await docker('GET', `/containers/${state.containerId}/json`);
         const running = r.status === 200 && JSON.parse(r.text)?.State?.Running === true;
@@ -574,13 +581,14 @@ export async function main(env = process.env) {
       if (req.method === 'GET' && url.pathname === '/health') { sendJson(res, 200, { ok: true }); return; }
       if (req.method === 'GET' && url.pathname === '/') {
         sendJson(res, 200, {
-          name: spec.name, code_hash: hash, app_id: info?.appId ?? null, runtime: state.runtime,
-          container: { status: state.status, generation: state.generation, started_at: state.startedAt, key_registered: !!state.publicKey, last_error: state.lastError },
+          name: spec?.name ?? null, code_hash: hash, app_id: info?.appId ?? null, runtime: state.runtime,
+          container: spec ? { status: state.status, generation: state.generation, started_at: state.startedAt, key_registered: !!state.publicKey, last_error: state.lastError } : null,
           runs: runs ? { status: runs.state.status, generation: runs.state.generation, code_hash: runs.hash, sandboxes: runs.live.size, last_error: runs.state.lastError } : null,
         });
         return;
       }
       if (req.method === 'GET' && url.pathname === '/bundle') {
+        if (!spec) { sendJson(res, 404, { error: 'probe container is disabled' }); return; }
         const nonce = url.searchParams.get('nonce') || '';
         if (!HEX64_RE.test(nonce)) { sendJson(res, 400, { error: 'nonce must be 64 lowercase hex characters' }); return; }
         if (!info?.appId || !info.appCompose) { sendJson(res, 503, { error: 'dstack info not available yet' }); return; }
@@ -607,6 +615,7 @@ export async function main(env = process.env) {
         return;
       }
       if (req.method === 'POST' && url.pathname === '/use') {
+        if (!spec) { sendJson(res, 404, { error: 'probe container is disabled' }); return; }
         if (!useLimit()) { sendJson(res, 429, { error: 'too many requests' }); return; }
         const body = await readBody(req, 64 * 1024);
         if (!state.publicKey) { sendJson(res, 409, { error: 'the container has not registered a key yet' }); return; }
@@ -637,13 +646,14 @@ export async function main(env = process.env) {
 
   const close = async () => {
     clearInterval(timer);
-    log('stopping; removing the sub-container');
-    await docker('DELETE', `/containers/${containerName}?force=true`, undefined, { timeoutMs: 10_000 }).catch(() => {});
+    log('stopping; removing sub-containers');
+    if (spec) await docker('DELETE', `/containers/${containerName}?force=true`, undefined, { timeoutMs: 10_000 }).catch(() => {});
     if (runs) {
       for (const id of [...runs.live.keys()]) await removeSandbox(id);
       await docker('DELETE', `/containers/${runs.name}?force=true`, undefined, { timeoutMs: 10_000 }).catch(() => {});
     }
-    await Promise.all([publicServer, hostServer, routerServer, ...runServers].map(s => new Promise(resolve => { s.closeAllConnections?.(); s.close(() => resolve()); })));
+    const servers = [publicServer, ...(hostServer ? [hostServer] : []), routerServer, ...runServers];
+    await Promise.all(servers.map(s => new Promise(resolve => { s.closeAllConnections?.(); s.close(() => resolve()); })));
   };
   return { close, port: publicServer.address().port, state, runs };
 }

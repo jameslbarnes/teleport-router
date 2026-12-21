@@ -46,7 +46,8 @@ type AuthorState = { user: BindingUser; expires: number; available: boolean; act
 export interface AuthorStorageHealth { handle: string; available: boolean; loading: boolean; records: number;
   failures: number; lastError?: string; lastErrorAt?: number; retryAt?: number; loadedAt?: number; loadMs?: number;
   listedAt?: number; listMs?: number; renewFailures: number; lastRenewError?: string }
-const order = (a: {timestamp: number; id: string}, b: {timestamp: number; id: string}) => b.timestamp - a.timestamp || b.id.localeCompare(a.id);
+const order = (a: {timestamp: number; id: string}, b: {timestamp: number; id: string}) =>
+  b.timestamp - a.timestamp || (b.id > a.id ? 1 : b.id < a.id ? -1 : 0);
 const validId = (id: unknown): id is string => typeof id === 'string' && /^[\w-]{1,160}$/.test(id);
 
 /** A step of linking an account to its own storage, reported so the caller can show it and time it. */
@@ -172,6 +173,11 @@ export function authorStorage(base: Storage, resolveStore: AuthorStoreResolver |
   const unconfirmedNotes = new Map<string, Set<string>>();
   const conversations = new Map<string, Conversation>();
   const summaries = new Map<string, Summary>();
+  const sortedCache: Record<Kind, RecordValue[] | null> = { posts: null, conversations: null, summaries: null };
+  const invalidate = (kind?: Kind) => {
+    if (kind) sortedCache[kind] = null;
+    else { sortedCache.posts = null; sortedCache.conversations = null; sortedCache.summaries = null; }
+  };
   const daily = new Map<string, DailySummary>();
   const authors = new Map<string, AuthorState>();
   const handlesByPseudonym = new Map<string, string>();
@@ -198,7 +204,12 @@ export function authorStorage(base: Storage, resolveStore: AuthorStoreResolver |
     return kind === 'posts' && !value.handle ? exclusive(`assets:${value.pseudonym}`, byAccount) : byAccount();
   }
   function evict(user: BindingUser) {
-    for (const map of [entries, conversations, summaries]) for (const [id, value] of map) if (belongs(value, user)) map.delete(id);
+    for (const kind of ['posts', 'conversations', 'summaries'] as Kind[]) {
+      const map = index(kind);
+      let removed = false;
+      for (const [id, value] of map) if (belongs(value, user)) { map.delete(id); removed = true; }
+      if (removed) invalidate(kind);
+    }
     for (const [date, summary] of daily) if (summary.pseudonyms.some(p => belongs({pseudonym:p},user))) daily.delete(date);
   }
   /** One storage read or listing for a check or a load: it never waits longer than `readTimeoutMs`, and a failure is
@@ -266,7 +277,7 @@ export function authorStorage(base: Storage, resolveStore: AuthorStoreResolver |
     }
     const loaded = await readAuthor(state);
     evict(state.user);
-    for (const { kind, value } of loaded) index(kind).set(value.id, value);
+    for (const { kind, value } of loaded) { index(kind).set(value.id, value); invalidate(kind); }
     state.available = true;
     state.hidden = false;
     state.expires = now() + leaseMs;
@@ -321,9 +332,9 @@ export function authorStorage(base: Storage, resolveStore: AuthorStoreResolver |
           for (const kind of ['conversations', 'summaries'] as Kind[]) others.set(kind, new Set(await attempt('a listing', () => store.list(`${kind}/`))));
           // A read gave up waiting for this check and stopped serving the account: only a full reload brings it back.
           if (!state.available) return;
-          for (const [id, e] of entries) if (belongs(e, state.user) && !keys.has(`posts/${id}`)) entries.delete(id);
+          for (const [id, e] of entries) if (belongs(e, state.user) && !keys.has(`posts/${id}`)) { entries.delete(id); invalidate('posts'); }
           for (const [kind, kept] of others)
-            for (const [id, value] of index(kind)) if (belongs(value, state.user) && !kept.has(`${kind}/${id}`)) index(kind).delete(id);
+            for (const [id, value] of index(kind)) if (belongs(value, state.user) && !kept.has(`${kind}/${id}`)) { index(kind).delete(id); invalidate(kind); }
           state.expires = started + leaseMs;
           state.listedAt = started;
           state.listMs = Date.now() - began;
@@ -366,13 +377,14 @@ export function authorStorage(base: Storage, resolveStore: AuthorStoreResolver |
       await pageAll(base.getEntries.bind(base), e => { if (!ownerOf(e)) entries.set(e.id, e); });
       await pageAll(base.getConversations.bind(base), c => { if (!ownerOf(c)) conversations.set(c.id, c); });
       if (extra.getSummaries) for (const s of await extra.getSummaries(100000)) if (!ownerOf(s)) summaries.set(s.id, s);
+      invalidate();
       if (extra.getDailySummaries) for (const s of await extra.getDailySummaries(100000))
         if (!s.pseudonyms.some((p: string) => ownerOf({pseudonym: p}))
           && (s.publicOnly || ![...entries.values()].some(e=>new Date(e.timestamp).toISOString().slice(0,10)===s.date&&!isPublicNotebookEntry(e)))) daily.set(s.date, s);
       // Each account loads on its own from here. A read waits a moment for them (see `ready`) and then serves what
       // has loaded, so one large or failing account does not hold back everyone's reads after a restart.
       for (const s of authors.values()) void check(s, true).catch(() => {});
-    })().catch(err => { initializing = undefined; entries.clear(); conversations.clear(); summaries.clear(); daily.clear(); throw err; });
+    })().catch(err => { initializing = undefined; entries.clear(); conversations.clear(); summaries.clear(); daily.clear(); invalidate(); throw err; });
     await initializing;
   }
   /** Returns when the index holds everything a read may serve.
@@ -403,21 +415,40 @@ export function authorStorage(base: Storage, resolveStore: AuthorStoreResolver |
     if (lapsed.length) await Promise.all(lapsed.map(settle));
     for (const state of authors.values()) if (state.available && state.expires <= now()) hide(state);
   }
-  async function list<T extends RecordValue>(kind: Kind): Promise<T[]> { await ready(); return [...index(kind).values()].sort(order); }
+  async function list<T extends RecordValue>(kind: Kind): Promise<readonly T[]> {
+    await ready();
+    let cached = sortedCache[kind];
+    if (!cached) {
+      cached = [...index(kind).values()].sort(order);
+      sortedCache[kind] = cached;
+    }
+    return cached as unknown as readonly T[];
+  }
   async function personNotes(match: (e: JournalEntry) => boolean): Promise<JournalEntry[]> {
     await ready();
     const mine: JournalEntry[] = [];
     for (const e of index('posts').values()) if (match(e as JournalEntry)) mine.push(e as JournalEntry);
     return mine.sort(compareByPersonOrder);
   }
-  const search = (query: string, value: { content: string; keywords?: string[] }) => {
+  const matchesWords = (queryWords: string[], value: { content: string; keywords?: string[] }) => {
+    if (queryWords.length === 0) return false;
     const words = value.keywords || tokenize(value.content);
-    return tokenize(query).some(word => words.includes(word));
+    return queryWords.some(word => words.includes(word));
   };
-  const paginate = <T extends {timestamp: number; id: string}>(values: T[], limit: number, offset: number, cursor?: string) => {
+  const paginate = <T extends {timestamp: number; id: string}>(values: readonly T[], limit: number, offset: number, cursor?: string) => {
+    if (limit <= 0) return [];
     if (cursor) {
       try { const c = JSON.parse(Buffer.from(cursor, 'base64url').toString());
-        if (Number.isFinite(c.t) && typeof c.id === 'string') return values.filter(v => order(v, {timestamp:c.t,id:c.id}) > 0).slice(0, limit);
+        if (Number.isFinite(c.t) && typeof c.id === 'string') {
+          const out: T[] = [];
+          for (const v of values) {
+            if (order(v, { timestamp: c.t, id: c.id }) > 0) {
+              out.push(v);
+              if (out.length >= limit) break;
+            }
+          }
+          return out;
+        }
       } catch { /* match legacy cursor fallback */ }
     }
     return values.slice(offset, offset + limit);
@@ -448,6 +479,7 @@ export function authorStorage(base: Storage, resolveStore: AuthorStoreResolver |
         : kind === 'conversations' ? base.addConversation(value as Conversation)
         : extra.addSummary ? extra.addSummary(value) : { ...value, id: generateEntryId() });
       index(kind).set(saved.id, saved);
+      invalidate(kind);
       return saved;
     };
     return withRecordLock(kind, value, save);
@@ -475,6 +507,7 @@ export function authorStorage(base: Storage, resolveStore: AuthorStoreResolver |
       if (handle) await (await resolveStore(authors.get(handle)!.user.tinycloud)).delete(`${kind}/${id}`);
       else await (kind === 'posts' ? base.deleteEntry(id) : kind === 'conversations' ? base.deleteConversation(id) : extra.deleteSummary?.(id));
       index(kind).delete(id);
+      invalidate(kind);
     });
   }
   async function migrateEntriesToHandle(pseudonym: string, handle: string): Promise<number> {
@@ -489,6 +522,7 @@ export function authorStorage(base: Storage, resolveStore: AuthorStoreResolver |
         if (note.pseudonym === pseudonym && !note.handle && !ownerOf(note)) {
           ids.add(id);
           entries.delete(id);
+          invalidate('posts');
         }
       }
       unconfirmedNotes.set(pseudonym, ids);
@@ -504,7 +538,7 @@ export function authorStorage(base: Storage, resolveStore: AuthorStoreResolver |
       await parallel([...ids], async id => {
         try {
           const stored = await base.getEntry(id);
-          if (stored && !ownerOf(stored) && !entries.has(id)) entries.set(id, stored);
+          if (stored && !ownerOf(stored) && !entries.has(id)) { entries.set(id, stored); invalidate('posts'); }
           ids.delete(id);
         } catch (err) {
           // Leave this ID out of the index until a retry confirms it. Other notes can be restored.
@@ -529,16 +563,72 @@ export function authorStorage(base: Storage, resolveStore: AuthorStoreResolver |
       (await personNotes(e=>e.pseudonym===p&&isOlderThan(e,o?.before))).slice(0,n),
     getEntriesByHandle: async (h:string,n=50,s=0,b?:EntryBound) =>
       (await personNotes(e=>e.handle===h&&e.timestamp>=(s||0)&&isOlderThan(e,b))).slice(0,n),
-    getConversationsByPseudonym: async (p:string,n=50) => (await list<Conversation>('conversations')).filter(e=>e.pseudonym===p).slice(0,n),
-    searchEntries: async (q:string,n=50,s=0) => (await list<JournalEntry>('posts')).filter(e=>e.timestamp>=s&&search(q,e)).slice(0,n),
-    searchConversations: async (q:string,n=50,s=0) => (await list<Conversation>('conversations')).filter(e=>e.timestamp>=s&&search(q,e)).slice(0,n),
-    getEntriesSince: async (s:number,n=50) => (await list<JournalEntry>('posts')).filter(e=>e.timestamp>=s).slice(0,n),
+    getConversationsByPseudonym: async (p:string,n=50) => {
+      if (n <= 0) return [];
+      const out: Conversation[] = [];
+      for (const e of await list<Conversation>('conversations')) {
+        if (e.pseudonym === p) { out.push(e); if (out.length >= n) break; }
+      }
+      return out;
+    },
+    searchEntries: async (q:string,n=50,s=0) => {
+      const queryWords = tokenize(q);
+      if (n <= 0 || queryWords.length === 0) return [];
+      const out: JournalEntry[] = [];
+      for (const e of await list<JournalEntry>('posts')) {
+        if (e.timestamp < s) break;
+        if (matchesWords(queryWords, e)) { out.push(e); if (out.length >= n) break; }
+      }
+      return out;
+    },
+    searchConversations: async (q:string,n=50,s=0) => {
+      const queryWords = tokenize(q);
+      if (n <= 0 || queryWords.length === 0) return [];
+      const out: Conversation[] = [];
+      for (const e of await list<Conversation>('conversations')) {
+        if (e.timestamp < s) break;
+        if (matchesWords(queryWords, e)) { out.push(e); if (out.length >= n) break; }
+      }
+      return out;
+    },
+    getEntriesSince: async (s:number,n=50) => {
+      if (n <= 0) return [];
+      const out: JournalEntry[] = [];
+      for (const e of await list<JournalEntry>('posts')) {
+        if (e.timestamp < s) break;
+        out.push(e);
+        if (out.length >= n) break;
+      }
+      return out;
+    },
     getEntryCount: async () => { await ready(); return entries.size; },
     deleteEntry: (id:string) => remove('posts',id), deleteConversation: (id:string) => remove('conversations',id),
-    getEntriesAddressedTo: async (h:string,email?:string,n=50) => (await list<JournalEntry>('posts'))
-      .filter(e=>e.to?.some(d=>d===`@${h}`||d===h||(email&&d.toLowerCase()===email.toLowerCase()))).slice(0,n),
+    getEntriesAddressedTo: async (h:string,email?:string,n=50) => {
+      if (n <= 0) return [];
+      const emailLower = email?.toLowerCase();
+      const atHandle = `@${h}`;
+      const out: JournalEntry[] = [];
+      for (const e of await list<JournalEntry>('posts')) {
+        if (e.to?.some(d=>d===atHandle||d===h||(emailLower&&d.toLowerCase()===emailLower))) {
+          out.push(e);
+          if (out.length >= n) break;
+        }
+      }
+      return out;
+    },
     getRepliesTo: async (id:string,n=50) => (await list<JournalEntry>('posts')).filter(e=>e.inReplyTo===id).reverse().slice(0,n),
-    getChannelEntries: async (id:string,n=50) => (await list<JournalEntry>('posts')).filter(e=>e.channel===id||e.to?.includes(`#${id}`)).slice(0,n),
+    getChannelEntries: async (id:string,n=50) => {
+      if (n <= 0) return [];
+      const tag = `#${id}`;
+      const out: JournalEntry[] = [];
+      for (const e of await list<JournalEntry>('posts')) {
+        if (e.channel === id || e.to?.includes(tag)) {
+          out.push(e);
+          if (out.length >= n) break;
+        }
+      }
+      return out;
+    },
     getEntriesInRange: async (p:string,s:number,e:number) => (await list<JournalEntry>('posts')).filter(v=>v.pseudonym===p&&v.timestamp>=s&&v.timestamp<=e).reverse(),
     getEntriesForDate: async (date:string) => { const start=Date.parse(`${date}T00:00:00Z`); return (await list<JournalEntry>('posts')).filter(e=>e.timestamp>=start&&e.timestamp<start+86400000).reverse(); },
     addSummary: (v:Summary) => write('summaries',v), deleteSummary: (id:string) => remove('summaries',id),
@@ -694,7 +784,7 @@ export function authorStorage(base: Storage, resolveStore: AuthorStoreResolver |
       authors.set(user.handle,state);
       handlesByPseudonym.set(binding.pseudonym,user.handle);
       evict(linked);
-      for (const {kind,value} of verified) index(kind).set(value.id,value);
+      for (const {kind,value} of verified) { index(kind).set(value.id,value); invalidate(kind); }
       onStep('cleaning');
       // Existing records are already the verified originals in memory. Clear derived cross-author summaries.
       const failed:string[]=[];
@@ -732,9 +822,19 @@ export function authorStorage(base: Storage, resolveStore: AuthorStoreResolver |
       lastError: s.lastError, lastErrorAt: s.lastErrorAt, retryAt: s.available ? undefined : s.retryAt, loadedAt: s.loadedAt, loadMs: s.loadMs,
       listedAt: s.listedAt, listMs: s.listMs, renewFailures: s.renewFailures || 0, lastRenewError: s.lastRenewError }));
   }
+  /** O(1) index counts for moderator runtime diagnostics. Never record contents. */
+  function stats() {
+    return {
+      entries: entries.size,
+      conversations: conversations.size,
+      summaries: summaries.size,
+      dailySummaries: daily.size,
+      authors: authors.size,
+    };
+  }
   /** Whether any account is being loaded, so its records are not in the index yet. */
   const loading = () => [...authors.values()].some(s => !!s.checking && !s.available);
-  return { storage, ready, health, loading, link, assetStore,
+  return { storage, ready, health, stats, loading, link, assetStore,
     // The account's state may be replaced by a link while this waits: report the state that is current afterwards.
     refresh: async (handle:string) => { await init(); const state=authors.get(handle); if(state)await check(state,true);
       const current=authors.get(handle); return !!current && current.available && current.expires > now(); },

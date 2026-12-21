@@ -484,7 +484,6 @@ jobs:
           PHALA_APP_ID: ${{ secrets.PHALA_APP_ID }}
           EXPECTED_GIT_SHA: ${{ github.sha }}
           EXPECTED_IMAGE_DIGEST: ${{ needs.build.outputs.digest }}
-          EXPECTED_AGENT_IMAGE_DIGEST: ${{ needs.build.outputs.agent_digest }}
           EXPECTED_DISCORD_IMAGE_DIGEST: ${{ needs.discord-image.outputs.digest }}
         run: |
           set -euo pipefail
@@ -493,7 +492,7 @@ jobs:
 
       - name: Run deployed Shape Matrix DM smoke
         id: matrix_smoke
-        # Reported in the deployment summary, but a failure here does not fail the run.
+        # Only runs if shape-matrix-bridge is hosted in this CVM's compose template.
         if: ${{ !cancelled() && steps.phala_verify.outcome == 'success' }}
         continue-on-error: true
         env:
@@ -510,7 +509,12 @@ jobs:
           MATRIX_SMOKE_SENDER_USER_ID: ${{ secrets.MATRIX_SMOKE_SENDER_USER_ID }}
           MATRIX_SMOKE_SENDER_DEVICE_ID: ${{ secrets.MATRIX_SMOKE_SENDER_DEVICE_ID }}
           MATRIX_SMOKE_SIGNUP_CODE: ${{ secrets.MATRIX_SMOKE_SIGNUP_CODE || secrets.MATRIX_REGISTRATION_TOKEN }}
-        run: node scripts/shape-matrix-live-smoke.mjs
+        run: |
+          if ! grep -q '^  shape-matrix-bridge:' docker-compose.template.yml; then
+            echo "Skipping Shape Matrix DM smoke: shape-matrix-bridge is not in docker-compose.template.yml"
+            exit 0
+          fi
+          node scripts/shape-matrix-live-smoke.mjs
 
       - name: Verify live TinyCloud identity
         id: tinycloud_verify

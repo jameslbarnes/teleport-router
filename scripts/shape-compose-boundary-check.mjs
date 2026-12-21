@@ -179,7 +179,6 @@ function checkFile(file) {
   const routerAgent = services['router-agent'];
   const bridge = services['shape-matrix-bridge'];
   if (!router) fail(file, 'missing router service');
-  if (!bridge) fail(file, 'missing shape-matrix-bridge service');
   assertNoLatestImages(file, services);
 
   const routerEnv = envOf(router);
@@ -190,6 +189,12 @@ function checkFile(file) {
     'SHAPE_ROUTER_SECRET_KEY',
     'ROUTER_AGENT_HANDLES_MATRIX',
   ]);
+
+  if (!bridge && !routerAgent) {
+    log(`${file} boundary ok (no Shape Matrix services hosted in this compose)`);
+    return;
+  }
+  if (!bridge) fail(file, 'router-agent present without shape-matrix-bridge service');
 
   if (routerAgent) {
     const routerAgentEnv = envOf(routerAgent);

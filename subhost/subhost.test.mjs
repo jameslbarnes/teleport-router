@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import http from 'node:http';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -134,7 +134,7 @@ test('the template match lets only the four deploy values vary', () => {
 
 test('the template match handles the real template, which embeds the host program', () => {
   const template = readFileSync(join(ROOT, 'docker-compose.template.yml'), 'utf8');
-  const values = { GIT_SHA: 'abcdef0', IMAGE_DIGEST: `sha256:${'1'.repeat(64)}`, AGENT_IMAGE_DIGEST: `sha256:${'2'.repeat(64)}`, DISCORD_IMAGE_DIGEST: `sha256:${'3'.repeat(64)}` };
+  const values = { GIT_SHA: 'abcdef0', IMAGE_DIGEST: `sha256:${'1'.repeat(64)}`, DISCORD_IMAGE_DIGEST: `sha256:${'3'.repeat(64)}` };
   const filled = lf(template).replace(/\$\{([A-Z_]+)\}/g, (_, name) => values[name]);
   assert.ok(filled.length > 20000, 'the template carries the host program');
   assert.deepEqual(matchTemplate(template, filled), values);
@@ -250,10 +250,21 @@ test('verifyBundle accepts a consistent bundle and refuses each kind of mismatch
   assert.throws(() => verifyBundle(edited, expected), /RTMR3/);
 });
 
-test('the embedded container spec is probe.base.json plus probe.mjs', () => {
-  const spec = probeSpec(ROOT);
-  assert.equal(spec.cmd[3], lf(readFileSync(join(ROOT, 'subhost/probe.mjs'), 'utf8')));
-  assert.match(spec.image, /@sha256:[0-9a-f]{64}$/);
+test('the embedded probe container is disabled by default, and builds from probe.base.json plus probe.mjs when pinned', () => {
+  assert.equal(probeSpec(ROOT), null);
+  assert.ok(!subhostBlock(ROOT).includes('SUBHOST_PROBE_SPEC'));
+  const dir = mkdtempSync(join(tmpdir(), 'subhost-probe-'));
+  try {
+    mkdirSync(join(dir, 'subhost'));
+    writeFileSync(join(dir, 'subhost/probe.base.json'), JSON.stringify({
+      ...JSON.parse(readFileSync(join(ROOT, 'subhost/probe.base.json'), 'utf8')),
+      image: `docker.io/x/y@sha256:${'a'.repeat(64)}`,
+    }));
+    writeFileSync(join(dir, 'subhost/probe.mjs'), readFileSync(join(ROOT, 'subhost/probe.mjs'), 'utf8'));
+    const spec = probeSpec(dir);
+    assert.equal(spec.cmd[3], lf(readFileSync(join(ROOT, 'subhost/probe.mjs'), 'utf8')));
+    assert.match(spec.image, /@sha256:[0-9a-f]{64}$/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 // The host itself, against stand-ins for dstack's and Docker's sockets. Unix
@@ -342,6 +353,45 @@ test('host: Router key filter, key registration, binding quote and grant hand-of
     await listen(join(dir, 'base', 'probe', 'probe.sock'), async (req, res) => json(res, 200, { ok: true, echoed: JSON.parse(await body(req)).path }));
     const used = await (await fetch(`${base}/use`, { method: 'POST', body: JSON.stringify({ delegation: 'x', path: 'hello.txt' }) })).json();
     assert.deepEqual(used, { ok: true, echoed: 'hello.txt' });
+  } finally {
+    await host.close();
+    for (const s of servers) { s.closeAllConnections?.(); s.close(); }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('host: works with probe disabled (no SUBHOST_PROBE_SPEC)', { skip: process.platform === 'win32' }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'subhost-noprobe-'));
+  const servers = [];
+  const listen = (path, handler) => new Promise(resolve => { const s = http.createServer(handler); servers.push(s); s.listen(path, resolve); });
+  const body = req => new Promise(resolve => { let t = ''; req.on('data', c => { t += c; }); req.on('end', () => resolve(t)); });
+  const json = (res, status, v) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(v)); };
+  await listen(join(dir, 'dstack.sock'), async (req, res) => {
+    const payload = JSON.parse((await body(req)) || '{}');
+    if (req.url === '/GetKey') return json(res, 200, { key: createHash('sha256').update(payload.path).digest('hex'), signature_chain: [] });
+    if (req.url === '/Info') return json(res, 200, { app_id: APP, tcb_info: JSON.stringify({ app_compose: '{"runner":"docker-compose"}' }) });
+    json(res, 404, {});
+  });
+  let created = 0;
+  await listen(join(dir, 'docker.sock'), async (req, res) => {
+    await body(req);
+    if (req.url.startsWith('/containers/create')) { created++; return json(res, 201, { Id: 'c1' }); }
+    json(res, 404, {});
+  });
+  const host = await main({
+    SUBHOST_DSTACK_SOCKET: join(dir, 'dstack.sock'), SUBHOST_DOCKER_SOCKET: join(dir, 'docker.sock'),
+    SUBHOST_BASE: join(dir, 'base'), SUBHOST_PORT: '0',
+  });
+  const base = `http://127.0.0.1:${host.port}`;
+  try {
+    assert.equal((await fetch(`${base}/health`)).status, 200);
+    await new Promise(r => setTimeout(r, 100));
+    const status = await (await fetch(`${base}/`)).json();
+    assert.equal(status.app_id, APP);
+    assert.equal(status.container, null);
+    assert.equal(created, 0, 'must not create a probe container when disabled');
+    assert.equal((await fetch(`${base}/bundle?nonce=${'00'.repeat(32)}`)).status, 404);
+    assert.equal((await fetch(`${base}/use`, { method: 'POST', body: '{}' })).status, 404);
   } finally {
     await host.close();
     for (const s of servers) { s.closeAllConnections?.(); s.close(); }

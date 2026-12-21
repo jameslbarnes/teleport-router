@@ -763,4 +763,39 @@ describe('One account that is slow or cannot be read',()=>{
     release(); await removing;
     expect(r.f.data.get('space:alice')!.has(`posts/${r.notes.alice}`)).toBe(false);
   });
+
+  it('keeps cached sorted order, search, channel filtering, and O(1) stats accurate across writes, deletes, and evictions', async () => {
+    const f = await fixture();
+    await f.layer.link(f.users[0], binding('alice'));
+    const a1 = await f.layer.storage.addEntry({ ...post('alice', 'alpha quantum note'), timestamp: 2000, channel: 'lab', to: ['#lab', '@bob'] });
+    const b1 = await f.layer.storage.addEntry({ ...post('bob', 'beta quantum note'), timestamp: 2000, channel: 'lab', to: ['#lab', '@alice'] });
+    const b2 = await f.layer.storage.addEntry({ ...post('bob', 'older gamma note'), timestamp: 1500, channel: 'other', to: ['#other'] });
+
+    // Tie on timestamp: descending ASCII id order.
+    const firstPage = await f.layer.storage.getEntries(10);
+    const expectedTie = a1.id > b1.id ? [a1.id, b1.id] : [b1.id, a1.id];
+    expect(firstPage.map(e => e.id)).toEqual([...expectedTie, b2.id]);
+    expect(f.layer.stats()).toMatchObject({ entries: 3, authors: 1 });
+
+    // Search, channel, since, and addressed queries use the cached index cleanly.
+    expect((await f.layer.storage.searchEntries('quantum', 1)).map(e => e.id)).toEqual([expectedTie[0]]);
+    expect((await f.layer.storage.searchEntries('quantum', 10, 1800)).map(e => e.id)).toEqual(expectedTie);
+    expect((await f.layer.storage.getChannelEntries('lab', 1)).map(e => e.id)).toEqual([expectedTie[0]]);
+    expect((await f.layer.storage.getEntriesSince(1800, 10)).map(e => e.id)).toEqual(expectedTie);
+    expect((await f.layer.storage.getEntriesAddressedTo('bob', undefined, 10)).map(e => e.id)).toEqual([a1.id]);
+
+    // Write newer note -> cache invalidates and places it first.
+    const b3 = await f.layer.storage.addEntry({ ...post('bob', 'newest delta note'), timestamp: 3000, channel: 'lab', to: ['#lab'] });
+    expect((await f.layer.storage.getEntries(2)).map(e => e.id)).toEqual([b3.id, expectedTie[0]]);
+
+    // Delete note -> cache invalidates immediately.
+    await f.layer.storage.deleteEntry(b3.id);
+    expect((await f.layer.storage.getEntries(10)).map(e => e.id)).toEqual([...expectedTie, b2.id]);
+
+    // Revoke alice -> eviction invalidates cache and removes alice's note.
+    f.revoked.add('space:alice');
+    f.advance();
+    expect((await f.layer.storage.getEntries(10)).map(e => e.id)).toEqual([b1.id, b2.id]);
+    expect(f.layer.stats().entries).toBe(2);
+  });
 });

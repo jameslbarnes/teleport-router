@@ -18,9 +18,10 @@ export const END = '  # END subhost';
 const lf = text => text.replace(/\r\n/g, '\n');
 const readText = (root, file) => lf(readFileSync(join(root, file), 'utf8'));
 
-/** The spec the host runs: the base settings plus probe.mjs as the command. */
+/** The probe spec the host runs, or null when disabled/pending in probe.base.json. */
 export function probeSpec(root = ROOT) {
   const base = JSON.parse(readText(root, 'subhost/probe.base.json'));
+  if (String(base.image).startsWith('PENDING') || String(base.image).startsWith('DISABLED')) return null;
   return validateSpec({ ...base, cmd: ['node', '--input-type=module', '-e', readText(root, 'subhost/probe.mjs')] });
 }
 
@@ -60,7 +61,8 @@ const NEXT_IMAGE = 'subhost/next-image.json';
 /** The service as the compose file carries it. `runs` is for nextRunners: the template itself always gets the base pins. */
 export function subhostBlock(root = ROOT, runs = { runner: runnerSpec(root), sandbox: sandboxSpec(root) }) {
   const hostB64 = Buffer.from(readText(root, 'subhost/host.mjs'), 'utf8').toString('base64');
-  const specB64 = Buffer.from(canonicalJson(probeSpec(root)), 'utf8').toString('base64');
+  const probe = probeSpec(root);
+  const probeEnv = probe ? [`      - SUBHOST_PROBE_SPEC=${Buffer.from(canonicalJson(probe), 'utf8').toString('base64')}`] : [];
   const { runner, sandbox } = runs;
   const runEnv = runner && sandbox ? [
     `      - SUBHOST_RUNNER_SPEC=${Buffer.from(canonicalJson(runner), 'utf8').toString('base64')}`,
@@ -69,7 +71,7 @@ export function subhostBlock(root = ROOT, runs = { runner: runnerSpec(root), san
   return [
     BEGIN,
     '  # The only service, with the two TLS ingress containers, that mounts dstack\'s',
-    '  # socket. It gives Router its two keys and runs one attested sub-container.',
+    '  # socket. It gives Router its two keys and runs attested trace-app containers.',
     '  # See subhost/README.md.',
     '  subhost:',
     `    image: ${NODE_IMAGE}`,
@@ -80,7 +82,7 @@ export function subhostBlock(root = ROOT, runs = { runner: runnerSpec(root), san
     `      - "import('data:text/javascript;base64,${hostB64}')"`,
     '    environment:',
     '      - SUBHOST_MAIN=1',
-    `      - SUBHOST_PROBE_SPEC=${specB64}`,
+    ...probeEnv,
     ...runEnv,
     '    volumes:',
     '      - /var/run/dstack.sock:/var/run/dstack.sock',
@@ -122,12 +124,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const next = nextRunners(); // A malformed next image fails here. It never changes the template.
   // Step 3 of a runner move must write exactly the next template that step 2 printed here.
   const hashes = `compose template sha256 ${sha256Hex(lf(updated))}${next ? `; next compose template sha256 ${sha256Hex(next.template)}` : ''}`;
+  const probe = probeSpec();
+  const probeSummary = probe ? `container code hash ${codeHash(probe)}` : 'probe disabled';
   if (process.argv.includes('--check')) {
     if (lf(updated) !== lf(current)) { console.error('docker-compose.template.yml is out of date: run node subhost/embed.mjs'); process.exit(1); }
-    console.log(`subhost block is current; container code hash ${codeHash(probeSpec())}`);
+    console.log(`subhost block is current; ${probeSummary}`);
   } else {
     writeFileSync(file, updated);
-    console.log(`updated docker-compose.template.yml; container code hash ${codeHash(probeSpec())}`);
+    console.log(`updated docker-compose.template.yml; ${probeSummary}`);
   }
   console.log(hashes);
 }

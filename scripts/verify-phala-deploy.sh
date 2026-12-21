@@ -4,7 +4,7 @@ set -euo pipefail
 : "${PHALA_APP_ID:?PHALA_APP_ID is required}"
 : "${EXPECTED_GIT_SHA:?EXPECTED_GIT_SHA is required}"
 : "${EXPECTED_IMAGE_DIGEST:?EXPECTED_IMAGE_DIGEST is required}"
-: "${EXPECTED_AGENT_IMAGE_DIGEST:?EXPECTED_AGENT_IMAGE_DIGEST is required}"
+EXPECTED_AGENT_IMAGE_DIGEST="${EXPECTED_AGENT_IMAGE_DIGEST:-}"
 : "${EXPECTED_DISCORD_IMAGE_DIGEST:?EXPECTED_DISCORD_IMAGE_DIGEST is required}"
 
 TEE_HOST="${TEE_HOST:-${PHALA_APP_ID}-8090.dstack-pha1-prod9.phala.network}"
@@ -80,7 +80,7 @@ while [ "$SECONDS" -lt "$deadline" ]; do
     echo "TEE metadata source: ${metadata_source}"
     if grep -Fq "GIT_SHA=${EXPECTED_GIT_SHA}" "$metadata_file" &&
       grep -Fq "${EXPECTED_IMAGE_DIGEST}" "$metadata_file" &&
-      grep -Fq "${EXPECTED_AGENT_IMAGE_DIGEST}" "$metadata_file" &&
+      { [ -z "${EXPECTED_AGENT_IMAGE_DIGEST}" ] || grep -Fq "${EXPECTED_AGENT_IMAGE_DIGEST}" "$metadata_file"; } &&
       grep -Fq "${EXPECTED_DISCORD_IMAGE_DIGEST}" "$metadata_file"; then
       metadata_ok=1
       echo "TEE metadata contains expected git SHA and image digests"
