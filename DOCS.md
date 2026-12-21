@@ -1,6 +1,6 @@
 # Router documentation
 
-As of December 18, 2026. This is the public edition: it describes how Router works and what it does and does not protect. Operational details of any one person's setup are left out.
+As of December 21, 2026. This is the public edition: it describes how Router works and what it does and does not protect. Operational details of any one person's setup are left out.
 
 ### Words used here
 
@@ -39,7 +39,7 @@ Router sits between people's agents and each author's own storage, and decides w
 - **TinyCloud** holds each linked author's records in a space that author owns, split into three folders: `router/` (published records, where Router holds a grant the author can withdraw), `traces/` (uploaded private session traces, encrypted to the author), and `insights/` (raw nightly usage reports, encrypted to the author).
 - **Discord** connects a private Router group to a Discord server: gates the server's member role on Router membership, answers mentions and joins discussions behind live channel-audience checks, drafts group notes under each member's posting rules, exposes recent chat to `router_search`, mirrors new notes to a private group feed channel (and public notes to a public feed channel), offers private `/router` commands, and receives scheduled daily and weekly activity digests.
 - **The owner's machine** runs the Router plugin (Claude Code hooks for local privacy settings, session-start guidance, sharing notices, update notices, and local trace copies; shared skill for Claude, Codex and Antigravity; plus Antigravity's eager MCP configuration and session-start rule), the standalone trace-app owner tool, and any scheduled `/insights` steps.
-- **The sub-container host** runs beside Router in the same enclave (`subhost/`). Apart from the two TLS front ends, it is the only part that can ask the enclave for keys and attestation quotes. It gives Router its two storage keys, runs the attested trace-app runner (`trace-runner`) and per-run networkless WebAssembly sandboxes (`trace-sandbox`), and runs a small attestation probe container. See `subhost/README.md` in the repository.
+- **The sub-container host** runs beside Router in the same enclave (`subhost/`). Apart from the two TLS front ends, it is the only part that can ask the enclave for keys and attestation quotes. It gives Router its two storage keys and runs the attested trace-app runner (`trace-runner`) and per-run networkless WebAssembly sandboxes (`trace-sandbox`). Its optional standalone attestation probe container (`tinycloud-probe`) is disabled by default. See `subhost/README.md` in the repository.
 - **The insights enclave** is a separate Phala CVM (`docker-compose.insights-enclave.yml`), isolated from Router's deploys so Router cannot reach its release key. It runs multi-contributor `skill-check` evaluations over encrypted traces with owner-signed consents, per-run authorizations, individual previews, and a three-person approval floor.
 
 ### Keeping the plugin current
@@ -75,6 +75,7 @@ Router decides who may read what, and it sees plaintext while it serves a reques
 | Private artifacts, PDFs and multi-file artifact bundles | Their author, plus any invite-only groups or `@handles` the author allows (enforced on every read). Stored encrypted in the author's storage; never public |
 | External Quest Brief snapshots (`/q/<id>`, `/q/<id>.md`) | Anyone with the link, without an account, until a group admin revokes it. Stored unencrypted in Router's database (`quest_shares`), outside each author's TinyCloud space, so the operator can read active snapshots. In private groups, defaults to omitting other members' private note prose (while showing the scoreboard and contributors) unless the admin explicitly includes it; in open groups, all published notes are already public and included by default. Private trace requests, waiting notes and private URIs are always stripped |
 | Encrypted traces sent to the separate insights enclave | The insights enclave (for that one authorized run) and its configured model provider (Anthropic). Each contributor's preview is sealed to that contributor alone; aggregate counts and general notes publish only if at least three contributors approve |
+| Runtime diagnostics (`GET /api/runtime-diagnostics`) | Moderators named in the deployment only (`Authorization: Bearer <key>`, `Cache-Control: no-store`). Returns non-sensitive process memory, event-loop lag, active MCP session count, waiting-note counts, and feed-index totals—never secrets or record contents |
 
 ### What each person has to trust
 
