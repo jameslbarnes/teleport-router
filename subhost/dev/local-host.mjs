@@ -15,13 +15,14 @@ const work = process.argv[2] || '/tmp/subhost-e2e';
 mkdirSync(join(work, 'base'), { recursive: true });
 const repo = join(import.meta.dirname, '..', '..');
 await startFakeDstack({ socketPath: join(work, 'dstack.sock'), template: readFileSync(join(repo, 'docker-compose.template.yml'), 'utf8') });
+const probe = probeSpec(repo);
 const host = await main({
   SUBHOST_DSTACK_SOCKET: join(work, 'dstack.sock'),
   SUBHOST_BASE: join(work, 'base'),
   SUBHOST_CONTAINER_NAME: 'subhost-probe-e2e',
-  SUBHOST_PROBE_SPEC: Buffer.from(canonicalJson(probeSpec(repo))).toString('base64'),
+  ...(probe ? { SUBHOST_PROBE_SPEC: Buffer.from(canonicalJson(probe)).toString('base64') } : {}),
 });
-console.log(`local host on port ${host.port}; Ctrl-C to stop`);
+console.log(`local host on port ${host.port}${probe ? '' : ' (probe disabled)'}; Ctrl-C to stop`);
 const stop = () => host.close().finally(() => process.exit(0));
 process.once('SIGINT', stop);
 process.once('SIGTERM', stop);
