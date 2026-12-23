@@ -59,7 +59,17 @@ export const ownerRecoveryProof = (key: Uint8Array, b: RecordContext, challenge:
  * the encryption key, but must not let them forge Router-authorized records. */
 export function recordCodec(integrityKey: Uint8Array, encryptionRoot: Uint8Array) {
   if (integrityKey.length !== 32 || encryptionRoot.length !== 32) throw new Error('Author keys must be 32 bytes');
-  const authorKey = (b: RecordContext) => derive(encryptionRoot, info('teleport-router/author-key/v1', b));
+  const keyCache = new Map<string, Buffer>();
+  const authorKey = (b: RecordContext) => {
+    const cacheKey = `${b.ownerDid.toLowerCase()}\0${b.space}\0${b.prefix}`;
+    let derived = keyCache.get(cacheKey);
+    if (!derived) {
+      derived = derive(encryptionRoot, info('teleport-router/author-key/v1', b));
+      if (keyCache.size >= 256) keyCache.clear();
+      keyCache.set(cacheKey, derived);
+    }
+    return derived;
+  };
   // v1 deliberately keeps its original case-sensitive owner and canonicalization.
   const legacyMac = (owner: string, kind: RecordKind, value: RecordValue) => mac(integrityKey, `router-record-v1\0${owner}\0${kind}\0${canonical(value)}`);
   const recoveryMac = (b: RecordContext, envelope: unknown) => mac(integrityKey,

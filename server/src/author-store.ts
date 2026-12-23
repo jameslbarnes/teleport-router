@@ -146,6 +146,26 @@ async function parallel<T>(items: T[], fn: (item: T) => Promise<void>, concurren
   if (failure) throw failure.reason;
 }
 
+/** Bounded concurrency gate so background renewals and full reloads do not stampede TinyCloud. */
+function createLimiter(max: number) {
+  const limit = Math.max(1, Math.floor(max));
+  let active = 0;
+  const queue: Array<() => void> = [];
+  return async <T>(fn: () => Promise<T>): Promise<T> => {
+    if (active >= limit) await new Promise<void>(resolve => queue.push(resolve));
+    active++;
+    try { return await fn(); }
+    finally { active--; queue.shift()?.(); }
+  };
+}
+
+/** Deterministic fraction in [0.50, 0.65) per handle so background renewals spread across the lease window. */
+function earlyFraction(handle: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < handle.length; i++) { h ^= handle.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return 0.5 + (((h >>> 0) % 150) / 1000);
+}
+
 export interface AuthorStorageOptions {
   /** How long an account's records are served after its grant was last checked. */
   leaseMs?: number;
@@ -158,15 +178,21 @@ export interface AuthorStorageOptions {
   readTimeoutMs?: number;
   /** Tries for one storage read or listing during a check or a load, and the pause before the second. */
   readAttempts?: number; readRetryMs?: number;
-  /** Wait after a first failed check or load. It doubles with each further failure, up to `maxRetryMs`. */
-  retryMs?: number; maxRetryMs?: number;
+  /** Wait after a first failed check or load. It doubles with each further failure, up to `maxRetryMs` (or `revokedMaxRetryMs` when revoked). */
+  retryMs?: number; maxRetryMs?: number; revokedMaxRetryMs?: number;
+  /** Max concurrent background early renewals and full author reloads across all authors. */
+  maxConcurrentRenewals?: number; maxConcurrentLoads?: number;
   log?: (message: string) => void;
 }
 
 export function authorStorage(base: Storage, resolveStore: AuthorStoreResolver | null,
   codec: ReturnType<typeof recordCodec> | null, { leaseMs = 60000, now = Date.now, readerWaitMs = 2000, leaseWaitMs = 15000,
     readTimeoutMs = 30000, readAttempts = 3, readRetryMs = 250, retryMs = 10000, maxRetryMs = 300000,
+    revokedMaxRetryMs = Math.max(maxRetryMs, 3_600_000), maxConcurrentRenewals = 3, maxConcurrentLoads = 3,
     log = (message: string) => console.error(message) }: AuthorStorageOptions = {}) {
+  const limitRenewal = createLimiter(maxConcurrentRenewals);
+  const limitLoad = createLimiter(maxConcurrentLoads);
+  const earlyReadTimeoutMs = leaseMs >= 20_000 ? Math.min(readTimeoutMs, Math.max(5_000, Math.floor(leaseMs / 4))) : readTimeoutMs;
   const extra = base as Storage & Record<string, any>;
   const entries = new Map<string, JournalEntry>();
   // Keep IDs that still need a confirmed storage read across migration retries.
@@ -215,9 +241,9 @@ export function authorStorage(base: Storage, resolveStore: AuthorStoreResolver |
   /** One storage read or listing for a check or a load: it never waits longer than `readTimeoutMs`, and a failure is
    * tried again before the account is given up on. Loading an account takes one read per record, so a load that
    * failed whenever any single read did would stop succeeding once the account grew large enough. */
-  async function attempt<T>(what: string, read: () => Promise<T>): Promise<T> {
+  async function attempt<T>(what: string, read: () => Promise<T>, timeoutMs = readTimeoutMs): Promise<T> {
     for (let tries = 1; ; tries++) {
-      try { return await within(read(), readTimeoutMs, what); }
+      try { return await within(read(), timeoutMs, what); }
       // Storage saying the grant is revoked is an answer, not a failed read: it is not asked again.
       catch (err) { if (tries >= readAttempts || err instanceof GroupStoreRevokedError) throw during(what, err); await pause(readRetryMs * tries); }
     }
@@ -228,7 +254,8 @@ export function authorStorage(base: Storage, resolveStore: AuthorStoreResolver |
     state.available = false;
     state.expires = 0;
     state.failures = (state.failures || 0) + 1;
-    const wait = Math.min(maxRetryMs, Math.min(retryMs, leaseMs) * 2 ** Math.min(state.failures - 1, 10));
+    const cap = err instanceof GroupStoreRevokedError ? revokedMaxRetryMs : maxRetryMs;
+    const wait = Math.min(cap, Math.min(retryMs, leaseMs) * 2 ** Math.min(state.failures - 1, 10));
     state.retryAt = now() + wait;
     state.lastError = reason(err);
     state.lastErrorAt = now();
@@ -295,8 +322,9 @@ export function authorStorage(base: Storage, resolveStore: AuthorStoreResolver |
   async function check(state: AuthorState, reload = false, early = false) {
     if (!resolveStore || !codec) return; // Locked authors stay out of every published index.
     if (state.activationPending) return; // uncertain metadata commit: only a verified re-link can resume
+    const earlyAfter = leaseMs * earlyFraction(state.user.handle);
     const leased = () => state.available && (early
-      ? state.expires - now() > leaseMs / 2 && now() - (state.listedAt ?? 0) < leaseMs / 2 : state.expires > now());
+      ? state.expires - now() > leaseMs - earlyAfter && now() - (state.listedAt ?? 0) < earlyAfter : state.expires > now());
     const waiting = () => !state.available && (state.retryAt || 0) > now();
     if (!reload && (leased() || waiting())) return;
     if (early && (state.renewRetryAt || 0) > now()) return;
@@ -323,13 +351,24 @@ export function authorStorage(base: Storage, resolveStore: AuthorStoreResolver |
       if (!reload && (leased() || waiting())) return;
       const began = Date.now();
       try {
-        if (reload || !state.available) await loadAuthor(state);
+        if (reload || !state.available) await limitLoad(() => loadAuthor(state));
         else {
-          const store = await attempt('opening the grant', () => resolveStore(state.user.tinycloud));
-          // Listing verifies the current grant and lets owner-side deletions take effect.
-          const keys = new Set(await attempt('a listing', () => store.list('posts/')));
-          const others = new Map<Kind, Set<string>>();
-          for (const kind of ['conversations', 'summaries'] as Kind[]) others.set(kind, new Set(await attempt('a listing', () => store.list(`${kind}/`))));
+          const timeoutMs = early ? earlyReadTimeoutMs : readTimeoutMs;
+          const runListing = async () => {
+            const store = await attempt('opening the grant', () => resolveStore(state.user.tinycloud), timeoutMs);
+            // Listing posts/ first fails fast on a revoked grant; conversations/ and summaries/ then list in parallel.
+            const keys = new Set(await attempt('a listing', () => store.list('posts/'), timeoutMs));
+            const [convKeys, sumKeys] = await Promise.all([
+              attempt('a listing', () => store.list('conversations/'), timeoutMs),
+              attempt('a listing', () => store.list('summaries/'), timeoutMs),
+            ]);
+            const others = new Map<Kind, Set<string>>([
+              ['conversations', new Set(convKeys)],
+              ['summaries', new Set(sumKeys)],
+            ]);
+            return { keys, others };
+          };
+          const { keys, others } = early ? await limitRenewal(runListing) : await runListing();
           // A read gave up waiting for this check and stopped serving the account: only a full reload brings it back.
           if (!state.available) return;
           for (const [id, e] of entries) if (belongs(e, state.user) && !keys.has(`posts/${id}`)) { entries.delete(id); invalidate('posts'); }
