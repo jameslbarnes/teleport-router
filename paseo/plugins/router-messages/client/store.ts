@@ -1,8 +1,9 @@
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type {
-  Alert, ConversationKey, Live, Message,
-  deleteMessage, findPeople, markConversationRead, messageShown, publishMessage, sendMessage, syncMessages, undoMessage,
+  ActivityScope, ActivityWindow, Alert, ConversationKey, Live, Message,
+  deleteMessage, findPeople, listQuestShares, markBadgesSeen, markConversationRead, messageShown, publishMessage, revokeQuestShare, sendMessage, sendQuestNote, shareQuest, syncMessages, undoMessage,
 } from "../shared/contracts.js";
+import type { QuestHandoff } from "./quest-handoff.js";
 
 /** The plugin's RPCs, through the host the panel belongs to. Tests pass a fake. */
 export interface Source {
@@ -14,6 +15,11 @@ export interface Source {
   remove(input: RpcInput<typeof deleteMessage>): Promise<RpcOutput<typeof deleteMessage>>;
   read(input: RpcInput<typeof markConversationRead>): Promise<RpcOutput<typeof markConversationRead>>;
   people(input: RpcInput<typeof findPeople>): Promise<RpcOutput<typeof findPeople>>;
+  questNote?(input: RpcInput<typeof sendQuestNote>): Promise<RpcOutput<typeof sendQuestNote>>;
+  listQuestShares?(input: RpcInput<typeof listQuestShares>): Promise<RpcOutput<typeof listQuestShares>>;
+  shareQuest?(input: RpcInput<typeof shareQuest>): Promise<RpcOutput<typeof shareQuest>>;
+  revokeQuestShare?(input: RpcInput<typeof revokeQuestShare>): Promise<RpcOutput<typeof revokeQuestShare>>;
+  badgesSeen?(input: RpcInput<typeof markBadgesSeen>): Promise<RpcOutput<typeof markBadgesSeen>>;
 }
 
 export type Full = Extract<RpcOutput<typeof syncMessages>, { conversations: unknown }>;
@@ -21,6 +27,9 @@ export type Route =
   | { view: "list" }
   | { view: "conversation"; key: ConversationKey }
   | { view: "thread"; id: string; back: Route }
+  | { view: "quest"; groupId: string; name: string; back?: Route }
+  | { view: "new-quest"; groupId?: string }
+  | { view: "activity"; scope: ActivityScope; groupId?: string; window: ActivityWindow; back: Route }
   | { view: "new" };
 /** The note being answered, and who the answer reaches: the same audience as that note. */
 export type ReplyRef = { id: string; author: string; snippet: string; audience?: string };
@@ -29,6 +38,20 @@ export interface Outgoing {
   clientId: string; conversation: ConversationKey; text: string; replyTo?: ReplyRef; createdAt: number;
   status: "saving" | "saved" | "failed"; error?: string; message?: Message;
   notice?: { noticeId: string; noticeSha256: string } | null; reported?: boolean;
+}
+/** Honest inline sharing notice for a quest note posted directly from the quest UI. */
+export interface QuestNotice {
+  entryId: string;
+  groupId: string;
+  text: string;
+  audience: string;
+  preview?: string;
+  notice: { noticeId: string; noticeSha256: string } | null;
+  state: "sending" | "waiting" | "sent" | "unseen" | "held";
+  undoUntil?: number;
+  publishAt?: number;
+  reported: boolean;
+  error?: string;
 }
 export interface State {
   route: Route;
@@ -52,6 +75,10 @@ export interface State {
   alert: Alert | null;
   /** The note being given to one of the person's agents: the sheet for it is open. */
   handoff: Message | null;
+  /** A quest action being handed to one of the person's agents. */
+  questHandoff: QuestHandoff | null;
+  /** Latest quest note's inline sharing notice, rendered before `shown` is recorded. */
+  questNotice: QuestNotice | null;
 }
 
 const POLL_MS = 2500;
@@ -59,7 +86,15 @@ const POLL_MS = 2500;
 const ALERT_MS = 8000;
 /** With no Router tab open, only the header badge asks, this often. */
 const BADGE_MS = 30_000;
-const routeKey = (route: Route) => JSON.stringify(route.view === "thread" ? { view: "thread", id: route.id } : route);
+const routeKey = (route: Route) => JSON.stringify(
+  route.view === "thread"
+    ? { view: "thread", id: route.id }
+    : route.view === "quest"
+      ? { view: "quest", groupId: route.groupId, name: route.name }
+      : route.view === "activity"
+        ? { view: "activity", scope: route.scope, groupId: route.groupId ?? null, window: route.window }
+        : route,
+);
 /** The conversation on screen: the open one, or the one a note or thread was opened from. */
 export const conversationUnder = (route: Route): ConversationKey | undefined =>
   route.view === "conversation" ? route.key : route.view === "thread" && route.back.view === "conversation" ? route.back.key : undefined;
@@ -83,7 +118,7 @@ const clientId = () => `rm-${Date.now().toString(36)}-${(++ids).toString(36)}-${
 export class Store {
   private state: State = {
     route: { view: "list" }, data: null, dataRoute: "", live: { state: "connecting", updatedAt: null }, error: null, errorCode: null,
-    outgoing: [], drafts: {}, replyTo: {}, limit: 80, divider: null, flash: null, alert: null, handoff: null,
+    outgoing: [], drafts: {}, replyTo: {}, limit: 80, divider: null, flash: null, alert: null, handoff: null, questHandoff: null, questNotice: null,
   };
   /** Messages already popped up, or already there when the column first read them, so each pops up once at most. */
   private alerted = new Set<string>();
@@ -150,7 +185,32 @@ export class Store {
   }
   back() {
     const route = this.state.route;
-    this.go(route.view === "thread" ? route.back : { view: "list" });
+    this.go(route.view === "thread" || route.view === "activity" ? route.back : route.view === "quest" && route.back ? route.back : { view: "list" });
+  }
+  openActivity(scope: ActivityScope = "all", groupId?: string, window: ActivityWindow = "7d") {
+    const current = this.state.route;
+    const back = current.view === "activity" ? current.back : current;
+    this.go({ view: "activity", scope, ...(groupId ? { groupId } : {}), window, back });
+  }
+  setActivityFilter(patch: { scope?: ActivityScope; groupId?: string | undefined; window?: ActivityWindow }) {
+    const current = this.state.route;
+    if (current.view !== "activity") return;
+    const scope = patch.scope ?? current.scope;
+    const groupId = "groupId" in patch ? patch.groupId : (scope === current.scope ? current.groupId : undefined);
+    const window = patch.window ?? current.window;
+    this.go({ view: "activity", scope, ...(groupId ? { groupId } : {}), window, back: current.back });
+  }
+  markBadgesSeen(badgeIds: string[]) {
+    if (!this.source?.badgesSeen || !badgeIds.length) return;
+    void this.source.badgesSeen({ badgeIds }).then(res => { if (res.ok) this.schedule(150); }, () => {});
+  }
+  /** Compact activity summary line for workspace header tooltips. */
+  activityTooltip(): string | undefined {
+    const s = this.state.data?.activitySummary;
+    if (!s) return undefined;
+    const rank = s.overall.participants > 1 ? `#${s.overall.rank}/${s.overall.participants}` : `${s.overall.score} pts`;
+    const streak = s.streakDays > 0 ? ` · ${s.streakDays}d streak` : "";
+    return `${rank} this week${streak} · ${s.badgesEarned}/${s.badgesTotal} badges`;
   }
   more() { this.set({ limit: Math.min(500, this.state.limit + 120) }); this.schedule(0); }
 
@@ -176,9 +236,22 @@ export class Store {
     const thread = !background && route.view === "thread" ? route.id : undefined;
     // The home screen asks for what needs the person and what's new in their groups.
     const home = !background && route.view === "list";
+    const quest = !background && route.view === "quest" ? { groupId: route.groupId, name: route.name } : undefined;
+    const activity = !background && route.view === "activity"
+      ? { scope: route.scope, ...(route.groupId ? { groupId: route.groupId } : {}), window: route.window }
+      : undefined;
     const known = this.state.data && this.state.dataRoute === `${key}|${this.state.limit}` ? this.state.data.version : undefined;
     try {
-      const answer = await this.source.sync({ ...(known !== undefined ? { known } : {}), ...(open ? { open } : {}), ...(thread ? { thread } : {}), limit: this.state.limit, pace: background ? "background" : "open", ...(home ? { home: true } : {}) });
+      const answer = await this.source.sync({
+        ...(known !== undefined ? { known } : {}),
+        ...(open ? { open } : {}),
+        ...(thread ? { thread } : {}),
+        ...(quest ? { quest } : {}),
+        ...(activity ? { activity } : {}),
+        limit: this.state.limit,
+        pace: background ? "background" : "open",
+        ...(home ? { home: true } : {}),
+      });
       if ((background ? "background" : routeKey(this.state.route)) !== key) return;
       if (!answer.ok) { this.set({ error: answer.message, errorCode: answer.code, live: { state: "stale", updatedAt: this.state.live.updatedAt, message: answer.message } }); return; }
       if ("unchanged" in answer && answer.unchanged) {
@@ -221,7 +294,7 @@ export class Store {
     const seeded = this.alertsSeeded;
     this.alertsSeeded = true;
     // The home screen already lists new posts, and the sheet for giving a note to an agent needs the room.
-    if (!seeded || background || this.state.route.view === "list" || this.state.handoff) return null;
+    if (!seeded || background || this.state.route.view === "list" || this.state.handoff || this.state.questHandoff) return null;
     const onScreen = conversationUnder(this.state.route);
     return fresh.find(alert => alert.conversation !== onScreen) ?? null;
   }
@@ -236,8 +309,10 @@ export class Store {
   }
   dismissAlert() { if (this.state.alert) this.set({ alert: null }); }
   /** Opens the sheet that gives this note to one of the person's agents. */
-  handOff(message: Message) { this.set({ handoff: message, flash: null, alert: null }); }
-  closeHandoff() { if (this.state.handoff) this.set({ handoff: null }); }
+  handOff(message: Message) { this.set({ handoff: message, questHandoff: null, flash: null, alert: null }); }
+  /** Opens the sheet that gives a quest action to one of the person's agents. */
+  handOffQuest(handoff: QuestHandoff) { this.set({ questHandoff: handoff, handoff: null, flash: null, alert: null }); }
+  closeHandoff() { if (this.state.handoff || this.state.questHandoff) this.set({ handoff: null, questHandoff: null }); }
 
   /** The open conversation is on screen and scrolled to its newest message. */
   markRead(key: ConversationKey, newest: { ts: number; id: string }) {
@@ -339,6 +414,155 @@ export class Store {
   async findPeople(query: string) {
     if (!this.source) return { ok: false as const, code: "unavailable" as const, message: "Not connected yet." };
     return this.source.people({ query }).catch(() => ({ ok: false as const, code: "unreachable" as const, message: "Couldn't search right now." }));
+  }
+
+  /**
+   * Posts a validated quest note directly to the Router (requires server REST benchmark support).
+   * Does not record `shown` until the inline sharing notice has rendered on screen.
+   */
+  async postQuestNote(groupId: string, text: string, benchmark: Record<string, unknown>) {
+    if (!this.source?.questNote) return { ok: false as const, message: "Direct quest posting isn't available here." };
+    const clean = text.trim();
+    const result = await this.source.questNote({ groupId, text: clean, benchmark, clientId: clientId() })
+      .catch(() => ({ ok: false as const, code: "unreachable" as const, message: "Couldn't reach this machine." }));
+    if (!result.ok) {
+      this.flash(result.message, "error");
+      return { ok: false as const, message: result.message };
+    }
+    const questNotice: QuestNotice = {
+      entryId: result.message.id,
+      groupId,
+      text: clean,
+      audience: result.message.audience || `#${groupId}`,
+      preview: result.preview,
+      notice: result.notice,
+      state: result.message.state,
+      undoUntil: result.message.undoUntil,
+      publishAt: result.message.publishAt,
+      reported: !result.notice,
+    };
+    this.set({ questNotice });
+    this.schedule(150);
+    return { ok: true as const, entryId: result.message.id, preview: result.preview, state: result.message.state, undoUntil: result.message.undoUntil };
+  }
+
+  /** Called by the rendered QuestNoticeBanner after the sharing notice is on screen. */
+  async reportQuestNotice(entryId: string) {
+    const qn = this.state.questNotice;
+    if (!this.source || !qn || qn.entryId !== entryId || qn.reported || !qn.notice) return;
+    this.set({ questNotice: { ...qn, reported: true, error: undefined } });
+    const shown = await this.source.shown({ entryId, ...qn.notice }).catch(() => null);
+    const current = this.state.questNotice;
+    if (!current || current.entryId !== entryId) return;
+    if (!shown?.ok) {
+      this.set({
+        questNotice: {
+          ...current,
+          reported: false,
+          error: shown?.message ?? "Saved privately — couldn't record the sharing notice.",
+        },
+      });
+      return;
+    }
+    this.set({
+      questNotice: {
+        ...current,
+        reported: true,
+        error: undefined,
+        state: shown.state,
+        ...(shown.undoUntil ? { undoUntil: shown.undoUntil } : {}),
+        ...(shown.publishAt ? { publishAt: shown.publishAt } : {}),
+      },
+    });
+    this.schedule(150);
+    if (shown.state === "sending" && shown.undoUntil) {
+      const waitMs = Math.max(400, shown.undoUntil - Date.now() + 800);
+      setTimeout(() => {
+        if (this.disposed) return;
+        const latest = this.state.questNotice;
+        if (latest && latest.entryId === entryId && latest.state === "sending") {
+          this.set({ questNotice: { ...latest, state: "sent", undoUntil: undefined } });
+        }
+        this.schedule(0);
+      }, waitMs);
+    }
+  }
+
+  retryQuestNotice() {
+    const qn = this.state.questNotice;
+    if (!qn || !qn.notice) return;
+    this.set({ questNotice: { ...qn, reported: false, error: undefined } });
+    void this.reportQuestNotice(qn.entryId);
+  }
+
+  async undoQuestNotice() {
+    const qn = this.state.questNotice;
+    if (!this.source || !qn) return null;
+    const result = await this.source.undo({ entryId: qn.entryId }).catch(() => null);
+    if (!result?.ok) {
+      const msg = result?.message ?? "Couldn't undo. Check the note before trying again.";
+      if (this.state.questNotice?.entryId === qn.entryId) this.set({ questNotice: { ...this.state.questNotice, error: msg } });
+      this.flash(msg, "error");
+      return null;
+    }
+    this.set({ questNotice: null });
+    this.flash("Not sent. The note was deleted before publishing.", "info");
+    this.schedule(0);
+    return qn.text;
+  }
+
+  async publishQuestNotice() {
+    const qn = this.state.questNotice;
+    if (!this.source || !qn) return;
+    const result = await this.source.publish({
+      entryId: qn.entryId,
+      ...(qn.notice ? { noticeId: qn.notice.noticeId, noticeSha256: qn.notice.noticeSha256 } : {}),
+    }).catch(() => null);
+    if (!result?.ok) {
+      const msg = result?.message ?? "Couldn't publish it. Try again.";
+      if (this.state.questNotice?.entryId === qn.entryId) this.set({ questNotice: { ...this.state.questNotice, error: msg } });
+      this.flash(msg, "error");
+      return;
+    }
+    if (this.state.questNotice?.entryId === qn.entryId) {
+      this.set({ questNotice: { ...this.state.questNotice, state: "sent", error: undefined, undoUntil: undefined } });
+    }
+    this.flash("Published.", "info");
+    this.schedule(0);
+  }
+
+  async deleteQuestNotice() {
+    const qn = this.state.questNotice;
+    if (!this.source || !qn) return;
+    const result = await this.source.remove({ entryId: qn.entryId }).catch(() => null);
+    if (!result?.ok) {
+      const msg = result?.message ?? "Couldn't delete it. Try again.";
+      if (this.state.questNotice?.entryId === qn.entryId) this.set({ questNotice: { ...this.state.questNotice, error: msg } });
+      this.flash(msg, "error");
+      return;
+    }
+    this.set({ questNotice: null });
+    this.flash("Deleted.", "info");
+    this.schedule(0);
+  }
+
+  dismissQuestNotice() {
+    if (this.state.questNotice) this.set({ questNotice: null });
+  }
+
+  async listQuestShares(groupId: string, questName: string) {
+    if (!this.source?.listQuestShares) return { ok: false as const, code: "unavailable" as const, message: "Quest sharing isn't available in this client yet." };
+    return this.source.listQuestShares({ groupId, questName }).catch(() => ({ ok: false as const, code: "unreachable" as const, message: "Couldn't load quest shares." }));
+  }
+
+  async shareQuest(input: RpcInput<typeof shareQuest>) {
+    if (!this.source?.shareQuest) return { ok: false as const, code: "unavailable" as const, message: "Quest sharing isn't available in this client yet." };
+    return this.source.shareQuest(input).catch(() => ({ ok: false as const, code: "unreachable" as const, message: "Couldn't share this quest right now." }));
+  }
+
+  async revokeQuestShare(groupId: string, questName: string, shareId: string) {
+    if (!this.source?.revokeQuestShare) return { ok: false as const, code: "unavailable" as const, message: "Quest sharing isn't available in this client yet." };
+    return this.source.revokeQuestShare({ groupId, questName, shareId }).catch(() => ({ ok: false as const, code: "unreachable" as const, message: "Couldn't revoke that share right now." }));
   }
 
   flash(text: string, tone: "info" | "error") {

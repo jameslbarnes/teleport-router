@@ -179,6 +179,420 @@ export type Home = z.infer<typeof homeSchema>;
 export const alertSchema = z.object({ id: z.string(), conversation: conversationKeySchema, title: z.string(), author: z.string(), snippet: z.string(), ts: z.number() });
 export type Alert = z.infer<typeof alertSchema>;
 
+// ── Quests ───────────────────────────────────────────────────────────────────
+
+export const questStageSchema = z.enum(["searching", "climbing", "done", "stopped"]);
+export type QuestStage = z.infer<typeof questStageSchema>;
+export const questMarkKindSchema = z.enum(["finding", "failed-attempt", "direction", "question", "prior-art"]);
+export type QuestMarkKind = z.infer<typeof questMarkKindSchema>;
+
+export const questMetricSpecSchema = z.object({
+  name: z.string(),
+  label: z.string(),
+  better: z.enum(["lower", "higher"]),
+  role: z.enum(["objective", "guard"]),
+  baseline: z.number(),
+  bar: z.number().optional(),
+  aim: z.number().optional(),
+  minGain: z.number().optional(),
+  tolerance: z.number().optional(),
+  pointsPerUnit: z.number().optional(),
+  standsInForJudgment: z.boolean().optional(),
+  agreement: z.string().optional(),
+});
+export type QuestMetricSpec = z.infer<typeof questMetricSpecSchema>;
+
+export const questFrontierPointSchema = z.object({
+  noteId: z.string(),
+  handle: z.string(),
+  score: z.number(),
+  scores: z.record(z.string(), z.number()),
+  replicated: z.boolean(),
+  method: z.string(),
+});
+export type QuestFrontierPoint = z.infer<typeof questFrontierPointSchema>;
+
+export const questReproductionSchema = z.object({
+  id: z.string(),
+  handle: z.string(),
+  at: z.number(),
+  score: z.number(),
+  scores: z.record(z.string(), z.number()).optional(),
+  confirms: z.boolean(),
+});
+export type QuestReproduction = z.infer<typeof questReproductionSchema>;
+
+export const questSourceSchema = z.object({
+  url: z.string(),
+  kind: z.string(),
+  title: z.string().optional(),
+  quote: z.string().optional(),
+  sha256: z.string().optional(),
+  status: z.string().optional(),
+});
+export type QuestSource = z.infer<typeof questSourceSchema>;
+
+export const questPeerCheckSummarySchema = z.object({
+  confirmed: z.number(),
+  disputed: z.number(),
+  needsRevision: z.number(),
+  sourceGone: z.number(),
+  total: z.number(),
+});
+export type QuestPeerCheckSummary = z.infer<typeof questPeerCheckSummarySchema>;
+
+export const questCandidateSchema = z.object({
+  id: z.string(),
+  handle: z.string(),
+  at: z.number(),
+  fields: z.object({
+    scenario: z.string(),
+    title: z.string(),
+    metric: z.string(),
+    better: z.enum(["lower", "higher"]),
+    baseline: z.number(),
+    howToScore: z.string(),
+    why: z.string().optional(),
+    cost: z.string().optional(),
+    noise: z.number().optional(),
+    tolerance: z.number().optional(),
+    couldMislead: z.string().optional(),
+    testSetSha256: z.string().optional(),
+    standsInForJudgment: z.boolean().optional(),
+    agreement: z.string().optional(),
+    metrics: z.array(questMetricSpecSchema).optional(),
+  }),
+  text: z.string(),
+  reproductions: z.array(questReproductionSchema),
+  status: z.enum(["waiting", "reproduced", "not-reproduced", "adopted"]),
+  sources: z.array(questSourceSchema).optional(),
+  peerChecks: questPeerCheckSummarySchema.optional(),
+});
+export type QuestCandidate = z.infer<typeof questCandidateSchema>;
+
+export const questVersionSchema = z.object({
+  scenario: z.string(),
+  candidate: z.string(),
+  noteId: z.string(),
+  adoptedBy: z.string(),
+  at: z.number(),
+  current: z.boolean(),
+  selfChecked: z.boolean().optional(),
+});
+export type QuestVersion = z.infer<typeof questVersionSchema>;
+
+export const questBenchmarkSchema = z.object({
+  scenario: z.string(),
+  title: z.string(),
+  metric: z.string(),
+  better: z.enum(["lower", "higher"]),
+  baseline: z.number().optional(),
+  minGain: z.number().optional(),
+  testSetSha256: z.string().optional(),
+  howToScore: z.string().optional(),
+  selfChecked: z.boolean().optional(),
+  metrics: z.array(questMetricSpecSchema).optional(),
+  best: z.object({ score: z.number(), handle: z.string(), replicated: z.boolean(), noteId: z.string() }).optional(),
+  selfBest: z.object({ score: z.number(), handle: z.string(), noteId: z.string() }).optional(),
+  frontier: z.array(questFrontierPointSchema).optional(),
+  selfFrontier: z.array(questFrontierPointSchema).optional(),
+  waiting: z.number(),
+  disputed: z.number(),
+});
+export type QuestBenchmark = z.infer<typeof questBenchmarkSchema>;
+
+export const questGuardSchema = z.object({
+  scenario: z.string(),
+  defined: z.boolean(),
+  title: z.string().optional(),
+  metric: z.string().optional(),
+  better: z.enum(["lower", "higher"]).optional(),
+  best: z.number().optional(),
+  selfBest: z.number().optional(),
+});
+export type QuestGuard = z.infer<typeof questGuardSchema>;
+
+export const questAttemptSchema = z.object({
+  id: z.string(),
+  handle: z.string(),
+  at: z.number(),
+  kind: z.enum(["result", "failed-attempt"]),
+  text: z.string(),
+  scenario: z.string().optional(),
+  score: z.number().optional(),
+  scores: z.record(z.string(), z.number()).optional(),
+  status: z.enum(["checked", "waiting", "disputed"]).optional(),
+  movedBest: z.boolean().optional(),
+  guardsPassed: z.boolean().optional(),
+  failedGuards: z.array(z.string()).optional(),
+  onFrontier: z.boolean().optional(),
+  movedFrontier: z.boolean().optional(),
+  sources: z.array(questSourceSchema).optional(),
+  peerChecks: questPeerCheckSummarySchema.optional(),
+});
+export type QuestAttempt = z.infer<typeof questAttemptSchema>;
+
+export const questMarkSchema = z.object({
+  id: z.string(),
+  handle: z.string(),
+  at: z.number(),
+  mark: questMarkKindSchema,
+  text: z.string(),
+  sources: z.array(questSourceSchema).optional(),
+  peerChecks: questPeerCheckSummarySchema.optional(),
+});
+export type QuestMark = z.infer<typeof questMarkSchema>;
+
+export const questPersonSchema = z.object({
+  handle: z.string(),
+  notes: z.number(),
+  lastAt: z.number(),
+  points: z.number(),
+});
+export type QuestPerson = z.infer<typeof questPersonSchema>;
+
+export const questEventSchema = z.object({
+  at: z.number(),
+  handle: z.string(),
+  points: z.number(),
+  region: z.string(),
+  scenario: z.string(),
+  noteId: z.string(),
+  what: z.string(),
+});
+export type QuestEvent = z.infer<typeof questEventSchema>;
+
+export const questDataRequestSchema = z.object({
+  requestId: z.string(),
+  entryId: z.string(),
+  direction: z.enum(["incoming", "sent"]),
+  state: z.string(),
+  requester: z.string(),
+  owner: z.string(),
+  purpose: z.string(),
+  objective: z.string().optional(),
+  role: z.string().optional(),
+  groupId: z.string().optional(),
+  createdAt: z.number(),
+});
+export type QuestDataRequest = z.infer<typeof questDataRequestSchema>;
+
+export const questAgentSchema = z.object({
+  agentId: z.string(),
+  title: z.string(),
+  running: z.boolean(),
+  updatedAt: z.number().optional(),
+});
+export type QuestAgent = z.infer<typeof questAgentSchema>;
+
+export const questViewSchema = z.object({
+  name: z.string(),
+  goal: z.string(),
+  noteId: z.string(),
+  startedBy: z.string(),
+  startedAt: z.number(),
+  updatedAt: z.number(),
+  status: z.enum(["open", "done", "stopped"]),
+  stage: questStageSchema,
+  aim: z.number().optional(),
+  aimReached: z.boolean().optional(),
+  aimChecksPending: z.boolean().optional(),
+  selfAimReached: z.boolean().optional(),
+  budget: z.string().optional(),
+  priorArt: z.string().optional(),
+  sources: z.array(questSourceSchema).optional(),
+  benchmark: questBenchmarkSchema.optional(),
+  versions: z.array(questVersionSchema),
+  candidates: z.array(questCandidateSchema),
+  guards: z.array(questGuardSchema),
+  attempts: z.array(questAttemptSchema),
+  marks: z.array(questMarkSchema),
+  people: z.array(questPersonSchema),
+  events: z.array(questEventSchema),
+  dataRequests: z.array(questDataRequestSchema).optional(),
+  /** Local Paseo agents currently running on this quest (matched on the host). */
+  workingNow: z.array(questAgentSchema).optional(),
+  /** Local Paseo agents that recently worked on this quest (not currently running). */
+  recentAgents: z.array(questAgentSchema).optional(),
+});
+export type QuestView = z.infer<typeof questViewSchema>;
+
+export const questGroupSchema = z.object({
+  groupId: z.string(),
+  name: z.string(),
+  viewerIsAdmin: z.boolean().optional(),
+  memberCount: z.number().optional(),
+  quests: z.array(questViewSchema),
+});
+export type QuestGroup = z.infer<typeof questGroupSchema>;
+
+export const questsPayloadSchema = z.object({
+  groups: z.array(questGroupSchema),
+  capabilities: z.object({
+    questWrites: z.boolean(),
+    soloQuests: z.boolean(),
+    questTraceRequests: z.boolean(),
+    paretoQuests: z.boolean().optional(),
+    questShares: z.boolean().optional(),
+  }),
+});
+export type QuestsPayload = z.infer<typeof questsPayloadSchema>;
+
+export const questShareSummarySchema = z.object({
+  id: z.string(),
+  groupId: z.string(),
+  questName: z.string(),
+  createdBy: z.string(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+  capturedAt: z.number(),
+  intro: z.string().optional(),
+  noteScope: z.enum(["own-notes", "all-group-notes"]),
+  omittedOtherMemberNotes: z.number().int().nonnegative(),
+  shareUrl: z.string(),
+  markdownUrl: z.string(),
+});
+export type QuestShareSummary = z.infer<typeof questShareSummarySchema>;
+
+export const questShareInviteSchema = z.object({
+  token: z.string(),
+  expiresAt: z.number(),
+  maxUses: z.number().int().positive(),
+  combinedUrl: z.string(),
+  desktopUrl: z.string(),
+  inviteUrl: z.string(),
+  agentUrl: z.string(),
+  agentMessage: z.string(),
+  message: z.string(),
+});
+export type QuestShareInvite = z.infer<typeof questShareInviteSchema>;
+
+// ── Activity, leaderboards, and milestone badges ─────────────────────────────
+
+export const activityScopeSchema = z.enum(["all", "groups", "public", "quests"]);
+export type ActivityScope = z.infer<typeof activityScopeSchema>;
+export const activityWindowSchema = z.enum(["7d", "30d"]);
+export type ActivityWindow = z.infer<typeof activityWindowSchema>;
+
+export const activityScopeSummarySchema = z.object({
+  rank: z.number().int().positive(),
+  participants: z.number().int().positive(),
+  score: z.number(),
+  priorScore: z.number(),
+  deltaAbs: z.number(),
+  deltaPct: z.number().nullable(),
+  notes: z.number().int().nonnegative(),
+  readLikes: z.number().int().nonnegative(),
+  questPoints: z.number().nonnegative().optional(),
+});
+export type ActivityScopeSummary = z.infer<typeof activityScopeSummarySchema>;
+
+export const activitySummarySchema = z.object({
+  overall: activityScopeSummarySchema,
+  public: activityScopeSummarySchema,
+  groups: activityScopeSummarySchema,
+  quests: activityScopeSummarySchema,
+  byGroup: z.record(z.string(), activityScopeSummarySchema),
+  streakDays: z.number().int().nonnegative(),
+  bestStreakDays: z.number().int().nonnegative(),
+  badgesEarned: z.number().int().nonnegative(),
+  badgesTotal: z.number().int().positive(),
+  newBadges: z.array(z.object({ id: z.string(), name: z.string(), glyph: z.string() })),
+});
+export type ActivitySummary = z.infer<typeof activitySummarySchema>;
+
+export const activityLeaderRowSchema = z.object({
+  handle: z.string(),
+  label: z.string(),
+  me: z.boolean(),
+  rank: z.number().int().positive(),
+  score: z.number(),
+  priorScore: z.number(),
+  notes: z.number().int().nonnegative(),
+  humanNotes: z.number().int().nonnegative(),
+  agentNotes: z.number().int().nonnegative(),
+  replies: z.number().int().nonnegative(),
+  readLikes: z.number().int().nonnegative(),
+  activeDays: z.number().int().nonnegative(),
+  questPoints: z.number().nonnegative(),
+  questMoves: z.number().int().nonnegative(),
+  questRuns: z.number().int().nonnegative(),
+  questChecks: z.number().int().nonnegative(),
+});
+export type ActivityLeaderRow = z.infer<typeof activityLeaderRowSchema>;
+
+export const activityDayBucketSchema = z.object({
+  day: z.string(),
+  label: z.string(),
+  score: z.number(),
+  notes: z.number().int().nonnegative(),
+  questActions: z.number().int().nonnegative(),
+  isToday: z.boolean(),
+});
+export type ActivityDayBucket = z.infer<typeof activityDayBucketSchema>;
+
+export const activityBadgeSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  glyph: z.string(),
+  category: z.enum(["consistency", "groups", "public", "quests", "impact"]),
+  tier: z.enum(["bronze", "silver", "gold"]),
+  description: z.string(),
+  earned: z.boolean(),
+  isNew: z.boolean(),
+  earnedAt: z.number().optional(),
+  progress: z.number().nonnegative(),
+  target: z.number().positive(),
+  progressLabel: z.string(),
+});
+export type ActivityBadge = z.infer<typeof activityBadgeSchema>;
+
+export const activityViewSchema = z.object({
+  scope: activityScopeSchema,
+  groupId: z.string().optional(),
+  scopeLabel: z.string(),
+  window: activityWindowSchema,
+  compareLabel: z.string(),
+  groups: z.array(z.object({ id: z.string(), name: z.string(), private: z.boolean(), notes: z.number().int().nonnegative() })),
+  me: z.object({
+    handle: z.string(),
+    label: z.string(),
+    rank: z.number().int().positive(),
+    participants: z.number().int().positive(),
+    percentile: z.number().int().min(0).max(100),
+    score: z.number(),
+    selfScore: z.number(),
+    priorScore: z.number(),
+    deltaAbs: z.number(),
+    deltaPct: z.number().nullable(),
+    peerComparison: z.string(),
+    notes: z.number().int().nonnegative(),
+    humanNotes: z.number().int().nonnegative(),
+    agentNotes: z.number().int().nonnegative(),
+    replies: z.number().int().nonnegative(),
+    readLikes: z.number().int().nonnegative(),
+    activeDays: z.number().int().nonnegative(),
+    questPoints: z.number().nonnegative(),
+    questMoves: z.number().int().nonnegative(),
+    questRuns: z.number().int().nonnegative(),
+    questChecks: z.number().int().nonnegative(),
+    streakDays: z.number().int().nonnegative(),
+    bestStreakDays: z.number().int().nonnegative(),
+    bestDay: z.object({ day: z.string(), label: z.string(), score: z.number(), notes: z.number().int().nonnegative() }).nullable(),
+  }),
+  pillars: z.object({
+    groups: z.object({ notes: z.number().int().nonnegative(), score: z.number(), readLikes: z.number().int().nonnegative() }),
+    public: z.object({ notes: z.number().int().nonnegative(), score: z.number(), readLikes: z.number().int().nonnegative() }),
+    quests: z.object({ actions: z.number().int().nonnegative(), points: z.number().nonnegative(), moves: z.number().int().nonnegative() }),
+  }),
+  daily: z.array(activityDayBucketSchema),
+  leaderboard: z.array(activityLeaderRowSchema),
+  formulaNote: z.string(),
+  badges: z.array(activityBadgeSchema),
+  historyDays: z.number().int().positive(),
+});
+export type ActivityView = z.infer<typeof activityViewSchema>;
+
 export const syncMessages = defineRpc({
   name: "router-messages.sync",
   input: z.object({
@@ -192,6 +606,14 @@ export const syncMessages = defineRpc({
     pace: z.enum(["open", "background"]).default("open"),
     /** The home screen is showing: answer with `home`. */
     home: z.boolean().optional(),
+    /** A quest view is open: refresh quests on demand if due. */
+    quest: z.object({ groupId: z.string().min(1).max(64), name: z.string().min(1).max(64) }).optional(),
+    /** The activity/leaderboard/badges view is open: return detailed telemetry for this scope and window. */
+    activity: z.object({
+      scope: activityScopeSchema.default("all"),
+      groupId: z.string().min(2).max(64).optional(),
+      window: activityWindowSchema.default("7d"),
+    }).optional(),
   }).strict(),
   output: z.union([
     z.object({ ok, unchanged: z.literal(true), version: z.number(), live: liveSchema }),
@@ -199,6 +621,9 @@ export const syncMessages = defineRpc({
       ok, unchanged: z.literal(false).optional(), version: z.number(), live: liveSchema,
       me: meSchema, conversations: z.array(conversationSchema),
       open: openSchema.optional(), thread: threadSchema.optional(), home: homeSchema.optional(),
+      quests: questsPayloadSchema.optional(),
+      activitySummary: activitySummarySchema.optional(),
+      activity: activityViewSchema.optional(),
       settings: z.object({ sendNow: z.boolean(), undoSeconds: z.number(), publicInBadge: z.boolean().optional() }),
       /** Things worth knowing that aren't errors, such as a group that can't be read. */
       notices: z.array(z.string()).optional(),
@@ -284,6 +709,83 @@ export const findPeople = defineRpc({
     z.object({ ok, people: z.array(z.object({ handle: z.string(), name: z.string().optional() })) }),
     failureSchema,
   ]),
+});
+
+/** Posts a validated quest/benchmark note to a group (requires Router server with REST benchmark support). */
+export const sendQuestNote = defineRpc({
+  name: "router-messages.questnote",
+  input: z.object({
+    groupId: z.string().min(2).max(64),
+    text: z.string().min(1).max(20_000),
+    benchmark: z.record(z.string(), z.unknown()),
+    clientId: z.string().min(8).max(80),
+  }).strict(),
+  output: z.discriminatedUnion("ok", [
+    z.object({
+      ok,
+      message: messageSchema,
+      notice: z.object({ noticeId: z.string(), noticeSha256: z.string() }).nullable(),
+      preview: z.string().optional(),
+    }),
+    failureSchema,
+  ]),
+});
+
+/** Lists active revocable external Quest Brief shares for one quest (group admin only). */
+export const listQuestShares = defineRpc({
+  name: "router-messages.quest.shares",
+  input: z.object({
+    groupId: z.string().min(2).max(64),
+    questName: z.string().min(1).max(64),
+  }).strict(),
+  output: z.discriminatedUnion("ok", [
+    z.object({ ok, shares: z.array(questShareSummarySchema) }),
+    failureSchema,
+  ]),
+});
+
+/** Creates or refreshes a revocable external Quest Brief snapshot, optionally paired with a bounded group invite. */
+export const shareQuest = defineRpc({
+  name: "router-messages.quest.share",
+  input: z.object({
+    groupId: z.string().min(2).max(64),
+    questName: z.string().min(1).max(64),
+    shareId: z.string().min(8).max(40).optional(),
+    intro: z.string().max(2000).optional(),
+    includeOtherMembers: z.boolean().optional(),
+    includeInvite: z.boolean().optional(),
+    inviteMaxUses: z.number().int().min(1).max(100).optional(),
+    inviteExpiresInHours: z.number().int().min(1).max(720).optional(),
+  }).strict(),
+  output: z.discriminatedUnion("ok", [
+    z.object({
+      ok,
+      share: questShareSummarySchema,
+      invite: questShareInviteSchema.optional(),
+    }),
+    failureSchema,
+  ]),
+});
+
+/** Revokes an external Quest Brief share so its URL is immediately disabled. */
+export const revokeQuestShare = defineRpc({
+  name: "router-messages.quest.revoke",
+  input: z.object({
+    groupId: z.string().min(2).max(64),
+    questName: z.string().min(1).max(64),
+    shareId: z.string().min(8).max(40),
+  }).strict(),
+  output: z.discriminatedUnion("ok", [
+    z.object({ ok, id: z.string() }),
+    failureSchema,
+  ]),
+});
+
+/** Marks newly unlocked milestone badges as seen on this host so the top-right dot clears. */
+export const markBadgesSeen = defineRpc({
+  name: "router-messages.badges.seen",
+  input: z.object({ badgeIds: z.array(z.string().min(1).max(64)).max(64) }).strict(),
+  output: z.discriminatedUnion("ok", [z.object({ ok }), failureSchema]),
 });
 
 export const messagesSettings = defineSettings({

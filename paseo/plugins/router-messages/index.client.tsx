@@ -9,7 +9,7 @@ import { RouterSettingsPanel, type RouterSettingsApi } from "./client/router-set
 import { Store, type Source } from "./client/store.js";
 import type { AgentBridge, ChatChoice } from "./client/handoff.js";
 import {
-  deleteMessage, findPeople, markConversationRead, messageShown, messagesSettings, publishMessage, sendMessage, syncMessages, undoMessage,
+  deleteMessage, findPeople, listQuestShares, markBadgesSeen, markConversationRead, messageShown, messagesSettings, publishMessage, revokeQuestShare, sendMessage, sendQuestNote, shareQuest, syncMessages, undoMessage,
 } from "./shared/contracts.js";
 import {
   createGroupInviteRpc, exportRecoveryBackup, onboardingStatus, savePostingRulesRpc, savePrivacySettingsRpc,
@@ -39,14 +39,21 @@ export default function contribute(client: PluginClientContext) {
   if (typeof client.rpc === "function") store.attach({
     sync: input => client.rpc(syncMessages, input), send: input => client.rpc(sendMessage, input), shown: input => client.rpc(messageShown, input),
     undo: input => client.rpc(undoMessage, input), publish: input => client.rpc(publishMessage, input), remove: input => client.rpc(deleteMessage, input),
-    read: input => client.rpc(markConversationRead, input), people: input => client.rpc(findPeople, input),
+    read: input => client.rpc(markConversationRead, input), people: input => client.rpc(findPeople, input), questNote: input => client.rpc(sendQuestNote, input),
+    listQuestShares: input => client.rpc(listQuestShares, input), shareQuest: input => client.rpc(shareQuest, input), revokeQuestShare: input => client.rpc(revokeQuestShare, input),
+    badgesSeen: input => client.rpc(markBadgesSeen, input),
   } as Source);
 
   function Panel(props: PluginWorkspacePanelProps) {
     const sync = useRpc(syncMessages), send = useRpc(sendMessage), shown = useRpc(messageShown), undo = useRpc(undoMessage);
-    const publish = useRpc(publishMessage), remove = useRpc(deleteMessage), read = useRpc(markConversationRead), people = useRpc(findPeople);
+    const publish = useRpc(publishMessage), remove = useRpc(deleteMessage), read = useRpc(markConversationRead), people = useRpc(findPeople), questNote = useRpc(sendQuestNote), badgesSeen = useRpc(markBadgesSeen);
+    const questSharesList = useRpc(listQuestShares), questShareCreate = useRpc(shareQuest), questShareRevoke = useRpc(revokeQuestShare);
     const createInvite = useRpc(createGroupInviteRpc);
-    const source = useMemo<Source>(() => ({ sync, send, shown, undo, publish, remove, read, people }), [sync, send, shown, undo, publish, remove, read, people]);
+    const source = useMemo<Source>(() => ({
+      sync, send, shown, undo, publish, remove, read, people, questNote,
+      listQuestShares: questSharesList, shareQuest: questShareCreate, revokeQuestShare: questShareRevoke,
+      badgesSeen,
+    }), [sync, send, shown, undo, publish, remove, read, people, questNote, questSharesList, questShareCreate, questShareRevoke, badgesSeen]);
     store.attach(source);
     useEffect(() => { store.attach(source); }, [source]);
     // One of your agents' notes can open the chat that wrote it, where the app lets a plugin open a chat.
@@ -91,7 +98,7 @@ function agentBridge(client: PluginClientContext, workspaceId: string, open: (ag
       return entries.filter(entry => entry.agent.workspaceId === workspaceId)
         .map(entry => ({ id: entry.agent.id, title: entry.agent.title ?? "", running: entry.agent.status === "running" }));
     },
-    async start({ prompt, title, target }) {
+    async start({ prompt, title, target, labels }) {
       try {
         if (target !== "new") {
           await client.paseo.agents.ref(target).send(prompt);
@@ -105,6 +112,7 @@ function agentBridge(client: PluginClientContext, workspaceId: string, open: (ag
         const handle = await client.paseo.workspaces.ref(workspaceId).agents.create({
           config: { provider: `${a.provider}/${a.model}`, ...(a.currentModeId ? { modeId: a.currentModeId } : {}), ...(a.thinkingOptionId ? { thinkingOptionId: a.thinkingOptionId } : {}) },
           title, prompt,
+          ...(labels && Object.keys(labels).length ? { labels } : {}),
         });
         open(handle.id);
         return { ok: true, agentId: handle.id };
@@ -124,8 +132,11 @@ function agentBridge(client: PluginClientContext, workspaceId: string, open: (ag
 function headerButtons(client: PluginClientContext, store: Store) {
   if (typeof client.addHeaderButton !== "function" || !client.paseo?.workspaces) return () => {};
   const buttons = new Map<string, PluginButtonRegistration>();
-  let count = 0, dot = false, stopped = false;
-  const title = () => count ? `Router: ${count} new for you` : dot ? "Router: new posts in your groups" : "Router messages";
+  let count = 0, dot = false, tip: string | undefined = undefined, stopped = false;
+  const title = () => {
+    const base = count ? `Router: ${count} new for you` : dot ? "Router: new posts in your groups" : "Router messages";
+    return tip ? `${base} — ${tip}` : base;
+  };
   const label = () => count ? String(count) : dot ? "•" : undefined;
   const register = (workspaceId: string, attempt = 0) => {
     if (stopped || buttons.has(workspaceId)) return;
@@ -140,9 +151,9 @@ function headerButtons(client: PluginClientContext, store: Store) {
     }
   };
   const unwatch = store.watch(() => {
-    const next = store.forMe(), nextDot = store.hasNew();
-    if (next === count && nextDot === dot) return;
-    count = next; dot = nextDot;
+    const next = store.forMe(), nextDot = store.hasNew(), nextTip = store.activityTooltip();
+    if (next === count && nextDot === dot && nextTip === tip) return;
+    count = next; dot = nextDot; tip = nextTip;
     for (const button of buttons.values()) button.update({ title: title(), label: label() });
   });
   const unsubscribe = client.paseo.workspaces.subscribe(update => {

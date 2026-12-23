@@ -2,11 +2,16 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   deleteMessage,
   findPeople,
+  listQuestShares,
+  markBadgesSeen,
   markConversationRead,
   messageShown,
   messagesSettings,
   publishMessage,
+  revokeQuestShare,
   sendMessage,
+  sendQuestNote,
+  shareQuest,
   syncMessages,
   undoMessage,
 } from "./shared/contracts.js";
@@ -71,6 +76,11 @@ export default function contribute(server: PluginServerContext) {
   server.handle(deleteMessage, (input) => messages.remove(input));
   server.handle(markConversationRead, (input) => messages.markRead(input));
   server.handle(findPeople, (input) => messages.people(input));
+  server.handle(sendQuestNote, (input) => messages.questNote(input));
+  server.handle(listQuestShares, (input) => messages.listQuestShares(input));
+  server.handle(shareQuest, (input) => messages.shareQuest(input));
+  server.handle(revokeQuestShare, (input) => messages.revokeQuestShare(input));
+  server.handle(markBadgesSeen, (input) => messages.markBadgesSeen(input));
 
   // Onboarding, first-time agent setup, privacy, recovery, and teammate invitation RPCs
   server.handle(onboardingStatus, () => onboarding.status());

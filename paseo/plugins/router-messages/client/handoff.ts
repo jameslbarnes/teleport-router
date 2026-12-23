@@ -16,7 +16,7 @@ export interface AgentBridge {
   /** Recent chats in this workspace, newest first. */
   recent(): Promise<ChatChoice[]>;
   /** Starts a new chat in this workspace, or sends to an existing one, then opens it. */
-  start(input: { prompt: string; title: string; target: "new" | string }): Promise<{ ok: true; agentId: string } | { ok: false; message: string }>;
+  start(input: { prompt: string; title: string; target: "new" | string; labels?: Record<string, string> }): Promise<{ ok: true; agentId: string } | { ok: false; message: string }>;
 }
 
 /** What the person asked for when they typed nothing. */

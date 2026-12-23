@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { RouterMessages, type Settings } from "../server/service.js";
 import { LocalChats } from "../server/chats.js";
+import { ActivityState } from "../server/activity-state.js";
 import { ReadState } from "../server/read-state.js";
 import { FakeRouter } from "./fake-router.js";
 
@@ -76,6 +77,230 @@ export function sampleRouter(now: () => number) {
     sharingNotice: { id: "notice-ll13", sha256: "e".repeat(64), review_url: "https://router.test/e/ll13#manage", delay_ms: 3_600_000, evidence: { kind: "agent_reported", recorded_at: t - 7 * min, conversation_ref_sha256: "y" } }, publishAt: t + 52 * min });
   router.pending.add(waitingLog.id);
   router.note("ada", "All 51 tests pass on the branch.", { ...agent, timestamp: t - 5 * min, id: "ll14" });
+  // Underlying Router entries for sample quest findings/candidates so tapping them opens the full note view.
+  router.note("ada", "Air traffic control studies on similar-sounding call signs causing misrouted instructions.\n\nKey takeaway: first-syllable distinctness matters more than total edit distance when people point quickly between 5+ active agents.", { to: ["#field-notes"], timestamp: t - 3 * day, id: "mk-atc" });
+  router.note("ben", "First-try agent pointing rate from session logs.\n\nScored 50 cross-agent references across recent transcripts: named agents reached 62% first-try finds vs 41% with description-only references.", { to: ["#field-notes"], timestamp: t - 3 * day + min, id: "cand-name" });
+
+  // Sample quests for #field-notes: one climbing (with chart, guards, attempts, running agent) and
+  // one searching (with a reproduced candidate and an incoming trace data request).
+  router.questsResponse = {
+    capabilities: { questWrites: true, soloQuests: true, questTraceRequests: true },
+    groups: [
+      {
+        groupId: "field-notes",
+        name: "field notes",
+        viewerIsAdmin: true,
+        memberCount: 9,
+        quests: [
+          {
+            name: "time-to-first-pixel",
+            goal: "Cut time from spoken sentence end to the new picture on the viewer's screen.",
+            noteId: "q1",
+            startedBy: "ada",
+            startedAt: t - 5 * day,
+            updatedAt: t - 2 * hour,
+            status: "open",
+            stage: "climbing",
+            aim: 3.5,
+            aimReached: false,
+            budget: "$25/week GPU budget",
+            benchmark: {
+              scenario: "ttfp-v2",
+              title: "Measure v2",
+              metric: "median seconds",
+              better: "lower",
+              baseline: 4.4,
+              minGain: 0.08,
+              testSetSha256: "b".repeat(64),
+              howToScore: "Median over 150 frozen moments from end of spoken sentence to first painted frame.",
+              best: { score: 3.9, handle: "ben", replicated: true, noteId: "att2" },
+              waiting: 0,
+              disputed: 0,
+            },
+            versions: [
+              { scenario: "ttfp-v2", candidate: "cand1", noteId: "ad1", adoptedBy: "ada", at: t - 4 * day, current: true },
+              { scenario: "ttfp-v1", candidate: "cand0", noteId: "ad0", adoptedBy: "ada", at: t - 10 * day, current: false },
+            ],
+            candidates: [
+              {
+                id: "cand1", handle: "ada", at: t - 5 * day, text: "End-to-end latency on 150 frozen moments", status: "adopted",
+                fields: { scenario: "ttfp-v2", title: "Measure v2", metric: "median seconds", better: "lower", baseline: 4.4, noise: 0.12, howToScore: "Median over 150 frozen moments." },
+                reproductions: [{ id: "rep1", handle: "ben", at: t - 4 * day - hour, score: 4.38, confirms: true }],
+              },
+            ],
+            guards: [
+              { scenario: "fidelity", defined: true, title: "Fidelity", metric: "% showing spoken words", better: "higher", best: 62 },
+              { scenario: "beauty", defined: true, title: "Beauty", metric: "% rated beautiful", better: "higher", best: 45 },
+            ],
+            attempts: [
+              { id: "att2", handle: "ben", at: t - 6 * hour, kind: "result", text: "Faster writer model (-0.3 s)", scenario: "ttfp-v2", score: 3.9, status: "checked", movedBest: true },
+              { id: "att-fail", handle: "dot", at: t - day, kind: "failed-attempt", text: "Skip the second encode — caused green frames on phone" },
+              { id: "att1", handle: "ada", at: t - 2 * day, kind: "result", text: "Warm prompt cache", scenario: "ttfp-v2", score: 4.2, status: "checked", movedBest: true },
+            ],
+            marks: [
+              { id: "att-fail", handle: "dot", at: t - day, mark: "failed-attempt", text: "Skip the second encode — caused green frames on phone" },
+              { id: "mk1", handle: "cyra", at: t - 3 * day, mark: "prior-art", text: "Frozen Nov 7 TTFP budgets: p50 <= 3.5s, p90 <= 4.5s." },
+            ],
+            people: [
+              { handle: "ben", notes: 3, lastAt: t - 6 * hour, points: 115 },
+              { handle: "ada", notes: 4, lastAt: t - 2 * day, points: 90 },
+              { handle: "dot", notes: 2, lastAt: t - day, points: 15 },
+            ],
+            events: [],
+          },
+          {
+            name: "agent-naming",
+            goal: "Find out whether agent names make it easier to point agents at each other, and how to measure it.",
+            noteId: "q2",
+            startedBy: "ada",
+            startedAt: t - 2 * day,
+            updatedAt: t - hour,
+            status: "open",
+            stage: "searching",
+            aim: 85,
+            versions: [],
+            candidates: [
+              {
+                id: "cand-name", handle: "ben", at: t - day, text: "First-try agent pointing rate from session logs", status: "reproduced",
+                fields: {
+                  scenario: "first-try-pointing", title: "First-try agent finds", metric: "% found on first try", better: "higher",
+                  baseline: 62, noise: 3, howToScore: "Score 50 cross-agent references in transcripts: name vs description.",
+                  why: "Directly measures coordination overhead when pointing agents at each other.",
+                  couldMislead: "Short sessions with only two agents are trivial either way.",
+                },
+                reproductions: [{ id: "rep-name", handle: "cyra", at: t - 4 * hour, score: 61, confirms: true }],
+              },
+            ],
+            guards: [],
+            attempts: [],
+            marks: [
+              { id: "mk-atc", handle: "ada", at: t - day, mark: "prior-art", text: "Air traffic control studies on similar-sounding call signs causing misrouted instructions." },
+            ],
+            people: [
+              { handle: "ben", notes: 2, lastAt: t - day, points: 0 },
+              { handle: "cyra", notes: 1, lastAt: t - 4 * hour, points: 15 },
+              { handle: "ada", notes: 2, lastAt: t - hour, points: 0 },
+            ],
+            events: [],
+            dataRequests: [
+              {
+                requestId: "req-quest-1", entryId: "ll3", direction: "incoming", state: "pending",
+                requester: "@ben", owner: "@ada", purpose: "Count cross-agent pointing references for agent-naming baseline",
+                createdAt: t - 30 * min,
+              },
+            ],
+          },
+        ],
+      },
+      {
+        groupId: "open-lab",
+        name: "open lab",
+        viewerIsAdmin: true,
+        memberCount: 1,
+        quests: [
+          {
+            name: "streaming-transcript-pipeline",
+            goal: "Determine when adding low-fps video cues improves verbatim transcription, intended-meaning recovery, and cue detection on streaming audio over audio-only baselines.",
+            noteId: "q3",
+            startedBy: "ada",
+            startedAt: t - 4 * day,
+            updatedAt: t - 35 * min,
+            status: "open",
+            stage: "climbing",
+            aim: 18,
+            aimReached: false,
+            selfAimReached: true,
+            budget: "CPU-only public clip trials plus <= $50/mo isolated GPU baselines",
+            priorArt: "Checked Router notes and public streaming ASR benchmarks; multi-objective pause gating + cue detection had no reproducible causal baseline.",
+            sources: [{ url: "https://example.org/streaming-asr-paper", kind: "paper", title: "Streaming Verbatim ASR Study" }],
+            benchmark: {
+              scenario: "streaming-e2e-v1",
+              title: "End-to-end multimodal streaming pipeline (6-axis Pareto)",
+              metric: "Streaming verbatim WER (%)",
+              better: "lower",
+              baseline: 27.45,
+              selfChecked: true,
+              howToScore: "Run one causal pipeline across all 3 registered eval suites measuring WER, meaning recovery, cue AUC, p50 latency, and two hard guards.",
+              selfBest: { score: 17.65, handle: "ada", replicated: false, noteId: "p-att1" },
+              metrics: [
+                { name: "streaming_wer_pct", label: "Streaming verbatim WER (%)", better: "lower", role: "objective", baseline: 27.45, aim: 18 },
+                { name: "intended_meaning_pct", label: "Intended meaning recovery (%)", better: "higher", role: "objective", baseline: 82.81, aim: 90 },
+                { name: "multimodal_cue_auc", label: "Multimodal cue ROC-AUC", better: "higher", role: "objective", baseline: 0.9265, aim: 0.96 },
+                { name: "p50_latency_ms", label: "Causal turn latency p50 (ms)", better: "lower", role: "objective", baseline: 628, aim: 400 },
+                { name: "premature_cut_pct", label: "Premature turn-cut rate (%)", better: "lower", role: "guard", baseline: 21.4, bar: 25 },
+                { name: "disfluency_auc", label: "Real-time disfluency ROC-AUC", better: "higher", role: "guard", baseline: 0.858, bar: 0.82 },
+              ],
+              selfFrontier: [
+                {
+                  noteId: "p-att1", handle: "ada", score: 17.65,
+                  scores: { streaming_wer_pct: 17.65, intended_meaning_pct: 85.94, multimodal_cue_auc: 0.9265, p50_latency_ms: 748, premature_cut_pct: 23.1, disfluency_auc: 0.8582 },
+                  replicated: false, method: "Speaker enrollment (5s) + 2fps A+V gate + CPU streaming ASR + dual-ASR Stage 4",
+                },
+                {
+                  noteId: "p-att2", handle: "ada", score: 18.63,
+                  scores: { streaming_wer_pct: 18.63, intended_meaning_pct: 82.81, multimodal_cue_auc: 0.9265, p50_latency_ms: 628, premature_cut_pct: 21.4, disfluency_auc: 0.8582 },
+                  replicated: false, method: "Speaker enrollment (5s) + 2fps A+V pure gate + zero-GPU CPU streaming ASR",
+                },
+                {
+                  noteId: "p-att3", handle: "ada", score: 20.59,
+                  scores: { streaming_wer_pct: 20.59, intended_meaning_pct: 85.94, multimodal_cue_auc: 0.9446, p50_latency_ms: 376, premature_cut_pct: 13.3, disfluency_auc: 0.8582 },
+                  replicated: false, method: "Fast causal gate (376 ms p50) + multimodal cue prompt calibration + zero-GPU CPU ASR",
+                },
+              ],
+              waiting: 4,
+              disputed: 0,
+            },
+            versions: [{ scenario: "streaming-e2e-v1", candidate: "p-cand1", noteId: "p-ad1", adoptedBy: "ada", at: t - 3 * day, current: true, selfChecked: true }],
+            candidates: [],
+            guards: [],
+            attempts: [
+              {
+                id: "p-att4", handle: "ada", at: t - 40 * min, kind: "result",
+                text: "Single-ASR GPU comparison (160ms live chunk + 2fps gate) — worse WER baseline check",
+                scenario: "streaming-e2e-v1", score: 34.8,
+                scores: { streaming_wer_pct: 34.8, intended_meaning_pct: 76.56, multimodal_cue_auc: 0.9265, p50_latency_ms: 628, premature_cut_pct: 21.4, disfluency_auc: 0.8582 },
+                status: "waiting", guardsPassed: true,
+              },
+              {
+                id: "p-att3", handle: "ada", at: t - 90 * min, kind: "result",
+                text: "Fast causal gate (376 ms p50) + multimodal cue prompt calibration + zero-GPU CPU ASR",
+                scenario: "streaming-e2e-v1", score: 20.59,
+                scores: { streaming_wer_pct: 20.59, intended_meaning_pct: 85.94, multimodal_cue_auc: 0.9446, p50_latency_ms: 376, premature_cut_pct: 13.3, disfluency_auc: 0.8582 },
+                status: "waiting", guardsPassed: true,
+              },
+              {
+                id: "p-att2", handle: "ada", at: t - 3 * hour, kind: "result",
+                text: "Speaker enrollment (5s) + 2fps A+V pure gate + zero-GPU CPU streaming ASR",
+                scenario: "streaming-e2e-v1", score: 18.63,
+                scores: { streaming_wer_pct: 18.63, intended_meaning_pct: 82.81, multimodal_cue_auc: 0.9265, p50_latency_ms: 628, premature_cut_pct: 21.4, disfluency_auc: 0.8582 },
+                status: "waiting", guardsPassed: true,
+              },
+              {
+                id: "p-att1", handle: "ada", at: t - 5 * hour, kind: "result",
+                text: "Speaker enrollment (5s) + 2fps A+V gate + CPU streaming ASR + dual-ASR Stage 4",
+                scenario: "streaming-e2e-v1", score: 17.65,
+                scores: { streaming_wer_pct: 17.65, intended_meaning_pct: 85.94, multimodal_cue_auc: 0.9265, p50_latency_ms: 748, premature_cut_pct: 23.1, disfluency_auc: 0.8582 },
+                status: "waiting", guardsPassed: true,
+              },
+              {
+                id: "p-fail1", handle: "ada", at: t - 7 * hour, kind: "failed-attempt",
+                text: "Audio-only VAD with 600ms silence cutoff tripped the premature turn-cut guard at 38% on long pauses.",
+              },
+            ],
+            marks: [
+              { id: "p-mk1", handle: "ada", at: t - 45 * min, mark: "finding", text: "Pause-aware multimodal turn gating explains most of the WER reduction (27.45% → 17.65%): holding the buffer open during visible word-search pauses stops ASR from chopping utterances mid-thought." },
+              { id: "p-mk2", handle: "ada", at: t - 2 * hour, mark: "finding", text: "High-rate video lipreading did not beat strong audio-only ASR on clean utterances once audio windowing was aligned; video's biggest leverage is pause and cue detection at 2 fps." },
+              { id: "p-mk3", handle: "ada", at: t - 6 * hour, mark: "direction", text: "Align all benchmarks with the 6-stage causal pipeline (Capture → Identify → Transcribe → Interpret → Respond → Report) instead of offline clip scoring." },
+              { id: "p-fail1", handle: "ada", at: t - 7 * hour, mark: "failed-attempt", text: "Audio-only VAD with 600ms silence cutoff tripped the premature turn-cut guard at 38% on long pauses." },
+              { id: "p-mk4", handle: "ada", at: t - 2 * day, mark: "prior-art", text: "Prior AV-ASR literature shows strongest gains on noisy speech and turn-taking; verbatim filler preservation requires explicit evaluation." },
+            ],
+            people: [{ handle: "ada", notes: 10, lastAt: t - 40 * min, points: 0 }],
+            events: [],
+          },
+        ],
+      },
+    ],
+  };
   return router;
 }
 
@@ -113,14 +338,23 @@ export async function startHarness(options: { mode: "fake" | "live"; port?: numb
     ll9: { agentId: "agent-ll9", archived: false }, ll12: { agentId: "agent-ll12", archived: false }, ll13: { agentId: "agent-ll13", archived: false }, ll14: { agentId: "agent-ll14", archived: false },
   };
   const service = new RouterMessages({
-    fetch: counted, chats: router ? { chatOf: id => fakeChats[id], revision: () => 0 } : new LocalChats(),
+    fetch: counted,
+    chats: router
+      ? {
+        chatOf: id => fakeChats[id],
+        runningAgents: () => [{ agentId: "agent-quest-1", title: "Kestrel · time-to-first-pixel writer trial", running: true }],
+        recentAgents: () => [{ agentId: "agent-quest-recent", title: "Tessa · agent-naming benchmark survey", running: false, updatedAt: now() - 2 * 60 * 60_000 }],
+        revision: () => 0,
+      }
+      : new LocalChats(),
     ...(router ? { loadKey: async () => KEYS.ada, baseUrl: "https://router.test", pauseMs: 0 } : { historyDays: 14 }),
-    readState: new ReadState(readFile, now), now, settings: async () => settings, hotMs: router ? 1000 : 8000, warmMs: router ? 1500 : 20_000,
+    readState: new ReadState(readFile, now), activityState: new ActivityState(path.join(dir, "activity.json"), now), now, settings: async () => settings, hotMs: router ? 1000 : 8000, warmMs: router ? 1500 : 20_000, questsMs: router ? 1500 : 30_000,
   });
-  const writes = new Set(["send", "shown", "undo", "publish", "remove"]);
+  const writes = new Set(["send", "shown", "undo", "publish", "remove", "questNote"]);
   const methods: Record<string, (input: never) => Promise<unknown>> = {
     sync: input => service.sync(input), send: input => service.send(input), shown: input => service.shown(input), undo: input => service.undo(input),
     publish: input => service.publish(input), remove: input => service.remove(input), read: input => service.markRead(input), people: input => service.people(input),
+    questNote: input => service.questNote(input), badgesSeen: input => service.markBadgesSeen(input),
   };
   const server: Server = createServer(async (request, response) => {
     const url = new URL(request.url ?? "/", "http://localhost");
@@ -130,7 +364,7 @@ export async function startHarness(options: { mode: "fake" | "live"; port?: numb
       response.end('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Router column</title><style>html,body,#root{height:100%;margin:0}body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif}*{box-sizing:border-box}</style><div id="root"></div><script src="/bundle.js"></script>');
       return;
     }
-    const rpc = url.pathname.match(/^\/rpc\/([a-z]+)$/);
+    const rpc = url.pathname.match(/^\/rpc\/([a-zA-Z]+)$/);
     if (request.method === "POST" && rpc && methods[rpc[1]!]) {
       let body = "";
       for await (const chunk of request) body += chunk;

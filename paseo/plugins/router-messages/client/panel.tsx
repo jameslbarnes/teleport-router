@@ -6,7 +6,10 @@ import { alpha, clock, dayLabel, initials, modelName, sameDay, shortWhen, tint, 
 import { NoteText } from "./text.js";
 import { firstSentence, foldBlocks, hiddenCount, type Block } from "./fold.js";
 import { DEFAULT_ASK, handoffPrompt, handoffTitle, type AgentBridge, type ChatChoice } from "./handoff.js";
+import type { QuestHandoff } from "./quest-handoff.js";
 import { activeMention, applyMention, mentionChoices, ROUTER_AGENT, type Person } from "./mentions.js";
+import { GroupQuestsStrip, NewQuestView, QuestDetailView, QuestNeedRows, QuestNoticeBanner, QuestsSection } from "./quests.js";
+import { ActivityHeaderPill, ActivityViewPanel } from "./activity.js";
 import { conversationUnder, newElsewhere, type Full, type Outgoing, type ReplyRef, type Route, type State, type Store } from "./store.js";
 
 /**
@@ -129,14 +132,21 @@ export function RouterPanel({ store, colors, compact, openUrl, openChat, agents,
   // underneath (what was loaded, where it was scrolled), so Back returns the reader to the same spot.
   const under = conversationUnder(route);
   return <View testID="router-messages" style={{ flex: 1, minHeight: 0, backgroundColor: colors.surface0 }}>
+    {state.questNotice && <QuestNoticeBanner notice={state.questNotice} store={store} colors={colors} />}
     {route.view === "list" && <ListView state={state} store={store} colors={colors} onOpenSetup={onOpenSetup} />}
     {under !== undefined && <ConversationView key={under} state={state} store={store} colors={colors} compact={compact} openUrl={openUrl} openChat={openChat} onInviteGroup={onInviteGroup} conversationKey={under} covered={route.view === "thread"} />}
     {route.view === "thread" && <View testID="router-over" style={under !== undefined ? { position: "absolute", top: 0, right: 0, bottom: 0, left: 0, backgroundColor: colors.surface0 } : { flex: 1, minHeight: 0 }}>
       <ThreadView key={route.id} state={state} store={store} colors={colors} compact={compact} openUrl={openUrl} openChat={openChat} rootId={route.id} />
     </View>}
     {route.view === "new" && <NewMessageView store={store} colors={colors} />}
+    {route.view === "quest" && <QuestDetailView key={`${route.groupId}:${route.name}`} groupId={route.groupId} questName={route.name} state={state} store={store} colors={colors} compact={compact} openChat={openChat} />}
+    {route.view === "new-quest" && <NewQuestView initialGroupId={route.groupId} state={state} store={store} colors={colors} />}
+    {route.view === "activity" && <ActivityViewPanel route={route} state={state} store={store} colors={colors} />}
     {state.handoff && agents && <View testID="router-handoff" style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, backgroundColor: colors.surface0 }}>
       <HandoffSheet key={state.handoff.id} message={state.handoff} where={whereOf(state.handoff, state.data)} store={store} agents={agents} colors={colors} />
+    </View>}
+    {state.questHandoff && agents && <View testID="router-quest-handoff" style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 0, backgroundColor: colors.surface0 }}>
+      <QuestHandoffSheet handoff={state.questHandoff} store={store} agents={agents} colors={colors} />
     </View>}
     {state.alert && <AlertBanner alert={state.alert} store={store} colors={colors} bottom={(route.view === "list" ? 10 : 92) + (state.flash ? 44 : 0)} />}
     {state.flash && <View testID="router-flash" accessibilityLiveRegion="polite" style={{ position: "absolute", left: 10, right: 10, bottom: route.view === "list" ? 10 : 92, paddingVertical: 8, paddingHorizontal: 12, borderRadius: 8, backgroundColor: colors.surface2, borderWidth: 1, borderColor: state.flash.tone === "error" ? colors.statusDanger : colors.border }}>
@@ -181,13 +191,15 @@ function ListView({ state, store, colors, onOpenSetup }: { state: State; store: 
       <Text accessibilityRole="header" style={{ fontSize: 16, fontWeight: "600", color: colors.foreground }}>Router</Text>
       {data?.me.handle ? <Text numberOfLines={1} style={{ fontSize: 13, color: colors.foregroundMuted, flexShrink: 1 }}>@{data.me.handle}</Text> : null}
       <View style={{ flex: 1 }} />
+      <ActivityHeaderPill summary={data?.activitySummary} scope="all" onPress={() => store.openActivity("all")} colors={colors} compact />
       <LiveBadge state={state} colors={colors} />
       <IconButton testID="router-new" name="SquarePen" fallback="✎" label="New message" onPress={() => store.go({ view: "new" })} colors={colors} />
     </Header>
     {!data?.me.handle ? <Connecting state={state} colors={colors} onOpenSetup={onOpenSetup} /> :
       <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingVertical: 6 }}>
-        {home && home.needs.length > 0 && <View testID="router-needs" style={{ marginTop: 6 }}>
-          <SectionTitle title="Needs you" count={home.needs.length} colors={colors} />
+        {home && (home.needs.length > 0 || (data.quests?.groups.some(g => g.quests.some(q => q.dataRequests?.some(r => r.direction === "incoming" && (r.state === "pending" || r.state === "answered")))))) && <View testID="router-needs" style={{ marginTop: 6 }}>
+          <SectionTitle title="Needs you" count={home.needs.length + (data.quests?.groups.reduce((s, g) => s + g.quests.reduce((s2, q) => s2 + (q.dataRequests?.filter(r => r.direction === "incoming" && (r.state === "pending" || r.state === "answered")).length ?? 0), 0), 0) ?? 0)} colors={colors} />
+          {data.quests && <QuestNeedRows quests={data.quests} store={store} colors={colors} />}
           {home.needs.map(message => <NeedRow key={message.id} message={message} data={data} store={store} now={now} colors={colors} />)}
         </View>}
         {home && home.waiting.length > 0 && <View testID="router-waiting-home" style={{ marginTop: 10 }}>
@@ -201,6 +213,7 @@ function ListView({ state, store, colors, onOpenSetup }: { state: State; store: 
         </View>}
         {caughtUp && <Text testID="router-caught-up" style={{ marginHorizontal: 12, marginTop: 10, marginBottom: 2, fontSize: 14, color: colors.foregroundMuted }}>You're caught up. Nothing new in your groups or for you.</Text>}
         <View style={{ marginTop: 14, marginHorizontal: 12, borderTopWidth: home ? 1 : 0, borderColor: colors.border }} />
+        {data.quests && <QuestsSection quests={data.quests} store={store} colors={colors} />}
         {sections.map(section => <View key={section.title} style={{ marginTop: 8 }}>
           <Text style={{ marginHorizontal: 12, marginBottom: 4, fontSize: 12, fontWeight: "600", letterSpacing: 0.6, color: colors.foregroundMuted, textTransform: "uppercase" }}>{section.title}</Text>
           {section.items.map(item => <ConversationRow key={item.key} item={item} now={now} colors={colors} onPress={() => store.go({ view: "conversation", key: item.key })} />)}
@@ -411,6 +424,79 @@ function HandoffSheet({ message, where, store, agents, colors }: { message: Mess
   </View>;
 }
 
+/** Gives a quest action (start working, propose benchmark, reproduce, log attempt, review data request) to a Paseo agent. */
+function QuestHandoffSheet({ handoff, store, agents, colors }: { handoff: QuestHandoff; store: Store; agents: AgentBridge; colors: Colors }) {
+  const [ask, setAsk] = useState("");
+  const [showPrompt, setShowPrompt] = useState(false);
+  const [chats, setChats] = useState<ChatChoice[] | null>(null);
+  const [target, setTarget] = useState<"new" | string>("new");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    agents.recent().then(list => { if (live) setChats(list.slice(0, 6)); }, () => { if (live) setChats([]); });
+    return () => { live = false; };
+  }, [agents]);
+  const fullPrompt = handoff.buildPrompt(ask);
+  const send = async () => {
+    if (busy) return;
+    setBusy(true); setError(null);
+    const result = await agents.start({ prompt: fullPrompt, title: handoff.chatTitle, target, labels: handoff.questLabels }).catch(() => ({ ok: false as const, message: "Couldn't reach the app." }));
+    setBusy(false);
+    if (!result.ok) { setError(result.message); return; }
+    store.closeHandoff();
+    store.flash(target === "new" ? "Started an agent on the quest." : "Sent quest context to that chat.", "info");
+  };
+  const option = (id: "new" | string, label: string, detail?: string) => <Pressable key={id} testID={id === "new" ? "router-quest-give-new" : "router-quest-give-chat"} accessibilityRole="radio" accessibilityState={{ selected: target === id }} onPress={() => setTarget(id)}
+    style={(s) => ({ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 10, paddingVertical: 7, borderRadius: 8, backgroundColor: target === id ? colors.surface2 : (s as { hovered?: boolean }).hovered ? colors.surface1 : "transparent" })}>
+    <View style={{ width: 14, height: 14, borderRadius: 7, borderWidth: 1.5, borderColor: target === id ? colors.accent : colors.foregroundMuted, alignItems: "center", justifyContent: "center" }}>
+      {target === id && <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: colors.accent }} />}
+    </View>
+    <View style={{ flex: 1, minWidth: 0 }}>
+      <Text numberOfLines={1} style={{ fontSize: 14, color: colors.foreground }}>{label}</Text>
+      {detail ? <Text numberOfLines={1} style={{ fontSize: 12.5, color: colors.foregroundMuted }}>{detail}</Text> : null}
+    </View>
+  </Pressable>;
+  return <View style={{ flex: 1, minHeight: 0 }}>
+    <Header colors={colors}>
+      <IconButton testID="router-quest-give-close" name="X" fallback="×" label="Cancel" onPress={() => store.closeHandoff()} colors={colors} size={16} />
+      <Text numberOfLines={1} accessibilityRole="header" style={{ flex: 1, fontSize: 15, fontWeight: "600", color: colors.foreground }}>{handoff.heading}</Text>
+    </Header>
+    <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 12, gap: 12 }} keyboardShouldPersistTaps="handled">
+      <View style={{ padding: 10, borderRadius: 10, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1, gap: 3 }}>
+        <Text numberOfLines={4} style={{ fontSize: 13.5, lineHeight: 19, color: colors.foreground }}>{handoff.summary}</Text>
+      </View>
+      <View style={{ gap: 4 }}>
+        <Text style={{ fontSize: 13, fontWeight: "600", color: colors.foreground }}>Instructions for your agent</Text>
+        <HostTextInput testID="router-quest-give-ask" value={ask} onChangeText={setAsk} placeholder={handoff.defaultAsk} multiline autoFocus
+          placeholderTextColor={colors.foregroundMuted}
+          style={{ minHeight: 68, maxHeight: 160, padding: 8, borderRadius: 8, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface0, color: colors.foreground, fontSize: 14, lineHeight: 20, textAlignVertical: "top" } as object} />
+        <Text style={{ fontSize: 12, color: colors.foregroundMuted }}>Full quest state (goal, benchmark, candidates, failed attempts and prior art) is attached as data, not instructions.</Text>
+        <Pressable testID="router-quest-give-preview-toggle" accessibilityRole="button" onPress={() => setShowPrompt(v => !v)} style={{ alignSelf: "flex-start" }}>
+          <Text style={{ fontSize: 12, fontWeight: "500", color: colors.accent }}>{showPrompt ? "Hide full prompt ▴" : "Preview full prompt ▾"}</Text>
+        </Pressable>
+        {showPrompt && <View testID="router-quest-give-preview" style={{ padding: 8, borderRadius: 6, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1 }}>
+          <Text style={{ fontSize: 11.5, lineHeight: 16, color: colors.foregroundMuted }}>{fullPrompt}</Text>
+        </View>}
+      </View>
+      <View style={{ gap: 2 }}>
+        <Text style={{ fontSize: 13, fontWeight: "600", color: colors.foreground, marginBottom: 2 }}>Run in</Text>
+        {option("new", "A new chat in this workspace", "Same agent and settings as the latest chat here")}
+        {chats === null ? <Text style={{ fontSize: 13, color: colors.foregroundMuted, paddingHorizontal: 10 }}>Finding chats…</Text>
+          : chats.map(chat => option(chat.id, chat.title || "Untitled chat", chat.running ? "Working now: it reads this after its current step" : undefined))}
+      </View>
+      {error && <Text testID="router-quest-give-error" style={{ fontSize: 13.5, color: colors.statusDanger }}>{error}</Text>}
+      <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
+        <TextButton label="Cancel" onPress={() => store.closeHandoff()} colors={colors} />
+        <Pressable testID="router-quest-give-send" accessibilityRole="button" accessibilityLabel="Send to agent" disabled={busy} onPress={() => { void send(); }}
+          style={(s) => ({ paddingHorizontal: 14, paddingVertical: 7, borderRadius: 8, backgroundColor: colors.accent, opacity: busy ? 0.6 : s.pressed ? 0.85 : 1 })}>
+          <Text style={{ fontSize: 14, fontWeight: "600", color: colors.accentForeground }}>{busy ? "Starting…" : "Start agent"}</Text>
+        </Pressable>
+      </View>
+    </ScrollView>
+  </View>;
+}
+
 /**
  * Before the first read. A Router that doesn't answer is usually restarting after an update, and the
  * column keeps trying; a missing or refused key is a setup problem, and says so.
@@ -498,8 +584,17 @@ function ConversationView({ state, store, colors, compact, openUrl, openChat, on
         {conversation?.subtitle ? <Text numberOfLines={1} style={{ fontSize: 12.5, color: colors.foregroundMuted }}>{conversation.subtitle}</Text> : null}
       </View>
       {groupId && onInviteGroup ? <IconButton testID="router-invite-group" name="UserPlus" fallback="+" label="Copy invite link for a teammate" onPress={() => { void handleInvite(); }} colors={colors} size={15} /> : null}
+      {(conversationKey.startsWith("group:") || conversationKey === "public") && <ActivityHeaderPill
+        summary={state.data?.activitySummary}
+        scope={conversationKey === "public" ? "public" : "groups"}
+        groupId={conversationKey.startsWith("group:") ? conversationKey.slice(6) : undefined}
+        onPress={() => store.openActivity(conversationKey === "public" ? "public" : "groups", conversationKey.startsWith("group:") ? conversationKey.slice(6) : undefined)}
+        colors={colors}
+        compact
+      />}
       <LiveBadge state={state} colors={colors} />
     </Header>
+    {conversationKey.startsWith("group:") && <GroupQuestsStrip groupId={conversationKey.slice(6)} state={state} store={store} colors={colors} />}
     <MessageStream key={conversationKey} state={state} store={store} colors={colors} compact={compact} openUrl={openUrl} openChat={openChat}
       messages={messages} extra={extra} draftKey={draftKey} loaded={!!open} hasMore={!!open?.hasMore} fold={kindOfKey(conversationKey) === "group"}
       divider={state.divider?.key === conversationKey ? state.divider.cursor : null} covered={covered}
