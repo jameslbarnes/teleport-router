@@ -49,34 +49,110 @@ export function sessionExpiryFor(grantExpiry: Date | string | undefined): Date |
   return new Date(Math.floor(ms / 1000) * 1000);
 }
 
+/**
+ * Replace `@tinycloud/node-sdk`'s `combineSignals` on long-lived
+ * `ServiceGraphLifetime` and `ServiceContext` objects.
+ *
+ * In `@tinycloud/node-sdk@3.9.1` / `@tinycloud/sdk-services@3.8.2`, both
+ * implementations attach a `{ once: true }` abort listener to the session's
+ * long-lived `AbortController.signal` on every `fetch()` call and never remove
+ * it when the request finishes normally. On a long-running server polling
+ * TinyCloud every 30 s, hundreds of thousands of `AbortController` + closure
+ * chains accumulate permanently in V8 heap until GC stalls and OOM occur.
+ *
+ * This replacement registers a single listener on the parent signal and tracks
+ * live per-request controllers via `WeakRef` + `FinalizationRegistry`, keeping
+ * each controller alive only while its returned `combined.signal` is reachable.
+ */
+const combinedControllers = new WeakMap<AbortSignal, AbortController>();
+
+export function patchCombineSignals(
+  target: unknown,
+  controllerProp: 'abortController' | '_abortController',
+): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const obj = target as Record<string, unknown>;
+  const parent = obj[controllerProp] as AbortController | undefined;
+  if (!parent?.signal || typeof obj.combineSignals !== 'function') return false;
+  if (obj.__combineSignalsPatched) return true;
+
+  const parentSignal = parent.signal;
+  const active = new Set<WeakRef<AbortController>>();
+  const registry = new FinalizationRegistry<WeakRef<AbortController>>((ref) => {
+    active.delete(ref);
+  });
+
+  parentSignal.addEventListener(
+    'abort',
+    () => {
+      for (const ref of active) {
+        ref.deref()?.abort(parentSignal.reason);
+      }
+      active.clear();
+    },
+    { once: true },
+  );
+
+  obj.combineSignals = (signal?: AbortSignal): AbortSignal => {
+    if (!signal) return parentSignal;
+    if (signal.aborted) return signal;
+    if (parentSignal.aborted) return parentSignal;
+    const combined = new AbortController();
+    combinedControllers.set(combined.signal, combined);
+    const ref = new WeakRef(combined);
+    active.add(ref);
+    registry.register(combined.signal, ref);
+    signal.addEventListener(
+      'abort',
+      () => {
+        active.delete(ref);
+        ref.deref()?.abort(signal.reason);
+      },
+      { once: true },
+    );
+    return combined.signal;
+  };
+  obj.__combineSignalsPatched = true;
+  return true;
+}
+
 export function tinyCloudGroups(config: TinyCloudRouterConfig) {
   let signingIn: Promise<TinyCloudNode> | null = null;
   const signedIn = () => (signingIn ??= (async () => {
     const node = new TinyCloudNode({ privateKey: config.privateKey, host: config.host, autoCreateSpace: false, enablePublicSpace: false });
     await node.signIn();
+    patchCombineSignals((node as unknown as Record<string, unknown>)._serviceGraph, 'abortController');
     return node;
   })().catch(err => { signingIn = null; throw err; }));
 
   const storeByGrant = new Map<string, GroupStore>();
+  const pendingByGrant = new Map<string, Promise<GroupStore>>();
 
   const accessFor = async (wire: string): Promise<GroupStore> => {
     const cached = storeByGrant.get(wire);
     if (cached) return cached;
-    const node = await signedIn();
-    let access: unknown;
-    const delegation = deserializeDelegation(wire);
-    try {
-      if (delegation.host && new URL(delegation.host).origin !== new URL(config.host).origin)
-        throw new Error('The TinyCloud grant uses a different host.');
-      const expiry = sessionExpiryFor(delegation.expiry);
-      access = await node.useDelegation({...delegation, ...(expiry ? { expiry } : {}), host: config.host});
-    } catch (err) {
-      if (isRevokedGrant((err as Error)?.message)) throw new GroupStoreRevokedError();
-      throw err;
-    }
-    const store = groupStoreFromAccess(access as DelegatedKv, delegation.path);
-    storeByGrant.set(wire, store);
-    return store;
+    const inflight = pendingByGrant.get(wire);
+    if (inflight) return inflight;
+    const task = (async () => {
+      const node = await signedIn();
+      let access: unknown;
+      const delegation = deserializeDelegation(wire);
+      try {
+        if (delegation.host && new URL(delegation.host).origin !== new URL(config.host).origin)
+          throw new Error('The TinyCloud grant uses a different host.');
+        const expiry = sessionExpiryFor(delegation.expiry);
+        access = await node.useDelegation({...delegation, ...(expiry ? { expiry } : {}), host: config.host});
+      } catch (err) {
+        if (isRevokedGrant((err as Error)?.message)) throw new GroupStoreRevokedError();
+        throw err;
+      }
+      patchCombineSignals((access as Record<string, unknown>)?._serviceContext, '_abortController');
+      const store = groupStoreFromAccess(access as DelegatedKv, delegation.path);
+      storeByGrant.set(wire, store);
+      return store;
+    })();
+    pendingByGrant.set(wire, task);
+    try { return await task; } finally { if (pendingByGrant.get(wire) === task) pendingByGrant.delete(wire); }
   };
 
   return {

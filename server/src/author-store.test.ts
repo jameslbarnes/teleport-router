@@ -798,4 +798,72 @@ describe('One account that is slow or cannot be read',()=>{
     expect((await f.layer.storage.getEntries(10)).map(e => e.id)).toEqual([b1.id, b2.id]);
     expect(f.layer.stats().entries).toBe(2);
   });
+
+  it('bounds concurrent background renewals and full reloads across authors', async () => {
+    let activeLoads = 0, peakLoads = 0;
+    let activeRenewals = 0, peakRenewals = 0;
+    let phase: 'load' | 'renew' = 'load';
+    const seenPosts = new Set<string>();
+    const r = await restarted((store, b) => ({
+      ...store,
+      list: async (p) => {
+        const isPosts = p === 'posts/';
+        if (isPosts) {
+          if (phase === 'load') { activeLoads++; peakLoads = Math.max(peakLoads, activeLoads); }
+          else { activeRenewals++; peakRenewals = Math.max(peakRenewals, activeRenewals); }
+          seenPosts.add(b.space);
+        }
+        try {
+          await moment(10);
+          return await store.list(p);
+        } finally {
+          if (isPosts) {
+            if (phase === 'load') activeLoads--;
+            else activeRenewals--;
+          }
+        }
+      },
+    }), { maxConcurrentLoads: 2, maxConcurrentRenewals: 2 });
+
+    await r.layer.ready('all');
+    expect(seenPosts.size).toBe(3);
+    expect(peakLoads).toBeLessThanOrEqual(2);
+
+    phase = 'renew';
+    r.tick(45);
+    await r.ids();
+    await moment(60);
+    expect(peakRenewals).toBeGreaterThan(0);
+    expect(peakRenewals).toBeLessThanOrEqual(2);
+  });
+
+  it('backs off revoked grants up to revokedMaxRetryMs while capping transient errors at maxRetryMs', async () => {
+    let mode: 'revoked' | 'transient' = 'revoked';
+    const r = await restarted(
+      onlyAlice(() => ({
+        list: async () => {
+          if (mode === 'revoked') throw new GroupStoreRevokedError();
+          throw new Error('temporary network error');
+        },
+      })),
+      { leaseMs: 60, retryMs: 60, maxRetryMs: 120, revokedMaxRetryMs: 480, readAttempts: 1 },
+    );
+
+    // 4 consecutive revoked failures: waits 60 -> 120 -> 240 -> 480 (capped at revokedMaxRetryMs)
+    await r.ids();
+    expect(r.of('alice').retryAt).toBe(1000 + 60);
+    r.tick(61); await r.ids();
+    expect(r.of('alice').retryAt).toBe(1061 + 120);
+    r.tick(121); await r.ids();
+    expect(r.of('alice').retryAt).toBe(1182 + 240);
+    r.tick(241); await r.ids();
+    expect(r.of('alice').retryAt).toBe(1423 + 480);
+    r.tick(481); await r.ids();
+    expect(r.of('alice').retryAt).toBe(1904 + 480);
+
+    // Transient failure stays capped at maxRetryMs (120)
+    mode = 'transient';
+    r.tick(481); await r.ids();
+    expect(r.of('alice').retryAt).toBe(2385 + 120);
+  });
 });
