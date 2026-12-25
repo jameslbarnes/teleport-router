@@ -5,7 +5,7 @@
   "env": {
     "NODE_ENV": "production",
     "TINYCLOUD_HOST": "https://tee.node.tinycloud.xyz",
-    "REDPILL_RELEASES": "13af36ec0cfa0862bed46d765e7a0a9e2a77e18e91f084922677b250cb146641,86024c7ab23ad594a0dd03dbb89868e028b048f6819f6863c03c7f15acefacc1"
+    "REDPILL_RELEASES": "9eb88e1681f6e177beb1fb61835f5d1bc4511970f5450798902df42082e057c6,13af36ec0cfa0862bed46d765e7a0a9e2a77e18e91f084922677b250cb146641"
   },
   "user": "node"
 }
